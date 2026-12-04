@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EtherBits</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/vendor/codemirror/lib/codemirror.css">
+<link rel="stylesheet" href="/static/vendor/codemirror/theme/neat.css">
+<link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+
+<nav class="bar" id="bar" aria-label="Site">
+  <a class="brand" id="brand" href="#/">EtherBits</a>
+  <button type="button" class="tree-btn" id="tree-btn" aria-expanded="false" aria-controls="tree-drawer" hidden>Problems</button>
+  <button type="button" class="menu-toggle" id="menu-toggle" aria-expanded="false" aria-controls="menus-wrap">MENU<span class="bars" aria-hidden="true"></span></button>
+  <div class="menus-wrap" id="menus-wrap">
+    <ul class="menus" id="menus">
+      <li>
+        <button type="button" aria-haspopup="true" aria-expanded="false">Problem Set</button>
+        <ul class="drop">
+          <li><a href="#/problems">Browse problem sets</a></li>
+          <li><a href="#/" id="m-next">Next unsolved problem</a></li>
+          <li><a href="#/stack">Stack map and packet walk</a></li>
+          <li><a href="#/latency">Latency lab</a></li>
+        </ul>
+      </li>
+      <li>
+        <button type="button" aria-haspopup="true" aria-expanded="false">Help</button>
+        <ul class="drop">
+          <li><a href="#/">How this site works</a></li>
+          <li><a href="#/keys">Keyboard</a></li>
+        </ul>
+      </li>
+    </ul>
+    <form class="search" id="search" role="search">
+      <input type="search" id="search-q" placeholder="Search" aria-label="Search the problems">
+      <button type="submit">Search</button>
+    </form>
+  </div>
+</nav>
+
+<div class="page" id="page"></div>
+
+<aside class="drawer" id="tree-drawer" aria-label="Problems" hidden>
+  <div class="drawer-head"><h2>Problems</h2><button type="button" class="linkish" data-close>Close</button></div>
+  <nav class="side" id="drawer-side" aria-label="Problem tree"></nav>
+</aside>
+
+<footer class="foot" id="foot">
+  <p><span id="foot-name">EtherBits</span> runs on your own machine. Your code and progress are kept in the workspace folder next to the program.</p>
+</footer>
+
+<script src="/static/vendor/codemirror/lib/codemirror.js"></script>
+<script src="/static/vendor/codemirror/mode/verilog/verilog.js"></script>
+<script src="/static/vendor/codemirror/addon/edit/matchbrackets.js"></script>
+<script src="/static/js/hl.js"></script>
+<script src="/static/js/wave.js"></script>
+<script src="/static/js/md.js"></script>
+<script src="/static/js/editor.js"></script>
+<script src="/static/js/journey.js"></script>
+<script src="/static/js/latplots.js"></script>
+<script src="/static/js/fsm.js"></script>
+<script src="/static/js/lab.js"></script>
+<script src="/static/js/wiring.js"></script>
+<script src="/static/js/core.js"></script>
+<script src="/static/js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,827 @@
+@@ meta
+title: GMII: one byte every 8 ns
+top: gmii_frame_monitor
+clock: clk
+source: rtl/axis_gmii_rx.v takes gmii_rxd, gmii_rx_dv and gmii_rx_er and marks a frame bad (m_axis_tuser on its last byte) when gmii_rx_er was high during it; rtl/axis_gmii_tx.v drives gmii_txd, gmii_tx_en and gmii_tx_er.
+
+@@ lesson
+## The wires between MAC and PHY
+
+The PHY is the chip that turns bits into signals on the cable and back. Between it and the MAC at 1 Gb/s sits **GMII**, the gigabit media independent interface: eight data wires and two control wires in each direction, and one byte per clock at 125 MHz, every 8 ns.
+
+| Receive (PHY to MAC) | Transmit (MAC to PHY) | Meaning |
+|---|---|---|
+| `rxd[7:0]` | `txd[7:0]` | one byte |
+| `rx_dv` | `tx_en` | the byte belongs to a frame |
+| `rx_er` | `tx_er` | something is wrong with this byte |
+| `rx_clk` | `gtx_clk` | 125 MHz; the receive clock comes from the PHY |
+
+verilog-ethernet's receiver takes exactly these three inputs:
+
+```verilog
+input  wire [7:0] gmii_rxd,
+input  wire       gmii_rx_dv,
+input  wire       gmii_rx_er,
+```
+
+The receive clock is recovered from the cable by the PHY, so it is not your clock: that is why the receive path needed the asynchronous FIFO of stage 1. The Kria board's PHY speaks RGMII, a narrower cousin of GMII, and stage 5 converts; until then everything is plain GMII.
+
+## A frame on GMII
+
+`rx_dv` rises with the first preamble byte and falls after the last FCS byte. Every byte in between arrives on its own clock edge, with no gaps: the PHY cannot pause the cable. Between frames `rx_dv` is low for at least the 12-byte gap, and `rxd` carries nothing useful.
+
+```wave
+clk     pppppppppppp
+rx_dv   011111000111
+rxd     x=====x..=== 55 55 .. 4E C1 55 55 55
+rx_er   000000000000
+```
+
+This is a whole frame, squeezed to fit: two preamble bytes, the middle left out (the `..`), the last two FCS bytes `4E C1`, a gap drawn much shorter than its real 12 bytes, and the start of the next frame.
+
+`rx_er` high together with `rx_dv` means the PHY received something it could not decode as a byte. The frame is ruined, and the MAC must drop it, whatever its FCS says. In verilog-ethernet the receiver marks such a frame bad on its last byte. `rx_er` high while `rx_dv` is low means something else (false carrier, carrier extension) and is ignored here.
+
+## Counting a frame
+
+A frame starts when `rx_dv` goes high and ends when it goes low again. To see the end you compare `rx_dv` with its value one clock earlier:
+
+```verilog
+// in the always @* block, with dv_reg holding gmii_rx_dv from one clock ago
+if (gmii_rx_dv) begin
+    count_next = count_reg + 1;            // a byte of the frame
+    if (gmii_rx_er) error_next = 1'b1;     // remember a bad byte
+end else if (dv_reg) begin
+    // rx_dv fell: the frame ended with the byte before this one
+end
+```
+
+At the end, the counts of the frame just finished are copied to the outputs, and the working counters start again from zero, so the next frame is not charged with this one's bytes or errors.
+
+```verilog
+frame_done_next  = 1'b1;
+frame_bytes_next = count_reg;
+frame_error_next = error_reg;
+count_next = 16'd0;
+error_next = 1'b0;
+```
+
+The outputs hold until the next frame ends, so whoever reads them has a whole frame's time to do it.
+
+## How many bytes?
+
+A minimum frame on GMII is 8 + 64 = 72 bytes with `rx_dv` high: preamble, SFD, then 64 bytes from destination to FCS. A maximum one is 8 + 1518 = 1526. The counter must hold 1526, so it needs 11 bits; the task asks for 16 so that it can count jumbo frames later.
+
+## Where it stops working: the error that stays
+
+The two clearing lines are easy to lose:
+
+```verilog
+count_next = 16'd0;
+error_next = 1'b0;     // leave this out and one bad frame poisons all the rest
+```
+
+Forget the second one and the first bad frame poisons every frame after it. In a test that sends one bad frame last, or only good frames, nothing shows. Send a good frame after a bad one, and it is reported bad too. The cure for this kind of mistake in testing is always the same: test the sequence "bad, then good", not just each on its own.
+
+> **Rule:** anything a state machine accumulates during a frame must be cleared when the frame ends, and every testbench should send a clean frame after a dirty one.
+
+## Why not just use rx_dv as the frame?
+
+Because `rx_dv` covers the preamble and SFD too, 8 bytes that are not part of the frame. The next problem finds where the frame proper begins. Counting with `rx_dv` is still the right first step: it is exactly what the PHY promises, and the clock counts it for you.
+
+## Testing: a GMII frame task
+
+Write one task that drives a whole frame onto GMII, byte by byte on the falling edge, with a flag for where to raise `rx_er`, and then holds `rx_dv` low for the gap:
+
+```verilog
+task send_frame;
+    input integer len, er_at;    // bytes after the SFD; the byte with rx_er, or -1
+    integer n;
+    begin
+        for (n = 0; n < 8 + len; n = n + 1) begin
+            @(negedge clk);
+            gmii_rx_dv = 1'b1;
+            gmii_rxd = (n < 7) ? 8'h55 : (n == 7) ? 8'hD5 : n[7:0];
+            gmii_rx_er = (n == er_at);
+        end
+        @(negedge clk) {gmii_rx_dv, gmii_rx_er} = 2'b00;
+        repeat (11) @(negedge clk);
+    end
+endtask
+```
+
+Every stage after this one uses a task like it.
+
+**The plan for your testbench.** From the shell: the clock, `rst`, the three GMII inputs, the monitor, the `send_frame` task above with one more flag for an `rx_er` in the gap, and an `always` block that counts the cycles with `frame_done` high. Then three stories: a minimum frame, checking its length and that `frame_done` was high for one cycle; a frame with `rx_er` on byte 30 followed by a good frame; and a good frame with `rx_er` raised in the gap before the next one.
+
+## Summary
+
+- GMII carries one byte per 8 ns in each direction: `rxd`, `rx_dv`, `rx_er` from the PHY, `txd`, `tx_en`, `tx_er` to it.
+- `rx_dv` is high from the first preamble byte to the last FCS byte, with no gaps.
+- `rx_er` during a frame ruins the frame; outside a frame it is ignored.
+- Detect the end of a frame by comparing `rx_dv` with its value one clock earlier.
+- Clear everything a frame accumulates when it ends, and test a good frame after a bad one.
+
+:::quiz
+How many bytes does `rx_dv` cover for a frame with a 100-byte payload?
+:::answer
+126: 8 for the preamble and SFD, then 14 header bytes, 100 payload bytes and 4 FCS bytes.
+:::
+
+@@ task
+Build `gmii_frame_monitor`, which watches a GMII receive interface and reports each frame when it ends.
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk`, `rst` | input | 1 | clock (the receive clock), synchronous reset |
+| `gmii_rxd`, `gmii_rx_dv`, `gmii_rx_er` | input | 8, 1, 1 | GMII receive |
+| `frame_done` | output | 1 | high for one cycle when a frame has ended |
+| `frame_bytes` | output | 16 | bytes of the last frame with `gmii_rx_dv` high |
+| `frame_error` | output | 1 | the last frame had `gmii_rx_er` high on at least one byte |
+
+1. A frame is a run of edges with `gmii_rx_dv` high; it ends on the first edge with `gmii_rx_dv` low.
+2. On the edge where a frame ends, `frame_done` goes high for one cycle, and `frame_bytes` and `frame_error` take that frame's values. They hold until the next frame ends.
+3. `gmii_rx_er` counts only on edges with `gmii_rx_dv` high.
+4. Each frame starts counting from zero, with no error.
+5. `rst` clears everything.
+
+The starter declares the registers; write the `always @*` block and the clocked block.
+
+Why this module: it is the simplest thing that can watch a PHY, and stage 4's receiver finds the start of each frame on the wire the same way.
+
+## The testbench
+
+Module `tb`. Write a task that sends a frame on GMII. Send frames of different lengths, a frame with `rx_er` in the middle, a good frame right after a bad one, and `rx_er` while `rx_dv` is low. The planted bugs are:
+
+- a monitor that counts one byte too many per frame
+- a monitor whose error flag is never cleared between frames
+- a monitor that takes `gmii_rx_er` while `gmii_rx_dv` is low
+- a monitor whose `frame_done` stays high while the line is idle
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module gmii_frame_monitor (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  gmii_rxd,
+    input  wire        gmii_rx_dv,
+    input  wire        gmii_rx_er,
+
+    output wire        frame_done,
+    output wire [15:0] frame_bytes,
+    output wire        frame_error
+);
+
+reg        dv_reg = 1'b0;           // gmii_rx_dv one clock ago
+reg [15:0] count_reg = 16'd0,       count_next;
+reg        error_reg = 1'b0,        error_next;
+reg        frame_done_reg = 1'b0,   frame_done_next;
+reg [15:0] frame_bytes_reg = 16'd0, frame_bytes_next;
+reg        frame_error_reg = 1'b0,  frame_error_next;
+
+assign frame_done = frame_done_reg;
+assign frame_bytes = frame_bytes_reg;
+assign frame_error = frame_error_reg;
+
+// Your code here: an always @* block with defaults first, and a clocked block with the
+// reset at the end.
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module gmii_frame_monitor (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  gmii_rxd,
+    input  wire        gmii_rx_dv,
+    input  wire        gmii_rx_er,
+
+    output wire        frame_done,
+    output wire [15:0] frame_bytes,
+    output wire        frame_error
+);
+
+reg        dv_reg = 1'b0;
+reg [15:0] count_reg = 16'd0,       count_next;
+reg        error_reg = 1'b0,        error_next;
+reg        frame_done_reg = 1'b0,   frame_done_next;
+reg [15:0] frame_bytes_reg = 16'd0, frame_bytes_next;
+reg        frame_error_reg = 1'b0,  frame_error_next;
+
+assign frame_done = frame_done_reg;
+assign frame_bytes = frame_bytes_reg;
+assign frame_error = frame_error_reg;
+
+always @* begin
+    count_next = count_reg;
+    error_next = error_reg;
+    frame_done_next = 1'b0;
+    frame_bytes_next = frame_bytes_reg;
+    frame_error_next = frame_error_reg;
+
+    if (gmii_rx_dv) begin
+        // a byte of the frame
+        count_next = count_reg + 1;
+        if (gmii_rx_er) begin
+            error_next = 1'b1;
+        end
+    end else if (dv_reg) begin
+        // rx_dv fell: report the frame and start again from zero
+        frame_done_next = 1'b1;
+        frame_bytes_next = count_reg;
+        frame_error_next = error_reg;
+        count_next = 16'd0;
+        error_next = 1'b0;
+    end
+end
+
+always @(posedge clk) begin
+    dv_reg <= gmii_rx_dv;
+    count_reg <= count_next;
+    error_reg <= error_next;
+    frame_done_reg <= frame_done_next;
+    frame_bytes_reg <= frame_bytes_next;
+    frame_error_reg <= frame_error_next;
+
+    if (rst) begin
+        dv_reg <= 1'b0;
+        count_reg <= 16'd0;
+        error_reg <= 1'b0;
+        frame_done_reg <= 1'b0;
+        frame_bytes_reg <= 16'd0;
+        frame_error_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+reg  [7:0]  gmii_rxd = 8'd0;
+reg         gmii_rx_dv = 1'b0;
+reg         gmii_rx_er = 1'b0;
+wire        frame_done;
+wire [15:0] frame_bytes;
+wire        frame_error;
+
+integer errors = 0;
+integer done_pulses = 0;
+
+gmii_frame_monitor dut (
+    .clk(clk), .rst(rst),
+    .gmii_rxd(gmii_rxd), .gmii_rx_dv(gmii_rx_dv), .gmii_rx_er(gmii_rx_er),
+    .frame_done(frame_done), .frame_bytes(frame_bytes), .frame_error(frame_error)
+);
+
+always #4 clk = ~clk;
+
+// count the cycles with frame_done high
+always @(posedge clk) if (!rst && frame_done) done_pulses = done_pulses + 1;
+
+// one frame on GMII: preamble, SFD, len more bytes, then a 12-byte gap, with rx_er raised
+// on byte er_at (or never) and, if gap_er is set, once during the gap
+task send_frame;
+    input integer len;
+    input integer er_at;
+    input         gap_er;
+    integer n;
+    begin
+        for (n = 0; n < 8 + len; n = n + 1) begin
+            @(negedge clk);
+            gmii_rx_dv = 1'b1;
+            gmii_rxd = (n < 7) ? 8'h55 : (n == 7) ? 8'hD5 : n[7:0];
+            gmii_rx_er = (n == er_at);
+        end
+        @(negedge clk);
+        gmii_rx_dv = 1'b0;
+        gmii_rx_er = 1'b0;
+        repeat (5) @(negedge clk);
+        gmii_rx_er = gap_er;
+        @(negedge clk);
+        gmii_rx_er = 1'b0;
+        repeat (5) @(negedge clk);
+    end
+endtask
+
+task expect_frame;
+    input integer bytes;
+    input         bad;
+    input integer count;
+    begin
+        if (frame_bytes !== bytes || frame_error !== bad || done_pulses !== count) begin
+            $display("t=%0d ns: bytes %0d error %b, %0d frame_done cycles; expected %0d %b %0d",
+                     $time, frame_bytes, frame_error, done_pulses, bytes, bad, count);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (3) @(negedge clk);
+    rst = 1'b0;
+
+    // Story 1: a minimum frame, 72 bytes with rx_dv high (a monitor that counts one byte too
+    // many says 73). frame_done must have been high for one cycle only (one that stays high
+    // through the gap counts many).
+    send_frame(64, -1, 1'b0);
+    expect_frame(72, 1'b0, 1);
+
+    // Story 2: a frame with rx_er on byte 30, then a good frame. The second must come out
+    // clean (an error flag that is never cleared poisons it).
+    send_frame(100, 30, 1'b0);
+    expect_frame(108, 1'b1, 2);
+    send_frame(46, -1, 1'b0);
+    expect_frame(54, 1'b0, 3);
+
+    // Story 3: a good frame with rx_er raised during the gap before the next one. rx_er
+    // without rx_dv must not count (a monitor that takes it marks the next frame bad).
+    send_frame(60, -1, 1'b1);
+    expect_frame(68, 1'b0, 4);
+    send_frame(60, -1, 1'b0);
+    expect_frame(68, 1'b0, 5);
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+Two working registers collect the frame in progress: `count_reg` counts edges with `gmii_rx_dv` high, and `error_reg` remembers whether any of them had `gmii_rx_er`. `dv_reg`, the previous value of `gmii_rx_dv`, finds the end: an edge with `gmii_rx_dv` low and `dv_reg` high. On that edge the working values are copied to the outputs and cleared, and `frame_done` is set for that one cycle because its `_next` default is 0.
+
+The model testbench drives frames through a task that can raise `gmii_rx_er` on any byte or during the gap:
+
+- **Story 1, a minimum frame,** expects 72 bytes and one `frame_done` cycle. It catches a monitor that counts one byte too many and a `frame_done` that stays high while the line is idle (the testbench counts every cycle it is high).
+- **Story 2, a bad frame and then a good one,** catches an error flag that is never cleared.
+- **Story 3, `rx_er` during the gap,** catches a monitor that takes `rx_er` while `rx_dv` is low.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+reg  [7:0]  gmii_rxd = 8'd0;
+reg         gmii_rx_dv = 1'b0;
+reg         gmii_rx_er = 1'b0;
+wire        frame_done;
+wire [15:0] frame_bytes;
+wire        frame_error;
+
+gmii_frame_monitor dut (
+    .clk(clk), .rst(rst),
+    .gmii_rxd(gmii_rxd), .gmii_rx_dv(gmii_rx_dv), .gmii_rx_er(gmii_rx_er),
+    .frame_done(frame_done), .frame_bytes(frame_bytes), .frame_error(frame_error)
+);
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer checks = 0;
+integer seed = 202;
+integer i, k, len, er_at, gap, frames = 0;
+
+// model, kept at each rising edge from the inputs: bytes and error of the frame in progress,
+// and what the outputs must show after the edge
+reg        m_dv = 1'b0;
+integer    m_count = 0;
+reg        m_err = 1'b0;
+reg        m_done = 1'b0;
+integer    m_bytes = 0;
+reg        m_frame_err = 1'b0;
+
+always @(posedge clk) begin
+    m_done = 1'b0;
+    if (rst) begin
+        m_dv = 1'b0; m_count = 0; m_err = 1'b0; m_bytes = 0; m_frame_err = 1'b0;
+    end else begin
+        if (gmii_rx_dv) begin
+            m_count = m_count + 1;
+            if (gmii_rx_er) m_err = 1'b1;
+        end else if (m_dv) begin
+            m_done = 1'b1;
+            m_bytes = m_count;
+            m_frame_err = m_err;
+            m_count = 0;
+            m_err = 1'b0;
+        end
+        m_dv = gmii_rx_dv;
+    end
+end
+
+// the outputs are compared on every falling edge
+always @(negedge clk) begin
+    if (!rst) begin
+        checks = checks + 1;
+        if (frame_done !== m_done || frame_bytes !== m_bytes[15:0] || frame_error !== m_frame_err) begin
+            if (errors < 6)
+                $display("t=%0d ns: done %b bytes %0d error %b, expected %b %0d %b", $time,
+                         frame_done, frame_bytes, frame_error, m_done, m_bytes, m_frame_err);
+            errors = errors + 1;
+        end
+    end
+end
+
+// a frame on GMII; er_at is a byte number with rx_er (-1 for none); gap is the idle time
+// after it, with rx_er raised at random during it when gap_er is set
+task send_frame;
+    input integer n_bytes;
+    input integer er;
+    input integer gap_len;
+    input         gap_er;
+    integer n;
+    begin
+        for (n = 0; n < n_bytes; n = n + 1) begin
+            @(negedge clk);
+            gmii_rx_dv = 1'b1;
+            gmii_rxd = (n < 7) ? 8'h55 : (n == 7) ? 8'hD5 : $random(seed);
+            gmii_rx_er = (n == er);
+        end
+        for (n = 0; n < gap_len; n = n + 1) begin
+            @(negedge clk);
+            gmii_rx_dv = 1'b0;
+            gmii_rxd = $random(seed);
+            gmii_rx_er = gap_er && (($unsigned($random(seed)) % 3) == 0);
+        end
+        frames = frames + 1;
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (3) @(negedge clk);
+    rst = 1'b0;
+
+    // directed: minimum and maximum frames, errors on the first, a middle and the last byte,
+    // a good frame after each bad one, rx_er in the gaps, a one-byte frame, a one-cycle gap
+    send_frame(72, -1, 12, 1'b0);
+    send_frame(1526, -1, 12, 1'b0);
+    send_frame(80, 0, 12, 1'b0);
+    send_frame(80, -1, 12, 1'b1);
+    send_frame(80, 40, 12, 1'b0);
+    send_frame(80, -1, 12, 1'b0);
+    send_frame(80, 79, 12, 1'b1);
+    send_frame(80, -1, 12, 1'b1);
+    send_frame(1, -1, 3, 1'b0);
+    send_frame(20, 5, 1, 1'b0);
+    send_frame(20, -1, 1, 1'b0);
+
+    // random frames
+    for (k = 0; k < 120; k = k + 1) begin
+        len = 1 + ($unsigned($random(seed)) % 200);
+        er_at = (($unsigned($random(seed)) % 4) == 0) ? ($unsigned($random(seed)) % len) : -1;
+        gap = 1 + ($unsigned($random(seed)) % 15);
+        send_frame(len, er_at, gap, ($unsigned($random(seed)) % 2) == 0);
+    end
+
+    // a reset in the middle of a frame, then a clean frame
+    @(negedge clk);
+    gmii_rx_dv = 1'b1;
+    gmii_rx_er = 1'b1;
+    repeat (10) @(negedge clk);
+    rst = 1'b1;
+    gmii_rx_dv = 1'b0;
+    gmii_rx_er = 1'b0;
+    @(negedge clk);
+    rst = 1'b0;
+    send_frame(72, -1, 12, 1'b0);
+    @(negedge clk);
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches in %0d checks", errors, checks);
+    $finish;
+end
+
+endmodule
+
+@@ mutant Counts one byte too many per frame
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module gmii_frame_monitor (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  gmii_rxd,
+    input  wire        gmii_rx_dv,
+    input  wire        gmii_rx_er,
+
+    output wire        frame_done,
+    output wire [15:0] frame_bytes,
+    output wire        frame_error
+);
+
+reg        dv_reg = 1'b0;
+reg [15:0] count_reg = 16'd0,       count_next;
+reg        error_reg = 1'b0,        error_next;
+reg        frame_done_reg = 1'b0,   frame_done_next;
+reg [15:0] frame_bytes_reg = 16'd0, frame_bytes_next;
+reg        frame_error_reg = 1'b0,  frame_error_next;
+
+assign frame_done = frame_done_reg;
+assign frame_bytes = frame_bytes_reg;
+assign frame_error = frame_error_reg;
+
+always @* begin
+    count_next = count_reg;
+    error_next = error_reg;
+    frame_done_next = 1'b0;
+    frame_bytes_next = frame_bytes_reg;
+    frame_error_next = frame_error_reg;
+
+    if (gmii_rx_dv) begin
+        count_next = count_reg + 1;
+        if (gmii_rx_er) begin
+            error_next = 1'b1;
+        end
+    end else if (dv_reg) begin
+        frame_done_next = 1'b1;
+        frame_bytes_next = count_reg + 1;
+        frame_error_next = error_reg;
+        count_next = 16'd0;
+        error_next = 1'b0;
+    end
+end
+
+always @(posedge clk) begin
+    dv_reg <= gmii_rx_dv;
+    count_reg <= count_next;
+    error_reg <= error_next;
+    frame_done_reg <= frame_done_next;
+    frame_bytes_reg <= frame_bytes_next;
+    frame_error_reg <= frame_error_next;
+
+    if (rst) begin
+        dv_reg <= 1'b0;
+        count_reg <= 16'd0;
+        error_reg <= 1'b0;
+        frame_done_reg <= 1'b0;
+        frame_bytes_reg <= 16'd0;
+        frame_error_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The error flag is never cleared between frames
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module gmii_frame_monitor (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  gmii_rxd,
+    input  wire        gmii_rx_dv,
+    input  wire        gmii_rx_er,
+
+    output wire        frame_done,
+    output wire [15:0] frame_bytes,
+    output wire        frame_error
+);
+
+reg        dv_reg = 1'b0;
+reg [15:0] count_reg = 16'd0,       count_next;
+reg        error_reg = 1'b0,        error_next;
+reg        frame_done_reg = 1'b0,   frame_done_next;
+reg [15:0] frame_bytes_reg = 16'd0, frame_bytes_next;
+reg        frame_error_reg = 1'b0,  frame_error_next;
+
+assign frame_done = frame_done_reg;
+assign frame_bytes = frame_bytes_reg;
+assign frame_error = frame_error_reg;
+
+always @* begin
+    count_next = count_reg;
+    error_next = error_reg;
+    frame_done_next = 1'b0;
+    frame_bytes_next = frame_bytes_reg;
+    frame_error_next = frame_error_reg;
+
+    if (gmii_rx_dv) begin
+        count_next = count_reg + 1;
+        if (gmii_rx_er) begin
+            error_next = 1'b1;
+        end
+    end else if (dv_reg) begin
+        frame_done_next = 1'b1;
+        frame_bytes_next = count_reg;
+        frame_error_next = error_reg;
+        count_next = 16'd0;
+    end
+end
+
+always @(posedge clk) begin
+    dv_reg <= gmii_rx_dv;
+    count_reg <= count_next;
+    error_reg <= error_next;
+    frame_done_reg <= frame_done_next;
+    frame_bytes_reg <= frame_bytes_next;
+    frame_error_reg <= frame_error_next;
+
+    if (rst) begin
+        dv_reg <= 1'b0;
+        count_reg <= 16'd0;
+        error_reg <= 1'b0;
+        frame_done_reg <= 1'b0;
+        frame_bytes_reg <= 16'd0;
+        frame_error_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Takes gmii_rx_er while gmii_rx_dv is low
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module gmii_frame_monitor (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  gmii_rxd,
+    input  wire        gmii_rx_dv,
+    input  wire        gmii_rx_er,
+
+    output wire        frame_done,
+    output wire [15:0] frame_bytes,
+    output wire        frame_error
+);
+
+reg        dv_reg = 1'b0;
+reg [15:0] count_reg = 16'd0,       count_next;
+reg        error_reg = 1'b0,        error_next;
+reg        frame_done_reg = 1'b0,   frame_done_next;
+reg [15:0] frame_bytes_reg = 16'd0, frame_bytes_next;
+reg        frame_error_reg = 1'b0,  frame_error_next;
+
+assign frame_done = frame_done_reg;
+assign frame_bytes = frame_bytes_reg;
+assign frame_error = frame_error_reg;
+
+always @* begin
+    count_next = count_reg;
+    error_next = error_reg;
+    frame_done_next = 1'b0;
+    frame_bytes_next = frame_bytes_reg;
+    frame_error_next = frame_error_reg;
+
+    if (gmii_rx_er) begin
+        error_next = 1'b1;
+    end
+    if (gmii_rx_dv) begin
+        count_next = count_reg + 1;
+    end else if (dv_reg) begin
+        frame_done_next = 1'b1;
+        frame_bytes_next = count_reg;
+        frame_error_next = error_reg;
+        count_next = 16'd0;
+        error_next = 1'b0;
+    end
+end
+
+always @(posedge clk) begin
+    dv_reg <= gmii_rx_dv;
+    count_reg <= count_next;
+    error_reg <= error_next;
+    frame_done_reg <= frame_done_next;
+    frame_bytes_reg <= frame_bytes_next;
+    frame_error_reg <= frame_error_next;
+
+    if (rst) begin
+        dv_reg <= 1'b0;
+        count_reg <= 16'd0;
+        error_reg <= 1'b0;
+        frame_done_reg <= 1'b0;
+        frame_bytes_reg <= 16'd0;
+        frame_error_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant frame_done stays high while the line is idle
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module gmii_frame_monitor (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  gmii_rxd,
+    input  wire        gmii_rx_dv,
+    input  wire        gmii_rx_er,
+
+    output wire        frame_done,
+    output wire [15:0] frame_bytes,
+    output wire        frame_error
+);
+
+reg        dv_reg = 1'b0;
+reg [15:0] count_reg = 16'd0,       count_next;
+reg        error_reg = 1'b0,        error_next;
+reg        frame_done_reg = 1'b0,   frame_done_next;
+reg [15:0] frame_bytes_reg = 16'd0, frame_bytes_next;
+reg        frame_error_reg = 1'b0,  frame_error_next;
+
+assign frame_done = frame_done_reg;
+assign frame_bytes = frame_bytes_reg;
+assign frame_error = frame_error_reg;
+
+always @* begin
+    count_next = count_reg;
+    error_next = error_reg;
+    frame_done_next = frame_done_reg;
+    frame_bytes_next = frame_bytes_reg;
+    frame_error_next = frame_error_reg;
+
+    if (gmii_rx_dv) begin
+        count_next = count_reg + 1;
+        frame_done_next = 1'b0;
+        if (gmii_rx_er) begin
+            error_next = 1'b1;
+        end
+    end else if (dv_reg) begin
+        frame_done_next = 1'b1;
+        frame_bytes_next = count_reg;
+        frame_error_next = error_reg;
+        count_next = 16'd0;
+        error_next = 1'b0;
+    end
+end
+
+always @(posedge clk) begin
+    dv_reg <= gmii_rx_dv;
+    count_reg <= count_next;
+    error_reg <= error_next;
+    frame_done_reg <= frame_done_next;
+    frame_bytes_reg <= frame_bytes_next;
+    frame_error_reg <= frame_error_next;
+
+    if (rst) begin
+        dv_reg <= 1'b0;
+        count_reg <= 16'd0;
+        error_reg <= 1'b0;
+        frame_done_reg <= 1'b0;
+        frame_bytes_reg <= 16'd0;
+        frame_error_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+Keep `gmii_rx_dv` from one clock ago in `dv_reg`. An edge with `gmii_rx_dv` low and `dv_reg` high is the end of a frame.
+
+@@ hint
+While `gmii_rx_dv` is high, count and collect `gmii_rx_er` into working registers. At the end, copy them to the outputs, clear them, and set `frame_done_next`, whose default is 0. For the testbench: a task that sends a frame with an optional `rx_er` byte and a gap, then a good frame after a bad one, `rx_er` during a gap, and a count of the cycles with `frame_done` high.
+
+@@ hint
+```verilog
+end else if (dv_reg) begin
+    frame_done_next = 1'b1;
+    frame_bytes_next = count_reg;
+    frame_error_next = error_reg;
+    count_next = 16'd0;
+    error_next = 1'b0;
+end
+```

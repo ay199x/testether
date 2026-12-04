@@ -1,0 +1,98 @@
+{
+ "name": "alone",
+ "order": 1,
+ "title": "Alone",
+ "about": "One datagram at a time: each is sent only once the core is idle, every reply out and the transmit pins quiet, and the core already knows the PC's address. This gives the floor of each frame size, and the sweep over size.",
+ "pattern": "alone",
+ "clock": {
+  "rx_ppm": -5,
+  "rx_phase_ns": 1.37
+ },
+ "seed": 1,
+ "quick": 1000,
+ "full": 10000,
+ "variants": [
+  {
+   "key": "64",
+   "label": "64 bytes",
+   "sizes": [
+    [
+     64,
+     1
+    ]
+   ],
+   "quick": 3000,
+   "full": 100000
+  },
+  {
+   "key": "128",
+   "label": "128 bytes",
+   "sizes": [
+    [
+     128,
+     1
+    ]
+   ],
+   "quick": 2000
+  },
+  {
+   "key": "256",
+   "label": "256 bytes",
+   "sizes": [
+    [
+     256,
+     1
+    ]
+   ],
+   "quick": 1500
+  },
+  {
+   "key": "512",
+   "label": "512 bytes",
+   "sizes": [
+    [
+     512,
+     1
+    ]
+   ],
+   "quick": 800
+  },
+  {
+   "key": "594",
+   "label": "594 bytes",
+   "sizes": [
+    [
+     594,
+     1
+    ]
+   ],
+   "quick": 700
+  },
+  {
+   "key": "1024",
+   "label": "1024 bytes",
+   "sizes": [
+    [
+     1024,
+     1
+    ]
+   ],
+   "quick": 400
+  },
+  {
+   "key": "1518",
+   "label": "1518 bytes",
+   "sizes": [
+    [
+     1518,
+     1
+    ]
+   ],
+   "quick": 300
+  }
+ ],
+ "why": {
+  "baseline": "No packet waits for another: each is sent into an idle core. The delay is the core's floor for its size, 24.00 ns a byte plus 318 ns over the 7 sizes: three of its modules hold the whole frame before they pass it on (the receive FIFO, the checksum generator and the transmit FIFO), 8 ns a byte each. It spreads over one 8 ns clock and no more (1850.0 to 1858.0 ns at 64 bytes, 36746.1 to 36754.1 ns at 1518): the frame crosses from the PHY's clock to the board's in the receive FIFO, and the two clocks slide past each other at 5 ppm. There is no tail; docs/LATENCY.md counts the 64-byte case clock by clock.",
+  "fast": "Every packet of every size takes 506.0 ns: the core runs on the PHY's receive clock, so no crossing between two clocks spreads it, and it decides on a request at its UDP header's last byte, byte 41, then sends the reply while the rest of the request comes in, so the delay does not grow with the frame. There is no tail."
+ }
+}

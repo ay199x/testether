@@ -1,0 +1,1149 @@
+@@ meta
+title: Arbiters that hold the grant
+top: arbiter
+clock: clk
+uses: 10-priority-encoder
+source: lib/axis/rtl/arbiter.v with ARB_BLOCK and ARB_BLOCK_ACK; lib/axis/rtl/axis_arb_mux.v sets both to 1 and acknowledges with the last word of each frame.
+
+@@ lesson
+## A frame is not one cycle
+
+The arbiter you built decides afresh on every clock edge. That is fine when each request is for one cycle of service. An Ethernet frame is not: a 64-byte frame takes 64 cycles to pass through an 8-bit stream, and a large one takes 1500. If the arbiter moved the grant to another port halfway through, the output would carry the first half of one frame followed by the second half of another, and both would be garbage.
+
+So when the multiplexer in the next stage merges frames, its arbiter must **block**: once a port has the grant, it keeps it until its frame is finished. The question is how the arbiter learns that the frame is finished.
+
+## Two ways to say "done"
+
+verilog-ethernet's arbiter offers two answers, chosen by a parameter:
+
+- With `ARB_BLOCK_ACK = 0`, the grant is held for as long as the granted port keeps its `request` high. The port says "done" by dropping its request.
+- With `ARB_BLOCK_ACK = 1`, the grant is held until the granted port raises its bit of `acknowledge`. The multiplexer raises it in the cycle that carries the last byte of the frame.
+
+The second is the one the multiplexer uses. A request says "I have a frame waiting"; it can stay high because a *second* frame is already waiting behind the first. Only the acknowledge says that this frame has ended. In `lib/axis/rtl/axis_arb_mux.v` it is the handshake of a last word, masked to the port that has the grant:
+
+```verilog
+assign acknowledge = grant & s_axis_tvalid_reg & {S_COUNT{m_axis_tready_int_reg}}
+                   & (LAST_ENABLE ? s_axis_tlast_reg : {S_COUNT{1'b1}});
+```
+
+You will meet `tvalid`, `tready` and `tlast` in the next stage. For now, read it as "the granted port's last byte is being taken in this cycle".
+
+## Holding comes first
+
+Both modes are a branch that wins over the arbitration, so they go at the top of the decision:
+
+```verilog
+if (ARB_BLOCK && !ARB_BLOCK_ACK && (grant_reg & request)) begin
+    // the granted port still requests: keep everything as it is
+    grant_valid_next   = grant_valid_reg;
+    grant_next         = grant_reg;
+    grant_encoded_next = grant_encoded_reg;
+end else if (ARB_BLOCK && ARB_BLOCK_ACK && grant_valid_reg && !(grant_reg & acknowledge)) begin
+    // the same three lines: no acknowledge from the granted port yet
+end else if (ARB_TYPE_ROUND_ROBIN && masked_request_valid) begin
+    // the arbitration from the last problem
+```
+
+`grant_reg & request` keeps only the request of the port that holds the grant: it is nonzero exactly when that port is still asking. In the same way `grant_reg & acknowledge` picks out the granted port's acknowledge and ignores everyone else's. The mask is not touched while the grant is held, so round robin carries on from the right place afterwards.
+
+Here ports 3 and 2 both ask, in acknowledge mode. Port 3 keeps the grant until it acknowledges; on the next edge the grant moves to port 2:
+
+```wave
+clk     ppppppp
+request =...... c
+ack     0...10.
+grant   ==...=. 0 8 4
+```
+
+Port 3 acknowledges in cycle 4, the cycle carrying its last byte. The arbitration on the edge after it sees that the round has moved on, and grants port 2.
+
+## Where it stops working
+
+Leave out the `grant_reg &`:
+
+```verilog
+end else if (ARB_BLOCK && ARB_BLOCK_ACK && grant_valid_reg && !acknowledge) begin
+```
+
+Now *any* port's acknowledge releases the grant. With one frame in flight that never happens and every test passes. With two multiplexers sharing acknowledge wiring, or a port acknowledging an old grant, the grant jumps away from a port in the middle of its frame.
+
+> **Rule:** a hold condition always looks at the granted port's own bit: `grant_reg & request` or `grant_reg & acknowledge`, never the whole vector.
+
+## Why not let the multiplexer remember?
+
+It could: the multiplexer knows when a frame ends, and it could simply stop asking the arbiter. But then every module that shares something would need the same bookkeeping. Keeping it in the arbiter, behind two parameters, means the multiplexer only has to say "this was the last word", and the arbiter does the rest. That is how verilog-ethernet splits the work.
+
+## Testing a blocking arbiter
+
+The interesting moments are the edges of a hold. Write a short story for each:
+
+```verilog
+// acknowledge mode: port 3 holds the grant while it has not acknowledged
+request = 4'b1100;
+repeat (3) begin
+    @(negedge clk);
+    if (grant !== 4'b1000) errors = errors + 1;
+end
+```
+
+Then let another port acknowledge (nothing may change), drop the granted port's request without acknowledging (nothing may change), and finally acknowledge from the granted port: on that very edge the grant moves on. In request mode, the story that matters is the granted port letting go while another port keeps asking:
+
+```verilog
+// request mode: port 3 drops its request, port 2 is still asking
+request = 4'b0100;
+@(negedge clk);
+if (grant !== 4'b0100) errors = errors + 1;
+```
+
+For random traffic, extend your model with the same two hold rules.
+
+**The plan for your testbench.** Start from your testbench for the last problem: *Copy my testbench from...* above the editor brings it in. Change the two instances to round robin with `ARB_BLOCK = 1`, one with `ARB_BLOCK_ACK = 1` and one with 0, and replace the stories with the edges of a hold, in the order above. A testbench that only checks who wins first misses all four planted bugs, because every one of them is about when a grant ends.
+
+## Summary
+
+- A blocking arbiter keeps the grant until the granted port is done.
+- `ARB_BLOCK_ACK = 0`: done when its request drops. `ARB_BLOCK_ACK = 1`: done when it acknowledges.
+- The hold branches come before the arbitration and leave the mask alone.
+- Always mask the request or acknowledge with `grant_reg`.
+- Test each edge of a hold, including another port's acknowledge.
+
+:::quiz
+Acknowledge mode. Port 3 holds the grant, keeps its request high, and acknowledges. Can it get the grant again on the next edge?
+:::answer
+Yes, if it wins the arbitration that runs after the acknowledge. Under fixed priority with the highest index first it does; under round robin the mask lets another waiting port go first.
+:::
+
+@@ task
+Extend your arbiter with verilog-ethernet's blocking modes. The starter is the last problem's solution with the two new parameters; add the two branches that hold the grant.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `PORTS` | 4 | number of requesters, 2 or more |
+| `ARB_TYPE_ROUND_ROBIN` | 0 | 0: fixed priority; 1: round robin |
+| `ARB_BLOCK` | 0 | 1: keep the grant until the port is done |
+| `ARB_BLOCK_ACK` | 1 | with `ARB_BLOCK = 1`: 1 means done is an acknowledge, 0 means done is the request dropping |
+| `ARB_LSB_HIGH_PRIORITY` | 0 | 0: the highest index has priority; 1: the lowest |
+
+The ports are those of the last problem; `acknowledge` is now used.
+
+1. With `ARB_BLOCK = 0` the arbiter behaves exactly as in the last problem.
+2. With `ARB_BLOCK = 1` and `ARB_BLOCK_ACK = 0`: while the port that holds the grant keeps its `request` bit high, the grant, `grant_valid` and `grant_encoded` stay as they are.
+3. With `ARB_BLOCK = 1` and `ARB_BLOCK_ACK = 1`: while a grant is valid and the port that holds it has not raised its bit of `acknowledge`, they stay as they are. Other ports' acknowledge bits change nothing.
+4. While a grant is held the mask does not change.
+5. When a hold ends, the arbitration of the last problem runs on the same edge.
+
+Why this module: the frame multiplexer in stage 1 holds the grant for a whole frame this way.
+
+## The testbench
+
+Your part of the design is only nine lines, so the weight of this problem is on the testbench. Module `tb`. Test both blocking modes, with two ports asking. The planted bugs are:
+
+- an arbiter that ignores `ARB_BLOCK`, so the grant moves on every cycle
+- an arbiter in request mode that holds the grant while any port requests, not just the granted one
+- an arbiter in acknowledge mode that any port's acknowledge releases
+- an arbiter in acknowledge mode that also lets go when the granted port drops its request
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arbiter #(
+    parameter PORTS = 4,
+    parameter ARB_TYPE_ROUND_ROBIN = 0,
+    parameter ARB_BLOCK = 0,
+    parameter ARB_BLOCK_ACK = 1,
+    parameter ARB_LSB_HIGH_PRIORITY = 0
+) (
+    input  wire                     clk,
+    input  wire                     rst,
+    input  wire [PORTS-1:0]         request,
+    input  wire [PORTS-1:0]         acknowledge,
+    output wire [PORTS-1:0]         grant,
+    output wire                     grant_valid,
+    output wire [$clog2(PORTS)-1:0] grant_encoded
+);
+
+reg [PORTS-1:0]         grant_reg = 0,         grant_next;
+reg                     grant_valid_reg = 0,   grant_valid_next;
+reg [$clog2(PORTS)-1:0] grant_encoded_reg = 0, grant_encoded_next;
+reg [PORTS-1:0]         mask_reg = 0,          mask_next;
+
+assign grant = grant_reg;
+assign grant_valid = grant_valid_reg;
+assign grant_encoded = grant_encoded_reg;
+
+// every request
+wire                     request_valid;
+wire [$clog2(PORTS)-1:0] request_index;
+wire [PORTS-1:0]         request_mask;
+
+priority_encoder #(
+    .WIDTH(PORTS),
+    .LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+)
+priority_encoder_inst (
+    .input_unencoded(request),
+    .output_valid(request_valid),
+    .output_encoded(request_index),
+    .output_unencoded(request_mask)
+);
+
+// only the requests after the last winner
+wire                     masked_request_valid;
+wire [$clog2(PORTS)-1:0] masked_request_index;
+wire [PORTS-1:0]         masked_request_mask;
+
+priority_encoder #(
+    .WIDTH(PORTS),
+    .LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+)
+priority_encoder_masked (
+    .input_unencoded(request & mask_reg),
+    .output_valid(masked_request_valid),
+    .output_encoded(masked_request_index),
+    .output_unencoded(masked_request_mask)
+);
+
+always @* begin
+    grant_next = 0;
+    grant_valid_next = 0;
+    grant_encoded_next = 0;
+    mask_next = mask_reg;
+
+    // Your code here: two branches that hold the grant, before the arbitration below.
+
+    if (ARB_TYPE_ROUND_ROBIN && masked_request_valid) begin
+        // round robin: a port after the last winner is asking
+        grant_valid_next = 1'b1;
+        grant_next = masked_request_mask;
+        grant_encoded_next = masked_request_index;
+        if (ARB_LSB_HIGH_PRIORITY) begin
+            mask_next = {PORTS{1'b1}} << (masked_request_index + 1);
+        end else begin
+            mask_next = {PORTS{1'b1}} >> (PORTS - masked_request_index);
+        end
+    end else if (request_valid) begin
+        // fixed priority, or a new round of round robin
+        grant_valid_next = 1'b1;
+        grant_next = request_mask;
+        grant_encoded_next = request_index;
+        if (ARB_LSB_HIGH_PRIORITY) begin
+            mask_next = {PORTS{1'b1}} << (request_index + 1);
+        end else begin
+            mask_next = {PORTS{1'b1}} >> (PORTS - request_index);
+        end
+    end
+end
+
+always @(posedge clk) begin
+    grant_reg <= grant_next;
+    grant_valid_reg <= grant_valid_next;
+    grant_encoded_reg <= grant_encoded_next;
+    mask_reg <= mask_next;
+
+    if (rst) begin
+        grant_reg <= 0;
+        grant_valid_reg <= 0;
+        grant_encoded_reg <= 0;
+        mask_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arbiter #(
+    parameter PORTS = 4,
+    parameter ARB_TYPE_ROUND_ROBIN = 0,
+    parameter ARB_BLOCK = 0,
+    parameter ARB_BLOCK_ACK = 1,
+    parameter ARB_LSB_HIGH_PRIORITY = 0
+) (
+    input  wire                     clk,
+    input  wire                     rst,
+    input  wire [PORTS-1:0]         request,
+    input  wire [PORTS-1:0]         acknowledge,
+    output wire [PORTS-1:0]         grant,
+    output wire                     grant_valid,
+    output wire [$clog2(PORTS)-1:0] grant_encoded
+);
+
+reg [PORTS-1:0]         grant_reg = 0,         grant_next;
+reg                     grant_valid_reg = 0,   grant_valid_next;
+reg [$clog2(PORTS)-1:0] grant_encoded_reg = 0, grant_encoded_next;
+reg [PORTS-1:0]         mask_reg = 0,          mask_next;
+
+assign grant = grant_reg;
+assign grant_valid = grant_valid_reg;
+assign grant_encoded = grant_encoded_reg;
+
+// every request
+wire                     request_valid;
+wire [$clog2(PORTS)-1:0] request_index;
+wire [PORTS-1:0]         request_mask;
+
+priority_encoder #(
+    .WIDTH(PORTS),
+    .LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+)
+priority_encoder_inst (
+    .input_unencoded(request),
+    .output_valid(request_valid),
+    .output_encoded(request_index),
+    .output_unencoded(request_mask)
+);
+
+// only the requests after the last winner
+wire                     masked_request_valid;
+wire [$clog2(PORTS)-1:0] masked_request_index;
+wire [PORTS-1:0]         masked_request_mask;
+
+priority_encoder #(
+    .WIDTH(PORTS),
+    .LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+)
+priority_encoder_masked (
+    .input_unencoded(request & mask_reg),
+    .output_valid(masked_request_valid),
+    .output_encoded(masked_request_index),
+    .output_unencoded(masked_request_mask)
+);
+
+always @* begin
+    grant_next = 0;
+    grant_valid_next = 0;
+    grant_encoded_next = 0;
+    mask_next = mask_reg;
+
+    if (ARB_BLOCK && !ARB_BLOCK_ACK && (grant_reg & request)) begin
+        // the granted port still requests: hold the grant
+        grant_valid_next = grant_valid_reg;
+        grant_next = grant_reg;
+        grant_encoded_next = grant_encoded_reg;
+    end else if (ARB_BLOCK && ARB_BLOCK_ACK && grant_valid_reg && !(grant_reg & acknowledge)) begin
+        // the granted port has not acknowledged yet: hold the grant
+        grant_valid_next = grant_valid_reg;
+        grant_next = grant_reg;
+        grant_encoded_next = grant_encoded_reg;
+    end else if (ARB_TYPE_ROUND_ROBIN && masked_request_valid) begin
+        // round robin: a port after the last winner is asking
+        grant_valid_next = 1'b1;
+        grant_next = masked_request_mask;
+        grant_encoded_next = masked_request_index;
+        if (ARB_LSB_HIGH_PRIORITY) begin
+            mask_next = {PORTS{1'b1}} << (masked_request_index + 1);
+        end else begin
+            mask_next = {PORTS{1'b1}} >> (PORTS - masked_request_index);
+        end
+    end else if (request_valid) begin
+        // fixed priority, or a new round of round robin
+        grant_valid_next = 1'b1;
+        grant_next = request_mask;
+        grant_encoded_next = request_index;
+        if (ARB_LSB_HIGH_PRIORITY) begin
+            mask_next = {PORTS{1'b1}} << (request_index + 1);
+        end else begin
+            mask_next = {PORTS{1'b1}} >> (PORTS - request_index);
+        end
+    end
+end
+
+always @(posedge clk) begin
+    grant_reg <= grant_next;
+    grant_valid_reg <= grant_valid_next;
+    grant_encoded_reg <= grant_encoded_next;
+    mask_reg <= mask_next;
+
+    if (rst) begin
+        grant_reg <= 0;
+        grant_valid_reg <= 0;
+        grant_encoded_reg <= 0;
+        mask_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk         = 1'b0;
+reg        rst         = 1'b0;
+reg  [3:0] request     = 4'b0000;
+reg  [3:0] acknowledge = 4'b0000;
+wire [3:0] grant_ack, grant_req;
+wire       valid_ack, valid_req;
+wire [1:0] enc_ack, enc_req;
+
+integer errors = 0;
+
+// both blocking modes, round robin, highest index first
+arbiter #(.PORTS(4), .ARB_TYPE_ROUND_ROBIN(1), .ARB_BLOCK(1), .ARB_BLOCK_ACK(1)) dut_ack (
+    .clk(clk), .rst(rst), .request(request), .acknowledge(acknowledge),
+    .grant(grant_ack), .grant_valid(valid_ack), .grant_encoded(enc_ack));
+arbiter #(.PORTS(4), .ARB_TYPE_ROUND_ROBIN(1), .ARB_BLOCK(1), .ARB_BLOCK_ACK(0)) dut_req (
+    .clk(clk), .rst(rst), .request(request), .acknowledge(acknowledge),
+    .grant(grant_req), .grant_valid(valid_req), .grant_encoded(enc_req));
+
+always #4 clk = ~clk;
+
+task expect_ack;
+    input [3:0] expected;
+    begin
+        @(negedge clk);
+        if (grant_ack !== expected) begin
+            $display("t=%0d ns: acknowledge mode: grant = %b, expected %b", $time, grant_ack, expected);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+task expect_req;
+    input [3:0] expected;
+    begin
+        @(negedge clk);
+        if (grant_req !== expected) begin
+            $display("t=%0d ns: request mode: grant = %b, expected %b", $time, grant_req, expected);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    @(negedge clk);
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+
+    // acknowledge mode: the grant stays with port 3 while it has not acknowledged,
+    // which catches an arbiter that ignores ARB_BLOCK
+    request = 4'b1100;
+    expect_ack(4'b1000);
+    expect_ack(4'b1000);
+    // another port's acknowledge must not release it
+    acknowledge = 4'b0100;
+    expect_ack(4'b1000);
+    acknowledge = 4'b0000;
+    // port 3 dropping its request without acknowledging must not release it either
+    request = 4'b0100;
+    expect_ack(4'b1000);
+    expect_ack(4'b1000);
+    // port 3 acknowledges: on that edge the grant moves to port 2
+    acknowledge = 4'b1000;
+    expect_ack(4'b0100);
+    acknowledge = 4'b0000;
+    expect_ack(4'b0100);
+
+    // request mode: port 3 holds while it requests; when it drops, port 2 must get the
+    // grant even though port 2 is still asking (an arbiter that holds on any request does not move)
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+    request = 4'b1100;
+    expect_req(4'b1000);
+    expect_req(4'b1000);
+    request = 4'b0100;
+    expect_req(4'b0100);
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+Two branches at the top of the decision, one per mode, each copying the current grant into the `_next` values. They come before the arbitration so that a held grant always wins, and they leave `mask_next` at its default `mask_reg`, so round robin resumes in the right place. The acknowledge branch also needs `grant_valid_reg`: with no grant at all there is nothing to hold, whatever `acknowledge` says.
+
+The model testbench runs both modes side by side:
+
+- **Port 3 keeping the grant for several cycles** catches the arbiter that ignores `ARB_BLOCK`.
+- **Port 2's acknowledge while port 3 holds the grant** catches the release by any acknowledge.
+- **Port 3 dropping its request without acknowledging** catches the acknowledge mode that also watches the request.
+- **Request mode, port 3 dropping while port 2 still asks** catches the hold on any request: the grant must move to port 2 on the next edge.
+
+> **In the real code:** `lib/axis/rtl/axis_arb_mux.v` sets `ARB_BLOCK` and `ARB_BLOCK_ACK` to 1 and drives `acknowledge` with the granted input's `tvalid && tready && tlast`: the handshake of the last word of a frame.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk         = 1'b0;
+reg        rst         = 1'b0;
+reg  [3:0] request     = 4'b0000;
+reg  [3:0] acknowledge = 4'b0000;
+
+// request mode and acknowledge mode under round robin, acknowledge mode under fixed
+// priority with the lowest index first (three ports), and the smallest arbiter without blocking
+wire [3:0] g_r;  wire v_r;  wire [1:0] e_r;
+wire [3:0] g_k;  wire v_k;  wire [1:0] e_k;
+wire [2:0] g_f;  wire v_f;  wire [1:0] e_f;
+wire [1:0] g_n;  wire v_n;  wire [0:0] e_n;
+
+arbiter #(.PORTS(4), .ARB_TYPE_ROUND_ROBIN(1), .ARB_BLOCK(1), .ARB_BLOCK_ACK(0), .ARB_LSB_HIGH_PRIORITY(0)) dut_r (
+    .clk(clk), .rst(rst), .request(request), .acknowledge(acknowledge), .grant(g_r), .grant_valid(v_r), .grant_encoded(e_r));
+arbiter #(.PORTS(4), .ARB_TYPE_ROUND_ROBIN(1), .ARB_BLOCK(1), .ARB_BLOCK_ACK(1), .ARB_LSB_HIGH_PRIORITY(0)) dut_k (
+    .clk(clk), .rst(rst), .request(request), .acknowledge(acknowledge), .grant(g_k), .grant_valid(v_k), .grant_encoded(e_k));
+arbiter #(.PORTS(3), .ARB_TYPE_ROUND_ROBIN(0), .ARB_BLOCK(1), .ARB_BLOCK_ACK(1), .ARB_LSB_HIGH_PRIORITY(1)) dut_f (
+    .clk(clk), .rst(rst), .request(request[2:0]), .acknowledge(acknowledge[2:0]), .grant(g_f), .grant_valid(v_f), .grant_encoded(e_f));
+arbiter #(.PORTS(2), .ARB_TYPE_ROUND_ROBIN(1), .ARB_BLOCK(0), .ARB_BLOCK_ACK(1), .ARB_LSB_HIGH_PRIORITY(0)) dut_n (
+    .clk(clk), .rst(rst), .request(request[1:0]), .acknowledge(acknowledge[1:0]), .grant(g_n), .grant_valid(v_n), .grant_encoded(e_n));
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer checks = 0;
+integer i;
+integer seed = 12;
+
+// model: as in the last problem, the next winner is found by walking round the ports from
+// the last winner. On top of that, each arbiter keeps its grant while its hold rule says so.
+function integer next_winner;
+    input integer ports;
+    input integer rr;
+    input integer lsb_first;
+    input integer last;
+    input [3:0]   req;
+    integer k, idx, start;
+    begin
+        next_winner = -1;
+        if (!rr || last < 0) start = lsb_first ? ports - 1 : 0;
+        else start = last;
+        for (k = 1; k <= ports; k = k + 1) begin
+            idx = lsb_first ? (start + k) % ports : (start - k + ports) % ports;
+            if (req[idx] && next_winner < 0) next_winner = idx;
+        end
+    end
+endfunction
+
+integer last_r, last_k, last_n;
+integer own_r, own_k, own_f, own_n;      // index of the port holding the grant, or -1
+integer w;
+
+function [3:0] onehot;
+    input integer idx;
+    begin
+        onehot = (idx < 0) ? 4'd0 : (4'd1 << idx);
+    end
+endfunction
+
+initial begin
+    last_r = -1; last_k = -1; last_n = -1;
+    own_r = -1; own_k = -1; own_f = -1; own_n = -1;
+end
+
+always @(posedge clk) begin
+    if (rst) begin
+        last_r = -1; last_k = -1; last_n = -1;
+        own_r = -1; own_k = -1; own_f = -1; own_n = -1;
+    end else begin
+        // request mode: hold while the owner still requests
+        if (!(own_r >= 0 && request[own_r])) begin
+            w = next_winner(4, 1, 0, last_r, request);
+            own_r = w;
+            if (w >= 0) last_r = w;
+        end
+        // acknowledge mode: hold while there is an owner and it has not acknowledged
+        if (!(own_k >= 0 && !acknowledge[own_k])) begin
+            w = next_winner(4, 1, 0, last_k, request);
+            own_k = w;
+            if (w >= 0) last_k = w;
+        end
+        if (!(own_f >= 0 && !acknowledge[own_f])) begin
+            own_f = next_winner(3, 0, 1, -1, request & 4'b0111);
+        end
+        // no blocking: decide afresh every cycle
+        w = next_winner(2, 1, 0, last_n, request & 4'b0011);
+        own_n = w;
+        if (w >= 0) last_n = w;
+    end
+end
+
+always @(negedge clk) begin
+    checks = checks + 1;
+    if (g_r !== onehot(own_r)      || v_r !== (own_r >= 0) || (own_r >= 0 && e_r !== own_r) ||
+        g_k !== onehot(own_k)      || v_k !== (own_k >= 0) || (own_k >= 0 && e_k !== own_k) ||
+        g_f !== onehot(own_f)      || v_f !== (own_f >= 0) || (own_f >= 0 && e_f !== own_f) ||
+        g_n !== onehot(own_n)      || v_n !== (own_n >= 0) || (own_n >= 0 && e_n !== own_n)) begin
+        if (errors < 6)
+            $display("t=%0d ns: request = %b, acknowledge = %b: grants %b %b %b %b, expected %b %b %b %b",
+                     $time, request, acknowledge, g_r, g_k, g_f, g_n,
+                     onehot(own_r), onehot(own_k), onehot(own_f) & 4'b0111, onehot(own_n) & 4'b0011);
+        errors = errors + 1;
+    end
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    @(negedge clk);
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+
+    // directed: two ports ask; holds, a foreign acknowledge, a dropped request, the real acknowledge
+    request = 4'b1100;
+    repeat (3) @(negedge clk);
+    acknowledge = 4'b0100;
+    @(negedge clk);
+    acknowledge = 4'b0000;
+    request = 4'b0100;
+    repeat (2) @(negedge clk);
+    acknowledge = 4'b1000;
+    @(negedge clk);
+    acknowledge = 4'b0000;
+    repeat (2) @(negedge clk);
+    acknowledge = 4'b0100;
+    @(negedge clk);
+    acknowledge = 4'b0000;
+    request = 4'b0000;
+    repeat (2) @(negedge clk);
+
+    // directed: everyone asks, and each owner acknowledges after a few cycles
+    request = 4'b1111;
+    for (i = 0; i < 10; i = i + 1) begin
+        repeat (2) @(negedge clk);
+        acknowledge = 4'b1111;
+        @(negedge clk);
+        acknowledge = 4'b0000;
+    end
+
+    // directed: request mode, the owner drops while others keep asking
+    request = 4'b1011;
+    repeat (2) @(negedge clk);
+    request = 4'b0011;
+    repeat (2) @(negedge clk);
+    request = 4'b0001;
+    repeat (2) @(negedge clk);
+    request = 4'b0000;
+    @(negedge clk);
+
+    // random: requests and sparse acknowledges, with an occasional reset
+    for (i = 0; i < 4000; i = i + 1) begin
+        if ($unsigned($random(seed)) % 3 == 0) request = $random(seed);
+        acknowledge = ($unsigned($random(seed)) % 4 == 0) ? $random(seed) : 4'b0000;
+        rst = ($unsigned($random(seed)) % 300) == 0;
+        @(negedge clk);
+    end
+    rst = 1'b0;
+    request = 4'b0000;
+    acknowledge = 4'b0000;
+    @(negedge clk);
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches in %0d checks", errors, checks);
+    $finish;
+end
+
+endmodule
+
+@@ mutant ARB_BLOCK is ignored: the grant moves on every cycle as in the last problem
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arbiter #(
+    parameter PORTS = 4,
+    parameter ARB_TYPE_ROUND_ROBIN = 0,
+    parameter ARB_BLOCK = 0,
+    parameter ARB_BLOCK_ACK = 1,
+    parameter ARB_LSB_HIGH_PRIORITY = 0
+) (
+    input  wire                     clk,
+    input  wire                     rst,
+    input  wire [PORTS-1:0]         request,
+    input  wire [PORTS-1:0]         acknowledge,
+    output wire [PORTS-1:0]         grant,
+    output wire                     grant_valid,
+    output wire [$clog2(PORTS)-1:0] grant_encoded
+);
+
+reg [PORTS-1:0]         grant_reg = 0,         grant_next;
+reg                     grant_valid_reg = 0,   grant_valid_next;
+reg [$clog2(PORTS)-1:0] grant_encoded_reg = 0, grant_encoded_next;
+reg [PORTS-1:0]         mask_reg = 0,          mask_next;
+
+assign grant = grant_reg;
+assign grant_valid = grant_valid_reg;
+assign grant_encoded = grant_encoded_reg;
+
+// every request
+wire                     request_valid;
+wire [$clog2(PORTS)-1:0] request_index;
+wire [PORTS-1:0]         request_mask;
+
+priority_encoder #(
+    .WIDTH(PORTS),
+    .LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+)
+priority_encoder_inst (
+    .input_unencoded(request),
+    .output_valid(request_valid),
+    .output_encoded(request_index),
+    .output_unencoded(request_mask)
+);
+
+// only the requests after the last winner
+wire                     masked_request_valid;
+wire [$clog2(PORTS)-1:0] masked_request_index;
+wire [PORTS-1:0]         masked_request_mask;
+
+priority_encoder #(
+    .WIDTH(PORTS),
+    .LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+)
+priority_encoder_masked (
+    .input_unencoded(request & mask_reg),
+    .output_valid(masked_request_valid),
+    .output_encoded(masked_request_index),
+    .output_unencoded(masked_request_mask)
+);
+
+always @* begin
+    grant_next = 0;
+    grant_valid_next = 0;
+    grant_encoded_next = 0;
+    mask_next = mask_reg;
+
+    if (1'b0) begin
+        // the granted port still requests: hold the grant
+        grant_valid_next = grant_valid_reg;
+        grant_next = grant_reg;
+        grant_encoded_next = grant_encoded_reg;
+    end else if (1'b0) begin
+        // the granted port has not acknowledged yet: hold the grant
+        grant_valid_next = grant_valid_reg;
+        grant_next = grant_reg;
+        grant_encoded_next = grant_encoded_reg;
+    end else if (ARB_TYPE_ROUND_ROBIN && masked_request_valid) begin
+        // round robin: a port after the last winner is asking
+        grant_valid_next = 1'b1;
+        grant_next = masked_request_mask;
+        grant_encoded_next = masked_request_index;
+        if (ARB_LSB_HIGH_PRIORITY) begin
+            mask_next = {PORTS{1'b1}} << (masked_request_index + 1);
+        end else begin
+            mask_next = {PORTS{1'b1}} >> (PORTS - masked_request_index);
+        end
+    end else if (request_valid) begin
+        // fixed priority, or a new round of round robin
+        grant_valid_next = 1'b1;
+        grant_next = request_mask;
+        grant_encoded_next = request_index;
+        if (ARB_LSB_HIGH_PRIORITY) begin
+            mask_next = {PORTS{1'b1}} << (request_index + 1);
+        end else begin
+            mask_next = {PORTS{1'b1}} >> (PORTS - request_index);
+        end
+    end
+end
+
+always @(posedge clk) begin
+    grant_reg <= grant_next;
+    grant_valid_reg <= grant_valid_next;
+    grant_encoded_reg <= grant_encoded_next;
+    mask_reg <= mask_next;
+
+    if (rst) begin
+        grant_reg <= 0;
+        grant_valid_reg <= 0;
+        grant_encoded_reg <= 0;
+        mask_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant In request mode the grant is held while any port requests, not just the one that holds it
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arbiter #(
+    parameter PORTS = 4,
+    parameter ARB_TYPE_ROUND_ROBIN = 0,
+    parameter ARB_BLOCK = 0,
+    parameter ARB_BLOCK_ACK = 1,
+    parameter ARB_LSB_HIGH_PRIORITY = 0
+) (
+    input  wire                     clk,
+    input  wire                     rst,
+    input  wire [PORTS-1:0]         request,
+    input  wire [PORTS-1:0]         acknowledge,
+    output wire [PORTS-1:0]         grant,
+    output wire                     grant_valid,
+    output wire [$clog2(PORTS)-1:0] grant_encoded
+);
+
+reg [PORTS-1:0]         grant_reg = 0,         grant_next;
+reg                     grant_valid_reg = 0,   grant_valid_next;
+reg [$clog2(PORTS)-1:0] grant_encoded_reg = 0, grant_encoded_next;
+reg [PORTS-1:0]         mask_reg = 0,          mask_next;
+
+assign grant = grant_reg;
+assign grant_valid = grant_valid_reg;
+assign grant_encoded = grant_encoded_reg;
+
+// every request
+wire                     request_valid;
+wire [$clog2(PORTS)-1:0] request_index;
+wire [PORTS-1:0]         request_mask;
+
+priority_encoder #(
+    .WIDTH(PORTS),
+    .LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+)
+priority_encoder_inst (
+    .input_unencoded(request),
+    .output_valid(request_valid),
+    .output_encoded(request_index),
+    .output_unencoded(request_mask)
+);
+
+// only the requests after the last winner
+wire                     masked_request_valid;
+wire [$clog2(PORTS)-1:0] masked_request_index;
+wire [PORTS-1:0]         masked_request_mask;
+
+priority_encoder #(
+    .WIDTH(PORTS),
+    .LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+)
+priority_encoder_masked (
+    .input_unencoded(request & mask_reg),
+    .output_valid(masked_request_valid),
+    .output_encoded(masked_request_index),
+    .output_unencoded(masked_request_mask)
+);
+
+always @* begin
+    grant_next = 0;
+    grant_valid_next = 0;
+    grant_encoded_next = 0;
+    mask_next = mask_reg;
+
+    if (ARB_BLOCK && !ARB_BLOCK_ACK && grant_valid_reg && request) begin
+        // the granted port still requests: hold the grant
+        grant_valid_next = grant_valid_reg;
+        grant_next = grant_reg;
+        grant_encoded_next = grant_encoded_reg;
+    end else if (ARB_BLOCK && ARB_BLOCK_ACK && grant_valid_reg && !(grant_reg & acknowledge)) begin
+        // the granted port has not acknowledged yet: hold the grant
+        grant_valid_next = grant_valid_reg;
+        grant_next = grant_reg;
+        grant_encoded_next = grant_encoded_reg;
+    end else if (ARB_TYPE_ROUND_ROBIN && masked_request_valid) begin
+        // round robin: a port after the last winner is asking
+        grant_valid_next = 1'b1;
+        grant_next = masked_request_mask;
+        grant_encoded_next = masked_request_index;
+        if (ARB_LSB_HIGH_PRIORITY) begin
+            mask_next = {PORTS{1'b1}} << (masked_request_index + 1);
+        end else begin
+            mask_next = {PORTS{1'b1}} >> (PORTS - masked_request_index);
+        end
+    end else if (request_valid) begin
+        // fixed priority, or a new round of round robin
+        grant_valid_next = 1'b1;
+        grant_next = request_mask;
+        grant_encoded_next = request_index;
+        if (ARB_LSB_HIGH_PRIORITY) begin
+            mask_next = {PORTS{1'b1}} << (request_index + 1);
+        end else begin
+            mask_next = {PORTS{1'b1}} >> (PORTS - request_index);
+        end
+    end
+end
+
+always @(posedge clk) begin
+    grant_reg <= grant_next;
+    grant_valid_reg <= grant_valid_next;
+    grant_encoded_reg <= grant_encoded_next;
+    mask_reg <= mask_next;
+
+    if (rst) begin
+        grant_reg <= 0;
+        grant_valid_reg <= 0;
+        grant_encoded_reg <= 0;
+        mask_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant In acknowledge mode any port's acknowledge releases the grant
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arbiter #(
+    parameter PORTS = 4,
+    parameter ARB_TYPE_ROUND_ROBIN = 0,
+    parameter ARB_BLOCK = 0,
+    parameter ARB_BLOCK_ACK = 1,
+    parameter ARB_LSB_HIGH_PRIORITY = 0
+) (
+    input  wire                     clk,
+    input  wire                     rst,
+    input  wire [PORTS-1:0]         request,
+    input  wire [PORTS-1:0]         acknowledge,
+    output wire [PORTS-1:0]         grant,
+    output wire                     grant_valid,
+    output wire [$clog2(PORTS)-1:0] grant_encoded
+);
+
+reg [PORTS-1:0]         grant_reg = 0,         grant_next;
+reg                     grant_valid_reg = 0,   grant_valid_next;
+reg [$clog2(PORTS)-1:0] grant_encoded_reg = 0, grant_encoded_next;
+reg [PORTS-1:0]         mask_reg = 0,          mask_next;
+
+assign grant = grant_reg;
+assign grant_valid = grant_valid_reg;
+assign grant_encoded = grant_encoded_reg;
+
+// every request
+wire                     request_valid;
+wire [$clog2(PORTS)-1:0] request_index;
+wire [PORTS-1:0]         request_mask;
+
+priority_encoder #(
+    .WIDTH(PORTS),
+    .LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+)
+priority_encoder_inst (
+    .input_unencoded(request),
+    .output_valid(request_valid),
+    .output_encoded(request_index),
+    .output_unencoded(request_mask)
+);
+
+// only the requests after the last winner
+wire                     masked_request_valid;
+wire [$clog2(PORTS)-1:0] masked_request_index;
+wire [PORTS-1:0]         masked_request_mask;
+
+priority_encoder #(
+    .WIDTH(PORTS),
+    .LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+)
+priority_encoder_masked (
+    .input_unencoded(request & mask_reg),
+    .output_valid(masked_request_valid),
+    .output_encoded(masked_request_index),
+    .output_unencoded(masked_request_mask)
+);
+
+always @* begin
+    grant_next = 0;
+    grant_valid_next = 0;
+    grant_encoded_next = 0;
+    mask_next = mask_reg;
+
+    if (ARB_BLOCK && !ARB_BLOCK_ACK && (grant_reg & request)) begin
+        // the granted port still requests: hold the grant
+        grant_valid_next = grant_valid_reg;
+        grant_next = grant_reg;
+        grant_encoded_next = grant_encoded_reg;
+    end else if (ARB_BLOCK && ARB_BLOCK_ACK && grant_valid_reg && !acknowledge) begin
+        // the granted port has not acknowledged yet: hold the grant
+        grant_valid_next = grant_valid_reg;
+        grant_next = grant_reg;
+        grant_encoded_next = grant_encoded_reg;
+    end else if (ARB_TYPE_ROUND_ROBIN && masked_request_valid) begin
+        // round robin: a port after the last winner is asking
+        grant_valid_next = 1'b1;
+        grant_next = masked_request_mask;
+        grant_encoded_next = masked_request_index;
+        if (ARB_LSB_HIGH_PRIORITY) begin
+            mask_next = {PORTS{1'b1}} << (masked_request_index + 1);
+        end else begin
+            mask_next = {PORTS{1'b1}} >> (PORTS - masked_request_index);
+        end
+    end else if (request_valid) begin
+        // fixed priority, or a new round of round robin
+        grant_valid_next = 1'b1;
+        grant_next = request_mask;
+        grant_encoded_next = request_index;
+        if (ARB_LSB_HIGH_PRIORITY) begin
+            mask_next = {PORTS{1'b1}} << (request_index + 1);
+        end else begin
+            mask_next = {PORTS{1'b1}} >> (PORTS - request_index);
+        end
+    end
+end
+
+always @(posedge clk) begin
+    grant_reg <= grant_next;
+    grant_valid_reg <= grant_valid_next;
+    grant_encoded_reg <= grant_encoded_next;
+    mask_reg <= mask_next;
+
+    if (rst) begin
+        grant_reg <= 0;
+        grant_valid_reg <= 0;
+        grant_encoded_reg <= 0;
+        mask_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant In acknowledge mode the grant is also released when the granted port drops its request
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arbiter #(
+    parameter PORTS = 4,
+    parameter ARB_TYPE_ROUND_ROBIN = 0,
+    parameter ARB_BLOCK = 0,
+    parameter ARB_BLOCK_ACK = 1,
+    parameter ARB_LSB_HIGH_PRIORITY = 0
+) (
+    input  wire                     clk,
+    input  wire                     rst,
+    input  wire [PORTS-1:0]         request,
+    input  wire [PORTS-1:0]         acknowledge,
+    output wire [PORTS-1:0]         grant,
+    output wire                     grant_valid,
+    output wire [$clog2(PORTS)-1:0] grant_encoded
+);
+
+reg [PORTS-1:0]         grant_reg = 0,         grant_next;
+reg                     grant_valid_reg = 0,   grant_valid_next;
+reg [$clog2(PORTS)-1:0] grant_encoded_reg = 0, grant_encoded_next;
+reg [PORTS-1:0]         mask_reg = 0,          mask_next;
+
+assign grant = grant_reg;
+assign grant_valid = grant_valid_reg;
+assign grant_encoded = grant_encoded_reg;
+
+// every request
+wire                     request_valid;
+wire [$clog2(PORTS)-1:0] request_index;
+wire [PORTS-1:0]         request_mask;
+
+priority_encoder #(
+    .WIDTH(PORTS),
+    .LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+)
+priority_encoder_inst (
+    .input_unencoded(request),
+    .output_valid(request_valid),
+    .output_encoded(request_index),
+    .output_unencoded(request_mask)
+);
+
+// only the requests after the last winner
+wire                     masked_request_valid;
+wire [$clog2(PORTS)-1:0] masked_request_index;
+wire [PORTS-1:0]         masked_request_mask;
+
+priority_encoder #(
+    .WIDTH(PORTS),
+    .LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+)
+priority_encoder_masked (
+    .input_unencoded(request & mask_reg),
+    .output_valid(masked_request_valid),
+    .output_encoded(masked_request_index),
+    .output_unencoded(masked_request_mask)
+);
+
+always @* begin
+    grant_next = 0;
+    grant_valid_next = 0;
+    grant_encoded_next = 0;
+    mask_next = mask_reg;
+
+    if (ARB_BLOCK && !ARB_BLOCK_ACK && (grant_reg & request)) begin
+        // the granted port still requests: hold the grant
+        grant_valid_next = grant_valid_reg;
+        grant_next = grant_reg;
+        grant_encoded_next = grant_encoded_reg;
+    end else if (ARB_BLOCK && ARB_BLOCK_ACK && grant_valid_reg && !(grant_reg & acknowledge) && (grant_reg & request)) begin
+        // the granted port has not acknowledged yet: hold the grant
+        grant_valid_next = grant_valid_reg;
+        grant_next = grant_reg;
+        grant_encoded_next = grant_encoded_reg;
+    end else if (ARB_TYPE_ROUND_ROBIN && masked_request_valid) begin
+        // round robin: a port after the last winner is asking
+        grant_valid_next = 1'b1;
+        grant_next = masked_request_mask;
+        grant_encoded_next = masked_request_index;
+        if (ARB_LSB_HIGH_PRIORITY) begin
+            mask_next = {PORTS{1'b1}} << (masked_request_index + 1);
+        end else begin
+            mask_next = {PORTS{1'b1}} >> (PORTS - masked_request_index);
+        end
+    end else if (request_valid) begin
+        // fixed priority, or a new round of round robin
+        grant_valid_next = 1'b1;
+        grant_next = request_mask;
+        grant_encoded_next = request_index;
+        if (ARB_LSB_HIGH_PRIORITY) begin
+            mask_next = {PORTS{1'b1}} << (request_index + 1);
+        end else begin
+            mask_next = {PORTS{1'b1}} >> (PORTS - request_index);
+        end
+    end
+end
+
+always @(posedge clk) begin
+    grant_reg <= grant_next;
+    grant_valid_reg <= grant_valid_next;
+    grant_encoded_reg <= grant_encoded_next;
+    mask_reg <= mask_next;
+
+    if (rst) begin
+        grant_reg <= 0;
+        grant_valid_reg <= 0;
+        grant_encoded_reg <= 0;
+        mask_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+Two `else if` branches at the top of the decision, one for each value of `ARB_BLOCK_ACK`. Each keeps the current grant.
+
+@@ hint
+Holding means copying: `grant_next = grant_reg`, and the same for `grant_valid_next` and `grant_encoded_next`, leaving `mask_next` at its default. Request mode holds while `grant_reg & request` is nonzero; acknowledge mode holds while `grant_valid_reg` is high and `grant_reg & acknowledge` is zero. For the testbench: two ports ask; check that another port's acknowledge, and the granted port dropping its request, change nothing in acknowledge mode; in request mode, drop the granted port's request while the other port still asks.
+
+@@ hint
+```verilog
+if (ARB_BLOCK && !ARB_BLOCK_ACK && (grant_reg & request)) begin
+    grant_valid_next = grant_valid_reg;  grant_next = grant_reg;  grant_encoded_next = grant_encoded_reg;
+end else if (ARB_BLOCK && ARB_BLOCK_ACK && grant_valid_reg && !(grant_reg & acknowledge)) begin
+    // the same three lines
+end else if (ARB_TYPE_ROUND_ROBIN && masked_request_valid) begin
+```

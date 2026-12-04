@@ -1,0 +1,989 @@
+@@ meta
+title: Arbiters: taking turns with a mask
+top: arbiter
+clock: clk
+uses: 10-priority-encoder
+source: lib/axis/rtl/arbiter.v; its round robin keeps a mask_reg and runs two priority_encoder instances, one on all requests and one on the masked ones.
+
+@@ lesson
+## Fixed priority starves
+
+The priority encoder from the last problem always gives the same answer to the same requests. Put it in charge of a shared Ethernet link and give port 3 a steady stream of frames: port 3 wins every time, and ports 0 to 2 never send anything. That is called **starvation**, and on a switch or a multiplexer it is a bug, however correct each decision looks on its own.
+
+What you want is for the ports to take turns. After a port has been served, it goes to the back of the line. That is **round robin**, and the module that hands out the turns is an **arbiter**.
+
+## Remember who went last
+
+To take turns, the arbiter must remember something: who won last time. Then, among the ports that are asking now, it serves the first one *after* that winner, going round in priority order. With the highest index first, after port 2 the next candidates are 1, then 0, then round again to 3.
+
+## A mask does the remembering
+
+The neat way to remember "the ports after the last winner" is not a number but a set of bits, a **mask**: a 1 for each port that is still ahead in the line. After port 2 wins, the mask is `0011`. Now run two priority encoders side by side:
+
+```verilog
+priority_encoder #(.WIDTH(PORTS), .LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY))
+priority_encoder_masked (
+    .input_unencoded(request & mask_reg),     // only the ports after the last winner
+    .output_valid(masked_request_valid),
+    .output_encoded(masked_request_index),
+    .output_unencoded(masked_request_mask)
+);
+```
+
+The second one, `priority_encoder_inst`, sees all of `request`. If anyone in the masked set is asking, the masked encoder's winner gets the grant. If not, the round is over, and the plain encoder starts again from the top.
+
+## Building the mask from the winner
+
+With the highest index first, the ports after winner `w` are the ones below it: bits `w-1` down to 0. A row of ones shifted right does exactly that:
+
+```verilog
+mask_next = {PORTS{1'b1}} >> (PORTS - index);   // PORTS = 4, index = 2: 1111 >> 2 = 0011
+```
+
+Check the ends. Winner 3 gives `0111`: everyone else is still ahead. Winner 0 gives `0000`: nobody is left, so the next decision falls through to the plain encoder, which starts a new round. With the lowest index first the line runs the other way, and the mask is `{PORTS{1'b1}} << (index + 1)`.
+
+Here every port asks all the time. The grant goes round, and the mask shrinks until it is empty:
+
+```wave
+clk      pppppp
+request  =..... f
+grant    ====== 0 8 4 2 1 8
+mask     ====== 0 7 3 1 0 7
+```
+
+The values are in hexadecimal: grant `8` is port 3, `4` is port 2, and so on. The grant appears one cycle after the requests, because it comes out of a register.
+
+## The decision in two branches
+
+Put together, the combinational block has two ways to grant:
+
+```verilog
+if (ARB_TYPE_ROUND_ROBIN && masked_request_valid) begin
+    grant_valid_next   = 1'b1;
+    grant_next         = masked_request_mask;
+    grant_encoded_next = masked_request_index;
+    // and the mask from masked_request_index
+end else if (request_valid) begin
+    grant_valid_next   = 1'b1;
+    grant_next         = request_mask;
+    grant_encoded_next = request_index;
+    // and the mask from request_index
+end
+```
+
+With `ARB_TYPE_ROUND_ROBIN = 0` the first branch is never taken, and the arbiter is a priority encoder with a register on its outputs: **fixed priority**, which is sometimes exactly what you want, for example to make control traffic always go first.
+
+## Where it stops working
+
+Here is a mask that is off by one:
+
+```verilog
+mask_next = {PORTS{1'b1}} >> (PORTS - index - 1);   // winner 2 gives 0111
+```
+
+It looks harmless, but it keeps the winner itself in the line. With every port asking, port 3 wins, the mask is `1111`, port 3 is the highest in it and wins again, for ever. Round robin has quietly become fixed priority, and nothing fails until someone measures how often each port is served.
+
+> **Key insight:** the mask holds the ports *after* the last winner, never the winner itself. That one bit is the difference between taking turns and starvation.
+
+## Testing fairness
+
+A single request at a time cannot tell round robin from fixed priority: there is only one candidate. Fairness only shows up under load, so keep several requests high for many cycles and check the order of the grants. For random traffic, keep your own record of the last winner and find the next one by walking round the ports from it:
+
+```verilog
+for (k = 1; k <= PORTS; k = k + 1) begin
+    idx = (last - k + PORTS) % PORTS;    // highest first: walk downwards, wrapping
+    if (request[idx] && winner < 0) winner = idx;
+end
+```
+
+That is a different route to the same answer than the design's masks, which is what makes it a useful check. Test both priority orders, fixed priority, and the smallest number of ports.
+
+**The plan for your testbench.** From the shell: the clock, `rst`, a 4-bit `request`, and two arbiters with four ports, highest index first, one with fixed priority and one round robin. A task that checks both grants after a falling edge keeps each step to one line. First, two requests at once: fixed priority must pick the higher. Then hold all four requests high and check that round robin grants 3, 2, 1 and 0, and then 3 again with no empty cycle in between. Random traffic against the model above comes after these stories, never instead of them.
+
+## Summary
+
+- Fixed priority can starve a port; round robin makes the ports take turns.
+- A mask holds the ports after the last winner; a second priority encoder works on `request & mask_reg`.
+- When the masked set is empty, the plain encoder starts a new round.
+- The mask never includes the last winner.
+- Test fairness with several requests held high, against a model that walks round from the last winner.
+
+:::quiz
+`PORTS = 4`, highest index first, round robin. Ports 3 and 1 ask all the time. What is the order of grants after reset?
+:::answer
+3, 1, 3, 1, ... After 3 wins the mask is `0111`, so port 1 is next; after 1 wins the mask is `0001`, nobody in it asks, and the plain encoder picks 3 again.
+:::
+
+@@ task
+Build `arbiter`, the round-robin part of verilog-ethernet's arbiter. The next problem adds the blocking modes. `priority_encoder` from the last problem is compiled with your design, and the starter already contains both instances.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `PORTS` | 4 | number of requesters, 2 or more |
+| `ARB_TYPE_ROUND_ROBIN` | 0 | 0: fixed priority; 1: round robin |
+| `ARB_LSB_HIGH_PRIORITY` | 0 | 0: the highest index has priority; 1: the lowest |
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk`, `rst` | input | 1 | clock, synchronous reset |
+| `request` | input | `PORTS` | one bit per requester |
+| `acknowledge` | input | `PORTS` | used in the next problem; not used here |
+| `grant` | output | `PORTS` | one-hot: the port that has the grant |
+| `grant_valid` | output | 1 | high when a port has the grant |
+| `grant_encoded` | output | `$clog2(PORTS)` | the index of that port |
+
+1. On each rising edge the arbiter looks at `request` and decides; `grant`, `grant_valid` and `grant_encoded` show the decision after the edge.
+2. If nobody requests, all three outputs are 0.
+3. Fixed priority: the winner is the requesting port with the highest index (or the lowest, with `ARB_LSB_HIGH_PRIORITY = 1`).
+4. Round robin: the winner is the first requesting port after the last winner, going round in priority order. With the highest index first, after port `w` come `w-1`, `w-2`, ... 0, then `PORTS-1` again.
+5. After reset, and as long as nobody has won yet, round robin picks as fixed priority does.
+6. Keep the last winner in a mask: the ports after it are 1. With the highest index first that is `{PORTS{1'b1}} >> (PORTS - index)`; with the lowest first, `{PORTS{1'b1}} << (index + 1)`. Reset clears it.
+
+Why this module: the multiplexer that merges frames in stage 1 uses it to decide whose frame goes next.
+
+## The testbench
+
+Module `tb`. Hold several requests high for many cycles and check the order of the grants. Test both values of `ARB_TYPE_ROUND_ROBIN`. The planted bugs are:
+
+- an arbiter whose priority order is the wrong way round
+- an arbiter that never updates its mask, so round robin behaves like fixed priority
+- an arbiter whose mask still includes the last winner
+- an arbiter that grants nothing for a cycle when a round is over, instead of starting the next one
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arbiter #(
+    parameter PORTS = 4,
+    parameter ARB_TYPE_ROUND_ROBIN = 0,
+    parameter ARB_LSB_HIGH_PRIORITY = 0
+) (
+    input  wire                     clk,
+    input  wire                     rst,
+    input  wire [PORTS-1:0]         request,
+    input  wire [PORTS-1:0]         acknowledge,
+    output wire [PORTS-1:0]         grant,
+    output wire                     grant_valid,
+    output wire [$clog2(PORTS)-1:0] grant_encoded
+);
+
+reg [PORTS-1:0]         grant_reg = 0,         grant_next;
+reg                     grant_valid_reg = 0,   grant_valid_next;
+reg [$clog2(PORTS)-1:0] grant_encoded_reg = 0, grant_encoded_next;
+reg [PORTS-1:0]         mask_reg = 0,          mask_next;
+
+assign grant = grant_reg;
+assign grant_valid = grant_valid_reg;
+assign grant_encoded = grant_encoded_reg;
+
+// every request
+wire                     request_valid;
+wire [$clog2(PORTS)-1:0] request_index;
+wire [PORTS-1:0]         request_mask;
+
+priority_encoder #(
+    .WIDTH(PORTS),
+    .LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+)
+priority_encoder_inst (
+    .input_unencoded(request),
+    .output_valid(request_valid),
+    .output_encoded(request_index),
+    .output_unencoded(request_mask)
+);
+
+// only the requests after the last winner
+wire                     masked_request_valid;
+wire [$clog2(PORTS)-1:0] masked_request_index;
+wire [PORTS-1:0]         masked_request_mask;
+
+priority_encoder #(
+    .WIDTH(PORTS),
+    .LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+)
+priority_encoder_masked (
+    .input_unencoded(request & mask_reg),
+    .output_valid(masked_request_valid),
+    .output_encoded(masked_request_index),
+    .output_unencoded(masked_request_mask)
+);
+
+// Your code here: an always @* block that decides grant_next, grant_valid_next,
+// grant_encoded_next and mask_next, and a clocked block with the reset at the end.
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arbiter #(
+    parameter PORTS = 4,
+    parameter ARB_TYPE_ROUND_ROBIN = 0,
+    parameter ARB_LSB_HIGH_PRIORITY = 0
+) (
+    input  wire                     clk,
+    input  wire                     rst,
+    input  wire [PORTS-1:0]         request,
+    input  wire [PORTS-1:0]         acknowledge,
+    output wire [PORTS-1:0]         grant,
+    output wire                     grant_valid,
+    output wire [$clog2(PORTS)-1:0] grant_encoded
+);
+
+reg [PORTS-1:0]         grant_reg = 0,         grant_next;
+reg                     grant_valid_reg = 0,   grant_valid_next;
+reg [$clog2(PORTS)-1:0] grant_encoded_reg = 0, grant_encoded_next;
+reg [PORTS-1:0]         mask_reg = 0,          mask_next;
+
+assign grant = grant_reg;
+assign grant_valid = grant_valid_reg;
+assign grant_encoded = grant_encoded_reg;
+
+// every request
+wire                     request_valid;
+wire [$clog2(PORTS)-1:0] request_index;
+wire [PORTS-1:0]         request_mask;
+
+priority_encoder #(
+    .WIDTH(PORTS),
+    .LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+)
+priority_encoder_inst (
+    .input_unencoded(request),
+    .output_valid(request_valid),
+    .output_encoded(request_index),
+    .output_unencoded(request_mask)
+);
+
+// only the requests after the last winner
+wire                     masked_request_valid;
+wire [$clog2(PORTS)-1:0] masked_request_index;
+wire [PORTS-1:0]         masked_request_mask;
+
+priority_encoder #(
+    .WIDTH(PORTS),
+    .LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+)
+priority_encoder_masked (
+    .input_unencoded(request & mask_reg),
+    .output_valid(masked_request_valid),
+    .output_encoded(masked_request_index),
+    .output_unencoded(masked_request_mask)
+);
+
+always @* begin
+    grant_next = 0;
+    grant_valid_next = 0;
+    grant_encoded_next = 0;
+    mask_next = mask_reg;
+
+    if (ARB_TYPE_ROUND_ROBIN && masked_request_valid) begin
+        // round robin: a port after the last winner is asking
+        grant_valid_next = 1'b1;
+        grant_next = masked_request_mask;
+        grant_encoded_next = masked_request_index;
+        if (ARB_LSB_HIGH_PRIORITY) begin
+            mask_next = {PORTS{1'b1}} << (masked_request_index + 1);
+        end else begin
+            mask_next = {PORTS{1'b1}} >> (PORTS - masked_request_index);
+        end
+    end else if (request_valid) begin
+        // fixed priority, or a new round of round robin
+        grant_valid_next = 1'b1;
+        grant_next = request_mask;
+        grant_encoded_next = request_index;
+        if (ARB_LSB_HIGH_PRIORITY) begin
+            mask_next = {PORTS{1'b1}} << (request_index + 1);
+        end else begin
+            mask_next = {PORTS{1'b1}} >> (PORTS - request_index);
+        end
+    end
+end
+
+always @(posedge clk) begin
+    grant_reg <= grant_next;
+    grant_valid_reg <= grant_valid_next;
+    grant_encoded_reg <= grant_encoded_next;
+    mask_reg <= mask_next;
+
+    if (rst) begin
+        grant_reg <= 0;
+        grant_valid_reg <= 0;
+        grant_encoded_reg <= 0;
+        mask_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk         = 1'b0;
+reg        rst         = 1'b0;
+reg  [3:0] request     = 4'b0000;
+reg  [3:0] acknowledge = 4'b0000;
+wire [3:0] grant_f, grant_r;
+wire       valid_f, valid_r;
+wire [1:0] enc_f, enc_r;
+
+integer errors = 0;
+integer i;
+
+// fixed priority and round robin, both with the highest index first
+arbiter #(.PORTS(4), .ARB_TYPE_ROUND_ROBIN(0)) dut_fixed (
+    .clk(clk), .rst(rst), .request(request), .acknowledge(acknowledge),
+    .grant(grant_f), .grant_valid(valid_f), .grant_encoded(enc_f));
+arbiter #(.PORTS(4), .ARB_TYPE_ROUND_ROBIN(1)) dut_rr (
+    .clk(clk), .rst(rst), .request(request), .acknowledge(acknowledge),
+    .grant(grant_r), .grant_valid(valid_r), .grant_encoded(enc_r));
+
+always #4 clk = ~clk;
+
+task expect_rr;
+    input [1:0] port;
+    begin
+        @(negedge clk);
+        if (valid_r !== 1'b1 || enc_r !== port || grant_r !== (4'b0001 << port)) begin
+            $display("t=%0d ns: round robin granted %b (index %0d, valid %b), expected port %0d",
+                     $time, grant_r, enc_r, valid_r, port);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    @(negedge clk);
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+
+    // fixed priority: the higher of two requests wins, so the order cannot be reversed
+    request = 4'b0101;
+    @(negedge clk);
+    if (grant_f !== 4'b0100 || enc_f !== 2'd2) begin
+        $display("t=%0d ns: fixed priority granted %b, expected 0100", $time, grant_f);
+        errors = errors + 1;
+    end
+
+    // round robin under full load: 3, 2, 1, 0, then a new round with no gap.
+    // A mask that is never updated, or that keeps the winner, stays on port 3;
+    // an arbiter that pauses between rounds misses the second 3.
+    request = 4'b0000;
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+    request = 4'b1111;
+    for (i = 0; i < 2; i = i + 1) begin
+        expect_rr(2'd3);
+        expect_rr(2'd2);
+        expect_rr(2'd1);
+        expect_rr(2'd0);
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The decision has two branches. If round robin is on and someone after the last winner is asking, the masked encoder's winner gets the grant. Otherwise, if anyone is asking at all, the plain encoder's winner does: that is every decision under fixed priority, and the first of each new round under round robin. Both branches set the mask to the ports after their winner. Under fixed priority the mask is updated too, but nothing reads it.
+
+Compared with `lib/axis/rtl/arbiter.v` this merges two of its branches into one, which gives the same outputs. The real file also has the blocking modes, which are the next problem.
+
+The model testbench runs a fixed-priority and a round-robin instance side by side:
+
+- **`0101` under fixed priority** must give port 2. The arbiter with the order reversed gives port 0.
+- **Four ports asking for eight cycles under round robin** must give 3, 2, 1, 0, 3, 2, 1, 0. A mask that is never updated gives 3 every time, and so does a mask that keeps the winner. An arbiter that rests between rounds leaves a cycle with no grant before the second 3.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk         = 1'b0;
+reg        rst         = 1'b0;
+reg  [4:0] request     = 5'b00000;
+reg  [4:0] acknowledge = 5'b00000;
+
+// four arbiters on one request bus: the smallest, fixed priority, five ports with the
+// lowest index first, and four ports with the highest first
+wire [1:0] g_a;  wire v_a;  wire [0:0] e_a;
+wire [3:0] g_b;  wire v_b;  wire [1:0] e_b;
+wire [4:0] g_c;  wire v_c;  wire [2:0] e_c;
+wire [3:0] g_d;  wire v_d;  wire [1:0] e_d;
+
+arbiter #(.PORTS(2), .ARB_TYPE_ROUND_ROBIN(1), .ARB_LSB_HIGH_PRIORITY(0)) dut_a (
+    .clk(clk), .rst(rst), .request(request[1:0]), .acknowledge(acknowledge[1:0]),
+    .grant(g_a), .grant_valid(v_a), .grant_encoded(e_a));
+arbiter #(.PORTS(4), .ARB_TYPE_ROUND_ROBIN(0), .ARB_LSB_HIGH_PRIORITY(1)) dut_b (
+    .clk(clk), .rst(rst), .request(request[3:0]), .acknowledge(acknowledge[3:0]),
+    .grant(g_b), .grant_valid(v_b), .grant_encoded(e_b));
+arbiter #(.PORTS(5), .ARB_TYPE_ROUND_ROBIN(1), .ARB_LSB_HIGH_PRIORITY(1)) dut_c (
+    .clk(clk), .rst(rst), .request(request), .acknowledge(acknowledge),
+    .grant(g_c), .grant_valid(v_c), .grant_encoded(e_c));
+arbiter #(.PORTS(4), .ARB_TYPE_ROUND_ROBIN(1), .ARB_LSB_HIGH_PRIORITY(0)) dut_d (
+    .clk(clk), .rst(rst), .request(request[3:0]), .acknowledge(acknowledge[3:0]),
+    .grant(g_d), .grant_valid(v_d), .grant_encoded(e_d));
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer checks = 0;
+integer i;
+integer seed = 11;
+
+// model: the last winner of each arbiter as a number, and the next winner found by
+// walking round the ports from it. After reset there is no last winner: the walk
+// then starts from one end, which is what plain priority does.
+integer last_a, last_c, last_d;
+integer win_a, win_b, win_c, win_d;
+
+function integer next_winner;
+    input integer ports;
+    input integer rr;
+    input integer lsb_first;
+    input integer last;      // -1: nobody has won since reset
+    input [4:0]   req;
+    integer k, idx, start;
+    begin
+        next_winner = -1;
+        if (!rr || last < 0) start = lsb_first ? ports - 1 : 0;   // the walk begins just past this end
+        else start = last;
+        for (k = 1; k <= ports; k = k + 1) begin
+            idx = lsb_first ? (start + k) % ports : (start - k + ports) % ports;
+            if (req[idx] && next_winner < 0) next_winner = idx;
+        end
+    end
+endfunction
+
+// expected outputs, updated on the same edges as the design
+reg [4:0] exp_g_a, exp_g_b, exp_g_c, exp_g_d;
+reg [2:0] exp_e_a, exp_e_b, exp_e_c, exp_e_d;
+
+initial begin
+    last_a = -1; last_c = -1; last_d = -1;
+    exp_g_a = 0; exp_g_b = 0; exp_g_c = 0; exp_g_d = 0;
+    exp_e_a = 0; exp_e_b = 0; exp_e_c = 0; exp_e_d = 0;
+end
+
+always @(posedge clk) begin
+    if (rst) begin
+        last_a = -1; last_c = -1; last_d = -1;
+        exp_g_a = 0; exp_g_b = 0; exp_g_c = 0; exp_g_d = 0;
+        exp_e_a = 0; exp_e_b = 0; exp_e_c = 0; exp_e_d = 0;
+    end else begin
+        win_a = next_winner(2, 1, 0, last_a, request & 5'b00011);
+        win_b = next_winner(4, 0, 1, -1,     request & 5'b01111);
+        win_c = next_winner(5, 1, 1, last_c, request);
+        win_d = next_winner(4, 1, 0, last_d, request & 5'b01111);
+        exp_g_a = (win_a < 0) ? 0 : (5'd1 << win_a);  exp_e_a = (win_a < 0) ? 0 : win_a;
+        exp_g_b = (win_b < 0) ? 0 : (5'd1 << win_b);  exp_e_b = (win_b < 0) ? 0 : win_b;
+        exp_g_c = (win_c < 0) ? 0 : (5'd1 << win_c);  exp_e_c = (win_c < 0) ? 0 : win_c;
+        exp_g_d = (win_d < 0) ? 0 : (5'd1 << win_d);  exp_e_d = (win_d < 0) ? 0 : win_d;
+        if (win_a >= 0) last_a = win_a;
+        if (win_c >= 0) last_c = win_c;
+        if (win_d >= 0) last_d = win_d;
+    end
+end
+
+always @(negedge clk) begin
+    checks = checks + 1;
+    if (g_a !== exp_g_a[1:0] || v_a !== (exp_g_a != 0) || e_a !== exp_e_a[0:0] ||
+        g_b !== exp_g_b[3:0] || v_b !== (exp_g_b != 0) || e_b !== exp_e_b[1:0] ||
+        g_c !== exp_g_c      || v_c !== (exp_g_c != 0) || e_c !== exp_e_c      ||
+        g_d !== exp_g_d[3:0] || v_d !== (exp_g_d != 0) || e_d !== exp_e_d[1:0]) begin
+        if (errors < 6)
+            $display("t=%0d ns: request = %b: grants %b %b %b %b, expected %b %b %b %b",
+                     $time, request, g_a, g_b, g_c, g_d, exp_g_a[1:0], exp_g_b[3:0], exp_g_c, exp_g_d[3:0]);
+        errors = errors + 1;
+    end
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    @(negedge clk);
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+
+    // directed: one request at a time, on every port
+    for (i = 0; i < 5; i = i + 1) begin
+        request = 5'd1 << i;
+        @(negedge clk);
+    end
+    request = 5'b00000;
+    @(negedge clk);
+
+    // directed: everyone asks for several rounds, then two ports, then everyone again
+    request = 5'b11111;
+    repeat (12) @(negedge clk);
+    request = 5'b01010;
+    repeat (6) @(negedge clk);
+    request = 5'b10001;
+    repeat (6) @(negedge clk);
+    request = 5'b11111;
+    repeat (4) @(negedge clk);
+
+    // directed: a reset in the middle of a round clears every mask
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+    repeat (7) @(negedge clk);
+    request = 5'b00000;
+    @(negedge clk);
+
+    // random: requests come and go, with an occasional reset
+    for (i = 0; i < 3000; i = i + 1) begin
+        request = $random(seed);
+        if ($unsigned($random(seed)) % 4 == 0) request = request | 5'b11111;
+        rst = ($unsigned($random(seed)) % 200) == 0;
+        @(negedge clk);
+    end
+    rst = 1'b0;
+    request = 5'b00000;
+    @(negedge clk);
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches in %0d checks", errors, checks);
+    $finish;
+end
+
+endmodule
+
+@@ mutant The priority order is the wrong way round: the encoders get the opposite of ARB_LSB_HIGH_PRIORITY
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arbiter #(
+    parameter PORTS = 4,
+    parameter ARB_TYPE_ROUND_ROBIN = 0,
+    parameter ARB_LSB_HIGH_PRIORITY = 0
+) (
+    input  wire                     clk,
+    input  wire                     rst,
+    input  wire [PORTS-1:0]         request,
+    input  wire [PORTS-1:0]         acknowledge,
+    output wire [PORTS-1:0]         grant,
+    output wire                     grant_valid,
+    output wire [$clog2(PORTS)-1:0] grant_encoded
+);
+
+reg [PORTS-1:0]         grant_reg = 0,         grant_next;
+reg                     grant_valid_reg = 0,   grant_valid_next;
+reg [$clog2(PORTS)-1:0] grant_encoded_reg = 0, grant_encoded_next;
+reg [PORTS-1:0]         mask_reg = 0,          mask_next;
+
+assign grant = grant_reg;
+assign grant_valid = grant_valid_reg;
+assign grant_encoded = grant_encoded_reg;
+
+wire                     request_valid;
+wire [$clog2(PORTS)-1:0] request_index;
+wire [PORTS-1:0]         request_mask;
+
+priority_encoder #(
+    .WIDTH(PORTS),
+    .LSB_HIGH_PRIORITY(!ARB_LSB_HIGH_PRIORITY)
+)
+priority_encoder_inst (
+    .input_unencoded(request),
+    .output_valid(request_valid),
+    .output_encoded(request_index),
+    .output_unencoded(request_mask)
+);
+
+wire                     masked_request_valid;
+wire [$clog2(PORTS)-1:0] masked_request_index;
+wire [PORTS-1:0]         masked_request_mask;
+
+priority_encoder #(
+    .WIDTH(PORTS),
+    .LSB_HIGH_PRIORITY(!ARB_LSB_HIGH_PRIORITY)
+)
+priority_encoder_masked (
+    .input_unencoded(request & mask_reg),
+    .output_valid(masked_request_valid),
+    .output_encoded(masked_request_index),
+    .output_unencoded(masked_request_mask)
+);
+
+always @* begin
+    grant_next = 0;
+    grant_valid_next = 0;
+    grant_encoded_next = 0;
+    mask_next = mask_reg;
+
+    if (ARB_TYPE_ROUND_ROBIN && masked_request_valid) begin
+        grant_valid_next = 1'b1;
+        grant_next = masked_request_mask;
+        grant_encoded_next = masked_request_index;
+        if (ARB_LSB_HIGH_PRIORITY) begin
+            mask_next = {PORTS{1'b1}} << (masked_request_index + 1);
+        end else begin
+            mask_next = {PORTS{1'b1}} >> (PORTS - masked_request_index);
+        end
+    end else if (request_valid) begin
+        grant_valid_next = 1'b1;
+        grant_next = request_mask;
+        grant_encoded_next = request_index;
+        if (ARB_LSB_HIGH_PRIORITY) begin
+            mask_next = {PORTS{1'b1}} << (request_index + 1);
+        end else begin
+            mask_next = {PORTS{1'b1}} >> (PORTS - request_index);
+        end
+    end
+end
+
+always @(posedge clk) begin
+    grant_reg <= grant_next;
+    grant_valid_reg <= grant_valid_next;
+    grant_encoded_reg <= grant_encoded_next;
+    mask_reg <= mask_next;
+
+    if (rst) begin
+        grant_reg <= 0;
+        grant_valid_reg <= 0;
+        grant_encoded_reg <= 0;
+        mask_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The mask is never updated, so round robin behaves like fixed priority
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arbiter #(
+    parameter PORTS = 4,
+    parameter ARB_TYPE_ROUND_ROBIN = 0,
+    parameter ARB_LSB_HIGH_PRIORITY = 0
+) (
+    input  wire                     clk,
+    input  wire                     rst,
+    input  wire [PORTS-1:0]         request,
+    input  wire [PORTS-1:0]         acknowledge,
+    output wire [PORTS-1:0]         grant,
+    output wire                     grant_valid,
+    output wire [$clog2(PORTS)-1:0] grant_encoded
+);
+
+reg [PORTS-1:0]         grant_reg = 0,         grant_next;
+reg                     grant_valid_reg = 0,   grant_valid_next;
+reg [$clog2(PORTS)-1:0] grant_encoded_reg = 0, grant_encoded_next;
+reg [PORTS-1:0]         mask_reg = 0,          mask_next;
+
+assign grant = grant_reg;
+assign grant_valid = grant_valid_reg;
+assign grant_encoded = grant_encoded_reg;
+
+wire                     request_valid;
+wire [$clog2(PORTS)-1:0] request_index;
+wire [PORTS-1:0]         request_mask;
+
+priority_encoder #(
+    .WIDTH(PORTS),
+    .LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+)
+priority_encoder_inst (
+    .input_unencoded(request),
+    .output_valid(request_valid),
+    .output_encoded(request_index),
+    .output_unencoded(request_mask)
+);
+
+wire                     masked_request_valid;
+wire [$clog2(PORTS)-1:0] masked_request_index;
+wire [PORTS-1:0]         masked_request_mask;
+
+priority_encoder #(
+    .WIDTH(PORTS),
+    .LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+)
+priority_encoder_masked (
+    .input_unencoded(request & mask_reg),
+    .output_valid(masked_request_valid),
+    .output_encoded(masked_request_index),
+    .output_unencoded(masked_request_mask)
+);
+
+always @* begin
+    grant_next = 0;
+    grant_valid_next = 0;
+    grant_encoded_next = 0;
+    mask_next = mask_reg;
+
+    if (ARB_TYPE_ROUND_ROBIN && masked_request_valid) begin
+        grant_valid_next = 1'b1;
+        grant_next = masked_request_mask;
+        grant_encoded_next = masked_request_index;
+    end else if (request_valid) begin
+        grant_valid_next = 1'b1;
+        grant_next = request_mask;
+        grant_encoded_next = request_index;
+    end
+end
+
+always @(posedge clk) begin
+    grant_reg <= grant_next;
+    grant_valid_reg <= grant_valid_next;
+    grant_encoded_reg <= grant_encoded_next;
+    mask_reg <= mask_next;
+
+    if (rst) begin
+        grant_reg <= 0;
+        grant_valid_reg <= 0;
+        grant_encoded_reg <= 0;
+        mask_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The mask still includes the last winner, so under load the same port wins again and again
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arbiter #(
+    parameter PORTS = 4,
+    parameter ARB_TYPE_ROUND_ROBIN = 0,
+    parameter ARB_LSB_HIGH_PRIORITY = 0
+) (
+    input  wire                     clk,
+    input  wire                     rst,
+    input  wire [PORTS-1:0]         request,
+    input  wire [PORTS-1:0]         acknowledge,
+    output wire [PORTS-1:0]         grant,
+    output wire                     grant_valid,
+    output wire [$clog2(PORTS)-1:0] grant_encoded
+);
+
+reg [PORTS-1:0]         grant_reg = 0,         grant_next;
+reg                     grant_valid_reg = 0,   grant_valid_next;
+reg [$clog2(PORTS)-1:0] grant_encoded_reg = 0, grant_encoded_next;
+reg [PORTS-1:0]         mask_reg = 0,          mask_next;
+
+assign grant = grant_reg;
+assign grant_valid = grant_valid_reg;
+assign grant_encoded = grant_encoded_reg;
+
+wire                     request_valid;
+wire [$clog2(PORTS)-1:0] request_index;
+wire [PORTS-1:0]         request_mask;
+
+priority_encoder #(
+    .WIDTH(PORTS),
+    .LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+)
+priority_encoder_inst (
+    .input_unencoded(request),
+    .output_valid(request_valid),
+    .output_encoded(request_index),
+    .output_unencoded(request_mask)
+);
+
+wire                     masked_request_valid;
+wire [$clog2(PORTS)-1:0] masked_request_index;
+wire [PORTS-1:0]         masked_request_mask;
+
+priority_encoder #(
+    .WIDTH(PORTS),
+    .LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+)
+priority_encoder_masked (
+    .input_unencoded(request & mask_reg),
+    .output_valid(masked_request_valid),
+    .output_encoded(masked_request_index),
+    .output_unencoded(masked_request_mask)
+);
+
+always @* begin
+    grant_next = 0;
+    grant_valid_next = 0;
+    grant_encoded_next = 0;
+    mask_next = mask_reg;
+
+    if (ARB_TYPE_ROUND_ROBIN && masked_request_valid) begin
+        grant_valid_next = 1'b1;
+        grant_next = masked_request_mask;
+        grant_encoded_next = masked_request_index;
+        if (ARB_LSB_HIGH_PRIORITY) begin
+            mask_next = {PORTS{1'b1}} << masked_request_index;
+        end else begin
+            mask_next = {PORTS{1'b1}} >> (PORTS - masked_request_index - 1);
+        end
+    end else if (request_valid) begin
+        grant_valid_next = 1'b1;
+        grant_next = request_mask;
+        grant_encoded_next = request_index;
+        if (ARB_LSB_HIGH_PRIORITY) begin
+            mask_next = {PORTS{1'b1}} << request_index;
+        end else begin
+            mask_next = {PORTS{1'b1}} >> (PORTS - request_index - 1);
+        end
+    end
+end
+
+always @(posedge clk) begin
+    grant_reg <= grant_next;
+    grant_valid_reg <= grant_valid_next;
+    grant_encoded_reg <= grant_encoded_next;
+    mask_reg <= mask_next;
+
+    if (rst) begin
+        grant_reg <= 0;
+        grant_valid_reg <= 0;
+        grant_encoded_reg <= 0;
+        mask_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant When nobody after the last winner is asking, round robin grants nothing for a cycle instead of starting a new round
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arbiter #(
+    parameter PORTS = 4,
+    parameter ARB_TYPE_ROUND_ROBIN = 0,
+    parameter ARB_LSB_HIGH_PRIORITY = 0
+) (
+    input  wire                     clk,
+    input  wire                     rst,
+    input  wire [PORTS-1:0]         request,
+    input  wire [PORTS-1:0]         acknowledge,
+    output wire [PORTS-1:0]         grant,
+    output wire                     grant_valid,
+    output wire [$clog2(PORTS)-1:0] grant_encoded
+);
+
+reg [PORTS-1:0]         grant_reg = 0,         grant_next;
+reg                     grant_valid_reg = 0,   grant_valid_next;
+reg [$clog2(PORTS)-1:0] grant_encoded_reg = 0, grant_encoded_next;
+reg [PORTS-1:0]         mask_reg = 0,          mask_next;
+
+assign grant = grant_reg;
+assign grant_valid = grant_valid_reg;
+assign grant_encoded = grant_encoded_reg;
+
+wire                     request_valid;
+wire [$clog2(PORTS)-1:0] request_index;
+wire [PORTS-1:0]         request_mask;
+
+priority_encoder #(
+    .WIDTH(PORTS),
+    .LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+)
+priority_encoder_inst (
+    .input_unencoded(request),
+    .output_valid(request_valid),
+    .output_encoded(request_index),
+    .output_unencoded(request_mask)
+);
+
+wire                     masked_request_valid;
+wire [$clog2(PORTS)-1:0] masked_request_index;
+wire [PORTS-1:0]         masked_request_mask;
+
+priority_encoder #(
+    .WIDTH(PORTS),
+    .LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+)
+priority_encoder_masked (
+    .input_unencoded(request & mask_reg),
+    .output_valid(masked_request_valid),
+    .output_encoded(masked_request_index),
+    .output_unencoded(masked_request_mask)
+);
+
+always @* begin
+    grant_next = 0;
+    grant_valid_next = 0;
+    grant_encoded_next = 0;
+    mask_next = mask_reg;
+
+    if (ARB_TYPE_ROUND_ROBIN && masked_request_valid) begin
+        grant_valid_next = 1'b1;
+        grant_next = masked_request_mask;
+        grant_encoded_next = masked_request_index;
+        if (ARB_LSB_HIGH_PRIORITY) begin
+            mask_next = {PORTS{1'b1}} << (masked_request_index + 1);
+        end else begin
+            mask_next = {PORTS{1'b1}} >> (PORTS - masked_request_index);
+        end
+    end else if (ARB_TYPE_ROUND_ROBIN && request_valid) begin
+        // round over: open the mask, and grant on the next cycle
+        mask_next = {PORTS{1'b1}};
+    end else if (request_valid) begin
+        grant_valid_next = 1'b1;
+        grant_next = request_mask;
+        grant_encoded_next = request_index;
+    end
+end
+
+always @(posedge clk) begin
+    grant_reg <= grant_next;
+    grant_valid_reg <= grant_valid_next;
+    grant_encoded_reg <= grant_encoded_next;
+    mask_reg <= mask_next;
+
+    if (rst) begin
+        grant_reg <= 0;
+        grant_valid_reg <= 0;
+        grant_encoded_reg <= 0;
+        mask_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+Two branches: one for a winner from the masked requests (only under round robin), one for a winner from all requests. Both set the three grant values and the mask.
+
+@@ hint
+Start the `always @*` block with all four `_next` values at their defaults (`mask_next = mask_reg`). Under round robin, if `masked_request_valid`, grant `masked_request_mask`; otherwise, if `request_valid`, grant `request_mask`. Build the mask with the two shifts from the task. For the testbench: reset, hold all four requests high, and check that the grants come out 3, 2, 1, 0, 3, 2, 1, 0 with no gap; and check `0101` on a fixed-priority instance.
+
+@@ hint
+```verilog
+if (ARB_TYPE_ROUND_ROBIN && masked_request_valid) begin
+    grant_valid_next = 1'b1;  grant_next = masked_request_mask;
+    grant_encoded_next = masked_request_index;
+    mask_next = ARB_LSB_HIGH_PRIORITY ? {PORTS{1'b1}} << (masked_request_index + 1)
+                                      : {PORTS{1'b1}} >> (PORTS - masked_request_index);
+end else if (request_valid) ...   // the same with request_mask and request_index
+```

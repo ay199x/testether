@@ -1,0 +1,9760 @@
+@@ meta
+title: A UVM testbench for the whole core (optional)
+top: fpga_core
+clock: clk clk90 phy_rx_clk
+lang: sv
+sim: xsim
+uvm: yes
+design: given
+uses: 09-lfsr-full, 10-priority-encoder, 12-arbiter-block, 13-ones-complement-add, 07-memories, 06-sync-fifo, 07-axis-fifo, 03-ethertype-demux, 04-eth-arb-mux, 04-ip-eth-rx-checks, 05-ip-eth-tx, 06-ip, 02-arp-eth-rx, 03-arp-eth-tx, 04-arp-cache, 07-gateway, 08-ip-complete, 02-udp-ip-rx, 03-udp-ip-tx, 05-udp-checksum-gen, 06-udp, 07-udp-complete, 01-eth-axis-rx, 02-eth-axis-tx, 04-vendor-primitives, 05-axis-gmii-rx, 07-axis-gmii-tx, 06-eth-mac-1g, 07-async-fifo-drop, 08-eth-mac-1g-fifo, 05-rgmii-phy-if, 01-udp-echo
+time_limit: 4ms
+source: verilog-ethernet tests the example designs with cocotb (example/KC705/fpga_rgmii/tb/fpga_core/test_fpga_core.py); UVM splits the same work into sequences, a driver, a monitor and a scoreboard.
+
+@@ lesson
+## One story, or many small ones
+
+The testbench of [[03-full-stack-sim]] is one long story: this frame, wait, that frame, wait, seven frames out. It works, and it is hard to grow. A new kind of frame means editing the story, and a random mix of all kinds means rewriting it. [[09-tb-uvm-mac]] showed the other way: UVM, where a test is assembled from **sequences**, each a small generator of one kind of traffic, and the parts that drive the pins, watch them and judge them never change. This problem builds that for the whole core: one sequence that sends every frame of one kind (ARP, UDP, a bad FCS, runts, a datagram to another port), run once per kind, and one that mixes them at random.
+
+The problem is optional. It needs Vivado's simulator with its UVM library, and the free tier of newer Vivado releases may refuse UVM; the site then says so in one sentence.
+
+## Frames from a pool
+
+Building a UDP datagram with its checksums and FCS in SystemVerilog would be a project of its own, and `tools/frames.py` already does it, checked against scapy. So the testbench reads a **pool** of finished frames, each with its kind and the reply it must produce, from three files. An item is one frame of the pool:
+
+```systemverilog
+typedef enum int {ARP = 0, UDP = 1, BAD_FCS = 2, RUNT = 3, RUNT_CUT = 4, OTHER_PORT = 5} kind_t;
+
+class frame_item extends uvm_sequence_item;
+    `uvm_object_utils(frame_item)
+    byte unsigned data[];      // the frame, FCS included
+    kind_t kind;               // which of the six kinds
+    byte unsigned reply[];     // what must come back; empty for nothing
+endclass
+```
+
+`typedef enum` gives the six kinds names, numbered as in `p04_kind.mem`.
+
+`frame_pool::load` reads `p04_pool.hex`, `p04_kind.mem` and `p04_reply.hex` once, and `frame_pool::make(i)` turns frame `i` into an item.
+
+## A sequence per kind
+
+A sequence for one kind walks the pool and sends every frame of that kind:
+
+```systemverilog
+task body();
+    foreach (frame_pool::kinds[i]) begin
+        if (frame_pool::kinds[i] == want || (want == RUNT && frame_pool::kinds[i] == RUNT_CUT)) begin
+            frame_item f = frame_pool::make(i);
+            start_item(f);
+            finish_item(f);
+        end
+    end
+endtask
+```
+
+`start_item` waits until the driver asks for an item, and `finish_item` until it has been driven. The second sequence draws thirty frames at random, so that every kind follows every other:
+
+```systemverilog
+repeat (count) begin
+    frame_item f = frame_pool::make($urandom_range(frame_pool::frames.size() - 1, 1));
+    start_item(f);
+    finish_item(f);
+end
+```
+
+`$urandom_range(max, min)` draws a number from `min` to `max`; starting at 1 leaves out the pool's first frame, the ARP request: back to back, an ARP reply can overtake an echo that is still being summed, and a scoreboard that expects replies in order would call that a fault.
+
+## The driver plays the PHY
+
+The driver is the PHY model of [[02-fpga-core]], moved into a class. It reaches the pins through a virtual interface, and it tells the scoreboard what it sent through an analysis port before it sends it:
+
+```systemverilog
+forever begin
+    seq_item_port.get_next_item(f);
+    ap.write(f);
+    repeat (7) put_byte(8'h55, 1'b1);
+    put_byte(8'hD5, 1'b1);
+    foreach (f.data[k]) put_byte(f.data[k], 1'b1);
+    repeat (12) put_byte(8'h00, 1'b0);
+    seq_item_port.item_done();
+end
+```
+
+The monitor is the other half of the PHY model: it reads the transmit pins on both edges of `phy_tx_clk`, skips the preamble up to the SFD, collects the bytes, and writes one item per frame when `tx_ctl` falls.
+
+## The scoreboard
+
+Every item the driver sends with a reply queues it; every frame that comes out must be the oldest queued reply, byte for byte:
+
+```systemverilog
+function void write_sent(frame_item f);
+    sent = sent + 1;
+    if (f.reply.size() > 0) expected.push_back(f);
+endfunction
+```
+
+A frame with nothing queued is one too many: an echo of a datagram to another port, say. A reply still queued at the end never came. Comparing with the reply's FCS covers every byte, as in [[03-full-stack-sim]].
+
+## What a runt is here
+
+A **runt** is a frame shorter than the 64-byte minimum. The pool has two. One still holds a whole datagram, `hey`, sent without its padding: the MAC does not check the minimum length ([[04-rx-errors]]), so the stack sees a good datagram and the echo goes back, padded. The other is cut inside its IPv4 header: `ip_eth_rx` sees the frame end early and drops it ([[04-ip-eth-rx-checks]]), so nothing comes back. Neither is wrong for this core; the scoreboard knows which to expect from the pool.
+
+## The test
+
+The test runs the sequences in an order that makes sense for a PC, then the random mix:
+
+```systemverilog
+#9000;                      // the ARP cache clears for 4.1 us after reset
+run_kind(ARP);              // the board learns the PC first
+run_kind(UDP);
+run_kind(BAD_FCS);
+run_kind(RUNT);
+run_kind(OTHER_PORT);
+m.start(env.agent.sqr);     // thirty frames at random
+```
+
+> **Key insight:** the pool, the driver, the monitor and the scoreboard know nothing about the order. A new test that sends only runts, or a thousand random frames, is a new `run_phase` and nothing else.
+
+## Testing it
+
+The skeleton in the starter has the package, the pool, the agent, the environment and the test. Four bodies are yours: the sequence's, the driver's, the monitor's and the scoreboard's comparison.
+
+**The plan for your testbench.** Fill in `kind_seq::body` (every frame of its kind, RUNT taking RUNT_CUT too), the driver (preamble, SFD, bytes, twelve idle bytes, the item written to the scoreboard first), the monitor (from the SFD to the end of `tx_ctl`, one item per frame) and the scoreboard's `write_got` (the oldest expected reply, sizes and every byte compared with `!==`). Run it: the ARP reply, eight echoes and the runt's echo come out of the five runs of `kind_seq`, then the replies to whatever the random thirty hold; the test passes when every reply matched, none was unasked for, and none is left over.
+
+## Summary
+
+- A UVM test is assembled from sequences; the driver, monitor and scoreboard stay the same.
+- The frames come from a pool built with `tools/frames.py`, each with its kind and its expected reply.
+- The scoreboard queues the reply of every frame that has one and compares each frame that comes out with the oldest.
+- A runt that holds a whole datagram is echoed; one cut inside its header is dropped.
+
+:::quiz
+The random sequence sends the frame to port 80 twice in a row. What does the scoreboard expect, and why does the test still catch an echo that answers every port?
+:::answer
+Nothing for either: frames of kind OTHER_PORT have an empty reply, so `write_sent` queues nothing. An echo that answers every port sends a frame anyway, and `write_got` finds either nothing queued (one too many) or a queued reply that differs from it.
+:::
+
+@@ task
+The design is given: the finished `fpga_core` of [[02-fpga-core]]. This problem is about the testbench, in UVM, and it is optional: it needs Vivado's simulator with UVM, which the free tier of newer Vivado releases may refuse.
+
+## The testbench
+
+Module `tb`, with the package `core_pkg` of the starter. Fill in four bodies:
+
+1. `kind_seq::body`: every frame of the pool whose kind is `want`; for RUNT, also every RUNT_CUT.
+2. `rgmii_driver::run_phase`: forever, the next item: written to `ap`, then seven `55` bytes, the SFD, its bytes and twelve idle bytes on the receive pins with `put_byte`, then `item_done`.
+3. `rgmii_monitor::run_phase`: forever, the bytes after each SFD on the transmit pins, one item per frame written to `ap` when `tx_ctl` falls.
+4. `core_scoreboard::write_got`: an error if nothing is expected; otherwise the oldest expected item's reply against the frame, its size and every byte with `!==`.
+
+The pool is in `p04_pool.hex` (frames with their FCS), `p04_kind.mem` (the kind of each) and `p04_reply.hex` (the reply of each frame that has one, in pool order), all built with `tools/frames.py`.
+
+Why this problem: it is the same core under a testbench whose traffic is put together from parts, the way larger designs are verified.
+
+The planted bugs are those of [[03-full-stack-sim]]:
+
+- a core whose echo answers datagrams to every port
+- a core whose MAC sends replies without padding
+- a core whose transmit FIFO holds only 1024 bytes
+- a core whose echo sends every reply to port 1234
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+/*
+ * The core of the board's design: one RGMII port, the MAC with its FIFOs, the Ethernet layer,
+ * the UDP/IPv4 stack with ARP, and the echo on UDP port 1234. It answers ARP for LOCAL_IP and
+ * sends every datagram to that port back to its sender. As example/KC705/fpga_rgmii/rtl/
+ * fpga_core.v in verilog-ethernet, with the addresses as parameters and no buttons or UART.
+ */
+module fpga_core #(
+    parameter TARGET = "GENERIC",
+    parameter [47:0] LOCAL_MAC = 48'h02_00_00_00_00_00,
+    parameter [31:0] LOCAL_IP = {8'd192, 8'd168, 8'd1, 8'd128},
+    parameter [31:0] GATEWAY_IP = {8'd192, 8'd168, 8'd1, 8'd1},
+    parameter [31:0] SUBNET_MASK = {8'd255, 8'd255, 8'd255, 8'd0},
+    parameter UDP_PORT = 1234
+) (
+    // 125 MHz, and the same clock 90 degrees later; synchronous reset
+    input  wire       clk,
+    input  wire       clk90,
+    input  wire       rst,
+
+    // the first byte of the last reply
+    output wire [7:0] led,
+
+    // Ethernet: 1000BASE-T over RGMII
+    input  wire       phy_rx_clk,
+    input  wire [3:0] phy_rxd,
+    input  wire       phy_rx_ctl,
+    output wire       phy_tx_clk,
+    output wire [3:0] phy_txd,
+    output wire       phy_tx_ctl,
+    output wire       phy_reset_n
+);
+
+// frames between the MAC and the Ethernet layer
+wire [7:0] rx_axis_tdata, tx_axis_tdata;
+wire rx_axis_tvalid, rx_axis_tready, rx_axis_tlast, rx_axis_tuser;
+wire tx_axis_tvalid, tx_axis_tready, tx_axis_tlast, tx_axis_tuser;
+
+// Ethernet headers and payloads between the Ethernet layer and the stack
+wire rx_eth_hdr_valid, rx_eth_hdr_ready, tx_eth_hdr_valid, tx_eth_hdr_ready;
+wire [47:0] rx_eth_dest_mac, rx_eth_src_mac, tx_eth_dest_mac, tx_eth_src_mac;
+wire [15:0] rx_eth_type, tx_eth_type;
+wire [7:0] rx_eth_payload_axis_tdata, tx_eth_payload_axis_tdata;
+wire rx_eth_payload_axis_tvalid, rx_eth_payload_axis_tready, rx_eth_payload_axis_tlast, rx_eth_payload_axis_tuser;
+wire tx_eth_payload_axis_tvalid, tx_eth_payload_axis_tready, tx_eth_payload_axis_tlast, tx_eth_payload_axis_tuser;
+
+// IPv4 packets other than UDP: taken and dropped; none is sent
+wire rx_ip_payload_axis_tvalid, rx_ip_payload_axis_tlast;
+
+// UDP datagrams between the stack and the echo
+wire rx_udp_hdr_valid, rx_udp_hdr_ready, tx_udp_hdr_valid, tx_udp_hdr_ready;
+wire [31:0] rx_udp_ip_source_ip;
+wire [15:0] rx_udp_source_port, rx_udp_dest_port, rx_udp_length;
+wire [5:0] tx_udp_ip_dscp;
+wire [1:0] tx_udp_ip_ecn;
+wire [7:0] tx_udp_ip_ttl;
+wire [31:0] tx_udp_ip_source_ip, tx_udp_ip_dest_ip;
+wire [15:0] tx_udp_source_port, tx_udp_dest_port, tx_udp_length, tx_udp_checksum;
+wire [7:0] rx_udp_payload_axis_tdata, tx_udp_payload_axis_tdata;
+wire rx_udp_payload_axis_tvalid, rx_udp_payload_axis_tready, rx_udp_payload_axis_tlast, rx_udp_payload_axis_tuser;
+wire tx_udp_payload_axis_tvalid, tx_udp_payload_axis_tready, tx_udp_payload_axis_tlast, tx_udp_payload_axis_tuser;
+
+assign phy_reset_n = !rst;
+
+// the first payload byte of each reply, held on the LEDs
+reg [7:0] led_reg = 8'd0;
+reg in_reply_reg = 1'b0;
+
+assign led = led_reg;
+
+always @(posedge clk) begin
+    if (tx_udp_payload_axis_tvalid && tx_udp_payload_axis_tready) begin
+        if (!in_reply_reg) begin
+            led_reg <= tx_udp_payload_axis_tdata;
+        end
+        in_reply_reg <= !tx_udp_payload_axis_tlast;
+    end
+
+    if (rst) begin
+        led_reg <= 8'd0;
+        in_reply_reg <= 1'b0;
+    end
+end
+
+eth_mac_1g_rgmii_fifo #(
+    .TARGET(TARGET),
+    .USE_CLK90("TRUE"),
+    .ENABLE_PADDING(1),
+    .MIN_FRAME_LENGTH(64),
+    .TX_FIFO_DEPTH(4096),
+    .TX_FRAME_FIFO(1),
+    .RX_FIFO_DEPTH(4096),
+    .RX_FRAME_FIFO(1)
+)
+eth_mac_inst (
+    .gtx_clk(clk),
+    .gtx_clk90(clk90),
+    .gtx_rst(rst),
+    .logic_clk(clk),
+    .logic_rst(rst),
+    .tx_axis_tdata(tx_axis_tdata),
+    .tx_axis_tvalid(tx_axis_tvalid),
+    .tx_axis_tready(tx_axis_tready),
+    .tx_axis_tlast(tx_axis_tlast),
+    .tx_axis_tuser(tx_axis_tuser),
+    .rx_axis_tdata(rx_axis_tdata),
+    .rx_axis_tvalid(rx_axis_tvalid),
+    .rx_axis_tready(rx_axis_tready),
+    .rx_axis_tlast(rx_axis_tlast),
+    .rx_axis_tuser(rx_axis_tuser),
+    .rgmii_rx_clk(phy_rx_clk),
+    .rgmii_rxd(phy_rxd),
+    .rgmii_rx_ctl(phy_rx_ctl),
+    .rgmii_tx_clk(phy_tx_clk),
+    .rgmii_txd(phy_txd),
+    .rgmii_tx_ctl(phy_tx_ctl),
+    .tx_error_underflow(),
+    .tx_fifo_overflow(),
+    .tx_fifo_bad_frame(),
+    .tx_fifo_good_frame(),
+    .rx_error_bad_frame(),
+    .rx_error_bad_fcs(),
+    .rx_fifo_overflow(),
+    .rx_fifo_bad_frame(),
+    .rx_fifo_good_frame(),
+    .speed(),
+    .cfg_ifg(8'd12),
+    .cfg_tx_enable(1'b1),
+    .cfg_rx_enable(1'b1)
+);
+
+eth_axis_rx
+eth_axis_rx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_axis_tdata(rx_axis_tdata),
+    .s_axis_tvalid(rx_axis_tvalid),
+    .s_axis_tready(rx_axis_tready),
+    .s_axis_tlast(rx_axis_tlast),
+    .s_axis_tuser(rx_axis_tuser),
+    .m_eth_hdr_valid(rx_eth_hdr_valid),
+    .m_eth_hdr_ready(rx_eth_hdr_ready),
+    .m_eth_dest_mac(rx_eth_dest_mac),
+    .m_eth_src_mac(rx_eth_src_mac),
+    .m_eth_type(rx_eth_type),
+    .m_eth_payload_axis_tdata(rx_eth_payload_axis_tdata),
+    .m_eth_payload_axis_tvalid(rx_eth_payload_axis_tvalid),
+    .m_eth_payload_axis_tready(rx_eth_payload_axis_tready),
+    .m_eth_payload_axis_tlast(rx_eth_payload_axis_tlast),
+    .m_eth_payload_axis_tuser(rx_eth_payload_axis_tuser),
+    .busy(),
+    .error_header_early_termination()
+);
+
+eth_axis_tx
+eth_axis_tx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_eth_hdr_valid(tx_eth_hdr_valid),
+    .s_eth_hdr_ready(tx_eth_hdr_ready),
+    .s_eth_dest_mac(tx_eth_dest_mac),
+    .s_eth_src_mac(tx_eth_src_mac),
+    .s_eth_type(tx_eth_type),
+    .s_eth_payload_axis_tdata(tx_eth_payload_axis_tdata),
+    .s_eth_payload_axis_tvalid(tx_eth_payload_axis_tvalid),
+    .s_eth_payload_axis_tready(tx_eth_payload_axis_tready),
+    .s_eth_payload_axis_tlast(tx_eth_payload_axis_tlast),
+    .s_eth_payload_axis_tuser(tx_eth_payload_axis_tuser),
+    .m_axis_tdata(tx_axis_tdata),
+    .m_axis_tvalid(tx_axis_tvalid),
+    .m_axis_tready(tx_axis_tready),
+    .m_axis_tlast(tx_axis_tlast),
+    .m_axis_tuser(tx_axis_tuser),
+    .busy()
+);
+
+udp_complete
+udp_complete_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_eth_hdr_valid(rx_eth_hdr_valid),
+    .s_eth_hdr_ready(rx_eth_hdr_ready),
+    .s_eth_dest_mac(rx_eth_dest_mac),
+    .s_eth_src_mac(rx_eth_src_mac),
+    .s_eth_type(rx_eth_type),
+    .s_eth_payload_axis_tdata(rx_eth_payload_axis_tdata),
+    .s_eth_payload_axis_tvalid(rx_eth_payload_axis_tvalid),
+    .s_eth_payload_axis_tready(rx_eth_payload_axis_tready),
+    .s_eth_payload_axis_tlast(rx_eth_payload_axis_tlast),
+    .s_eth_payload_axis_tuser(rx_eth_payload_axis_tuser),
+    .m_eth_hdr_valid(tx_eth_hdr_valid),
+    .m_eth_hdr_ready(tx_eth_hdr_ready),
+    .m_eth_dest_mac(tx_eth_dest_mac),
+    .m_eth_src_mac(tx_eth_src_mac),
+    .m_eth_type(tx_eth_type),
+    .m_eth_payload_axis_tdata(tx_eth_payload_axis_tdata),
+    .m_eth_payload_axis_tvalid(tx_eth_payload_axis_tvalid),
+    .m_eth_payload_axis_tready(tx_eth_payload_axis_tready),
+    .m_eth_payload_axis_tlast(tx_eth_payload_axis_tlast),
+    .m_eth_payload_axis_tuser(tx_eth_payload_axis_tuser),
+    // no IPv4 packet is sent except UDP
+    .s_ip_hdr_valid(1'b0),
+    .s_ip_hdr_ready(),
+    .s_ip_dscp(6'd0),
+    .s_ip_ecn(2'd0),
+    .s_ip_length(16'd0),
+    .s_ip_ttl(8'd0),
+    .s_ip_protocol(8'd0),
+    .s_ip_source_ip(32'd0),
+    .s_ip_dest_ip(32'd0),
+    .s_ip_payload_axis_tdata(8'd0),
+    .s_ip_payload_axis_tvalid(1'b0),
+    .s_ip_payload_axis_tready(),
+    .s_ip_payload_axis_tlast(1'b0),
+    .s_ip_payload_axis_tuser(1'b0),
+    // IPv4 packets other than UDP are taken and dropped
+    .m_ip_hdr_valid(),
+    .m_ip_hdr_ready(1'b1),
+    .m_ip_eth_dest_mac(),
+    .m_ip_eth_src_mac(),
+    .m_ip_eth_type(),
+    .m_ip_version(),
+    .m_ip_ihl(),
+    .m_ip_dscp(),
+    .m_ip_ecn(),
+    .m_ip_length(),
+    .m_ip_identification(),
+    .m_ip_flags(),
+    .m_ip_fragment_offset(),
+    .m_ip_ttl(),
+    .m_ip_protocol(),
+    .m_ip_header_checksum(),
+    .m_ip_source_ip(),
+    .m_ip_dest_ip(),
+    .m_ip_payload_axis_tdata(),
+    .m_ip_payload_axis_tvalid(rx_ip_payload_axis_tvalid),
+    .m_ip_payload_axis_tready(1'b1),
+    .m_ip_payload_axis_tlast(rx_ip_payload_axis_tlast),
+    .m_ip_payload_axis_tuser(),
+    .s_udp_hdr_valid(tx_udp_hdr_valid),
+    .s_udp_hdr_ready(tx_udp_hdr_ready),
+    .s_udp_ip_dscp(tx_udp_ip_dscp),
+    .s_udp_ip_ecn(tx_udp_ip_ecn),
+    .s_udp_ip_ttl(tx_udp_ip_ttl),
+    .s_udp_ip_source_ip(tx_udp_ip_source_ip),
+    .s_udp_ip_dest_ip(tx_udp_ip_dest_ip),
+    .s_udp_source_port(tx_udp_source_port),
+    .s_udp_dest_port(tx_udp_dest_port),
+    .s_udp_length(tx_udp_length),
+    .s_udp_checksum(tx_udp_checksum),
+    .s_udp_payload_axis_tdata(tx_udp_payload_axis_tdata),
+    .s_udp_payload_axis_tvalid(tx_udp_payload_axis_tvalid),
+    .s_udp_payload_axis_tready(tx_udp_payload_axis_tready),
+    .s_udp_payload_axis_tlast(tx_udp_payload_axis_tlast),
+    .s_udp_payload_axis_tuser(tx_udp_payload_axis_tuser),
+    .m_udp_hdr_valid(rx_udp_hdr_valid),
+    .m_udp_hdr_ready(rx_udp_hdr_ready),
+    .m_udp_eth_dest_mac(),
+    .m_udp_eth_src_mac(),
+    .m_udp_eth_type(),
+    .m_udp_ip_version(),
+    .m_udp_ip_ihl(),
+    .m_udp_ip_dscp(),
+    .m_udp_ip_ecn(),
+    .m_udp_ip_length(),
+    .m_udp_ip_identification(),
+    .m_udp_ip_flags(),
+    .m_udp_ip_fragment_offset(),
+    .m_udp_ip_ttl(),
+    .m_udp_ip_protocol(),
+    .m_udp_ip_header_checksum(),
+    .m_udp_ip_source_ip(rx_udp_ip_source_ip),
+    .m_udp_ip_dest_ip(),
+    .m_udp_source_port(rx_udp_source_port),
+    .m_udp_dest_port(rx_udp_dest_port),
+    .m_udp_length(rx_udp_length),
+    .m_udp_checksum(),
+    .m_udp_payload_axis_tdata(rx_udp_payload_axis_tdata),
+    .m_udp_payload_axis_tvalid(rx_udp_payload_axis_tvalid),
+    .m_udp_payload_axis_tready(rx_udp_payload_axis_tready),
+    .m_udp_payload_axis_tlast(rx_udp_payload_axis_tlast),
+    .m_udp_payload_axis_tuser(rx_udp_payload_axis_tuser),
+    .ip_rx_busy(),
+    .ip_tx_busy(),
+    .udp_rx_busy(),
+    .udp_tx_busy(),
+    .ip_rx_error_header_early_termination(),
+    .ip_rx_error_payload_early_termination(),
+    .ip_rx_error_invalid_header(),
+    .ip_rx_error_invalid_checksum(),
+    .ip_tx_error_payload_early_termination(),
+    .ip_tx_error_arp_failed(),
+    .udp_rx_error_header_early_termination(),
+    .udp_rx_error_payload_early_termination(),
+    .udp_tx_error_payload_early_termination(),
+    .local_mac(LOCAL_MAC),
+    .local_ip(LOCAL_IP),
+    .gateway_ip(GATEWAY_IP),
+    .subnet_mask(SUBNET_MASK),
+    .clear_arp_cache(1'b0)
+);
+
+udp_echo #(
+    .PORT(UDP_PORT),
+    .FIFO_DEPTH(8192)
+)
+udp_echo_inst (
+    .clk(clk),
+    .rst(rst),
+    .local_ip(LOCAL_IP),
+    .s_udp_hdr_valid(rx_udp_hdr_valid),
+    .s_udp_hdr_ready(rx_udp_hdr_ready),
+    .s_udp_ip_source_ip(rx_udp_ip_source_ip),
+    .s_udp_source_port(rx_udp_source_port),
+    .s_udp_dest_port(rx_udp_dest_port),
+    .s_udp_length(rx_udp_length),
+    .s_udp_payload_axis_tdata(rx_udp_payload_axis_tdata),
+    .s_udp_payload_axis_tvalid(rx_udp_payload_axis_tvalid),
+    .s_udp_payload_axis_tready(rx_udp_payload_axis_tready),
+    .s_udp_payload_axis_tlast(rx_udp_payload_axis_tlast),
+    .s_udp_payload_axis_tuser(rx_udp_payload_axis_tuser),
+    .m_udp_hdr_valid(tx_udp_hdr_valid),
+    .m_udp_hdr_ready(tx_udp_hdr_ready),
+    .m_udp_ip_dscp(tx_udp_ip_dscp),
+    .m_udp_ip_ecn(tx_udp_ip_ecn),
+    .m_udp_ip_ttl(tx_udp_ip_ttl),
+    .m_udp_ip_source_ip(tx_udp_ip_source_ip),
+    .m_udp_ip_dest_ip(tx_udp_ip_dest_ip),
+    .m_udp_source_port(tx_udp_source_port),
+    .m_udp_dest_port(tx_udp_dest_port),
+    .m_udp_length(tx_udp_length),
+    .m_udp_checksum(tx_udp_checksum),
+    .m_udp_payload_axis_tdata(tx_udp_payload_axis_tdata),
+    .m_udp_payload_axis_tvalid(tx_udp_payload_axis_tvalid),
+    .m_udp_payload_axis_tready(tx_udp_payload_axis_tready),
+    .m_udp_payload_axis_tlast(tx_udp_payload_axis_tlast),
+    .m_udp_payload_axis_tuser(tx_udp_payload_axis_tuser)
+);
+
+endmodule
+
+`resetall
+
+@@ starter tb
+`timescale 1ns / 1ps
+`include "uvm_macros.svh"
+
+// the core's RGMII pins, seen from the PHY
+interface rgmii_if (input logic rx_clk);
+    logic [3:0] rxd;
+    logic       rx_ctl;
+    logic       tx_clk;
+    logic [3:0] txd;
+    logic       tx_ctl;
+endinterface
+
+package core_pkg;
+import uvm_pkg::*;
+
+typedef enum int {ARP = 0, UDP = 1, BAD_FCS = 2, RUNT = 3, RUNT_CUT = 4, OTHER_PORT = 5} kind_t;
+
+// one frame of the pool: its bytes with the FCS, its kind, and the reply it must produce, if any
+class frame_item extends uvm_sequence_item;
+    `uvm_object_utils(frame_item)
+    byte unsigned data[];
+    kind_t kind;
+    byte unsigned reply[];
+    function new(string name = "frame_item");
+        super.new(name);
+    endfunction
+endclass
+
+// the pool, read once from the files tools/frames.py wrote
+class frame_pool;
+    static byte unsigned frames[$][$];
+    static int kinds[$];
+    static byte unsigned replies[$][$];
+    static int reply_of[$];
+    static function void load();
+        logic [8:0] mem [0:16383];
+        logic [3:0] kmem [0:63];
+        byte unsigned cur[$];
+        int r = 0;
+        $readmemh("p04_pool.hex", mem);
+        $readmemh("p04_kind.mem", kmem);
+        for (int i = 0; i < 16384 && mem[i] !== 9'bx; i++) begin
+            cur.push_back(mem[i][7:0]);
+            if (mem[i][8]) begin
+                frames.push_back(cur);
+                cur.delete();
+            end
+        end
+        $readmemh("p04_reply.hex", mem);
+        for (int i = 0; i < 16384 && mem[i] !== 9'bx; i++) begin
+            cur.push_back(mem[i][7:0]);
+            if (mem[i][8]) begin
+                replies.push_back(cur);
+                cur.delete();
+            end
+        end
+        foreach (frames[i]) begin
+            kinds.push_back(kmem[i]);
+            reply_of.push_back((kmem[i] == ARP || kmem[i] == UDP || kmem[i] == RUNT) ? r++ : -1);
+        end
+    endfunction
+    static function frame_item make(int i);
+        frame_item f = frame_item::type_id::create("f");
+        f.data = frames[i];
+        f.kind = kind_t'(kinds[i]);
+        if (reply_of[i] >= 0) f.reply = replies[reply_of[i]];
+        return f;
+    endfunction
+endclass
+
+// every frame of one kind from the pool, in order
+class kind_seq extends uvm_sequence #(frame_item);
+    `uvm_object_utils(kind_seq)
+    kind_t want;
+    function new(string name = "kind_seq");
+        super.new(name);
+    endfunction
+    task body();
+        // Your code here: for every frame of the pool whose kind is `want` (RUNT also takes RUNT_CUT),
+        // make it with frame_pool::make(i), then start_item and finish_item it.
+    endtask
+endclass
+
+// frames drawn at random from the pool, all but the ARP request: an ARP reply can overtake an echo
+// that is still being summed, and the scoreboard expects the replies in order
+class mixed_seq extends uvm_sequence #(frame_item);
+    `uvm_object_utils(mixed_seq)
+    int count = 30;
+    function new(string name = "mixed_seq");
+        super.new(name);
+    endfunction
+    task body();
+        repeat (count) begin
+            frame_item f = frame_pool::make($urandom_range(frame_pool::frames.size() - 1, 1));
+            start_item(f);
+            finish_item(f);
+        end
+    endtask
+endclass
+
+// puts each frame on the receive pins: preamble, SFD, the bytes, 12 idle bytes
+class rgmii_driver extends uvm_driver #(frame_item);
+    `uvm_component_utils(rgmii_driver)
+    virtual rgmii_if vif;
+    uvm_analysis_port #(frame_item) ap;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+        ap = new("ap", this);
+    endfunction
+    function void build_phase(uvm_phase phase);
+        if (!uvm_config_db #(virtual rgmii_if)::get(this, "", "vif", vif)) `uvm_fatal("DRV", "no vif")
+    endfunction
+    task put_byte(byte unsigned d, bit dv);
+        @(negedge vif.rx_clk);
+        #2 vif.rxd = d[3:0];
+        vif.rx_ctl = dv;
+        @(posedge vif.rx_clk);
+        #2 vif.rxd = d[7:4];
+        vif.rx_ctl = dv;
+    endtask
+    task run_phase(uvm_phase phase);
+        frame_item f;
+        // Your code here: forever, take the next frame from seq_item_port, write it to ap (the
+        // scoreboard learns what was sent), put seven 55s, the SFD and its bytes on the pins with
+        // put_byte, then twelve idle bytes (dv low), and call item_done.
+    endtask
+endclass
+
+// collects the frames that come out of the transmit pins, from the SFD on, FCS included
+class rgmii_monitor extends uvm_monitor;
+    `uvm_component_utils(rgmii_monitor)
+    virtual rgmii_if vif;
+    uvm_analysis_port #(frame_item) ap;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+        ap = new("ap", this);
+    endfunction
+    function void build_phase(uvm_phase phase);
+        if (!uvm_config_db #(virtual rgmii_if)::get(this, "", "vif", vif)) `uvm_fatal("MON", "no vif")
+    endfunction
+    task run_phase(uvm_phase phase);
+        byte unsigned q[$];
+        // Your code here: forever, on each rising edge of vif.tx_clk keep the low nibble and tx_ctl;
+        // on the falling edge the byte is {vif.txd, low nibble}. Skip the preamble up to the SFD (D5),
+        // collect the bytes after it, and when tx_ctl was low write a frame_item with them to ap.
+    endtask
+endclass
+
+class rgmii_agent extends uvm_agent;
+    `uvm_component_utils(rgmii_agent)
+    rgmii_driver drv;
+    uvm_sequencer #(frame_item) sqr;
+    rgmii_monitor mon;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
+    function void build_phase(uvm_phase phase);
+        drv = rgmii_driver::type_id::create("drv", this);
+        sqr = uvm_sequencer #(frame_item)::type_id::create("sqr", this);
+        mon = rgmii_monitor::type_id::create("mon", this);
+    endfunction
+    function void connect_phase(uvm_phase phase);
+        drv.seq_item_port.connect(sqr.seq_item_export);
+    endfunction
+endclass
+
+`uvm_analysis_imp_decl(_sent)
+`uvm_analysis_imp_decl(_got)
+
+// every frame that must be answered queues its reply; every frame that comes out must be the next
+class core_scoreboard extends uvm_scoreboard;
+    `uvm_component_utils(core_scoreboard)
+    uvm_analysis_imp_sent #(frame_item, core_scoreboard) sent_imp;
+    uvm_analysis_imp_got #(frame_item, core_scoreboard) got_imp;
+    frame_item expected[$];
+    int matched = 0, errors = 0, sent = 0;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+        sent_imp = new("sent_imp", this);
+        got_imp = new("got_imp", this);
+    endfunction
+    function void write_sent(frame_item f);
+        sent = sent + 1;
+        if (f.reply.size() > 0) expected.push_back(f);
+    endfunction
+    function void write_got(frame_item f);
+        // Your code here: a frame came out. With nothing expected, count an error. Otherwise pop the
+        // oldest expected item and compare f.data with its reply, size and every byte with !==;
+        // count a match or an error.
+    endfunction
+endclass
+
+class core_env extends uvm_env;
+    `uvm_component_utils(core_env)
+    rgmii_agent agent;
+    core_scoreboard sb;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
+    function void build_phase(uvm_phase phase);
+        agent = rgmii_agent::type_id::create("agent", this);
+        sb = core_scoreboard::type_id::create("sb", this);
+    endfunction
+    function void connect_phase(uvm_phase phase);
+        agent.drv.ap.connect(sb.sent_imp);
+        agent.mon.ap.connect(sb.got_imp);
+    endfunction
+endclass
+
+class core_test extends uvm_test;
+    `uvm_component_utils(core_test)
+    core_env env;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
+    function void build_phase(uvm_phase phase);
+        frame_pool::load();
+        env = core_env::type_id::create("env", this);
+    endfunction
+    task run_kind(kind_t k);
+        kind_seq s = kind_seq::type_id::create("s");
+        s.want = k;
+        s.start(env.agent.sqr);
+    endtask
+    task run_phase(uvm_phase phase);
+        mixed_seq m = mixed_seq::type_id::create("m");
+        phase.raise_objection(this);
+        #9000;                      // the ARP cache clears for 4.1 us after reset
+        run_kind(ARP);              // the board learns the PC first
+        run_kind(UDP);
+        run_kind(BAD_FCS);
+        run_kind(RUNT);
+        run_kind(OTHER_PORT);
+        m.start(env.agent.sqr);
+        #60000;                     // time for the last replies
+        phase.drop_objection(this);
+    endtask
+    function void report_phase(uvm_phase phase);
+        if (env.sb.errors == 0 && env.sb.expected.size() == 0 && env.sb.matched > 10) $display("TEST PASSED");
+        else $display("TEST FAILED: %0d replies matched, %0d wrong or unasked, %0d never came out",
+                      env.sb.matched, env.sb.errors, env.sb.expected.size());
+    endfunction
+endclass
+
+endpackage
+
+module tb;
+import uvm_pkg::*;
+import core_pkg::*;
+
+logic clk = 1'b0, clk90 = 1'b0, rst = 1'b1, phy_rx_clk = 1'b0;
+always #4 clk = ~clk;
+initial begin
+    #2;
+    forever #4 clk90 = ~clk90;
+end
+initial begin
+    #1;
+    forever #4 phy_rx_clk = ~phy_rx_clk;
+end
+
+rgmii_if pins (phy_rx_clk);
+wire [7:0] led;
+wire       phy_reset_n;
+
+fpga_core dut (
+    .clk(clk), .clk90(clk90), .rst(rst), .led(led),
+    .phy_rx_clk(phy_rx_clk), .phy_rxd(pins.rxd), .phy_rx_ctl(pins.rx_ctl),
+    .phy_tx_clk(pins.tx_clk), .phy_txd(pins.txd), .phy_tx_ctl(pins.tx_ctl), .phy_reset_n(phy_reset_n)
+);
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(1, tb);              // the testbench's own signals: the whole core is a lot
+end
+
+initial begin
+    uvm_config_db #(virtual rgmii_if)::set(null, "uvm_test_top.env.agent.*", "vif", pins);
+    uvm_top.finish_on_completion = 0;
+    run_test("core_test");
+    $finish;
+end
+
+initial begin
+    repeat (10) @(posedge clk);
+    rst = 1'b0;
+end
+
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+/*
+ * The core of the board's design: one RGMII port, the MAC with its FIFOs, the Ethernet layer,
+ * the UDP/IPv4 stack with ARP, and the echo on UDP port 1234. It answers ARP for LOCAL_IP and
+ * sends every datagram to that port back to its sender. As example/KC705/fpga_rgmii/rtl/
+ * fpga_core.v in verilog-ethernet, with the addresses as parameters and no buttons or UART.
+ */
+module fpga_core #(
+    parameter TARGET = "GENERIC",
+    parameter [47:0] LOCAL_MAC = 48'h02_00_00_00_00_00,
+    parameter [31:0] LOCAL_IP = {8'd192, 8'd168, 8'd1, 8'd128},
+    parameter [31:0] GATEWAY_IP = {8'd192, 8'd168, 8'd1, 8'd1},
+    parameter [31:0] SUBNET_MASK = {8'd255, 8'd255, 8'd255, 8'd0},
+    parameter UDP_PORT = 1234
+) (
+    // 125 MHz, and the same clock 90 degrees later; synchronous reset
+    input  wire       clk,
+    input  wire       clk90,
+    input  wire       rst,
+
+    // the first byte of the last reply
+    output wire [7:0] led,
+
+    // Ethernet: 1000BASE-T over RGMII
+    input  wire       phy_rx_clk,
+    input  wire [3:0] phy_rxd,
+    input  wire       phy_rx_ctl,
+    output wire       phy_tx_clk,
+    output wire [3:0] phy_txd,
+    output wire       phy_tx_ctl,
+    output wire       phy_reset_n
+);
+
+// frames between the MAC and the Ethernet layer
+wire [7:0] rx_axis_tdata, tx_axis_tdata;
+wire rx_axis_tvalid, rx_axis_tready, rx_axis_tlast, rx_axis_tuser;
+wire tx_axis_tvalid, tx_axis_tready, tx_axis_tlast, tx_axis_tuser;
+
+// Ethernet headers and payloads between the Ethernet layer and the stack
+wire rx_eth_hdr_valid, rx_eth_hdr_ready, tx_eth_hdr_valid, tx_eth_hdr_ready;
+wire [47:0] rx_eth_dest_mac, rx_eth_src_mac, tx_eth_dest_mac, tx_eth_src_mac;
+wire [15:0] rx_eth_type, tx_eth_type;
+wire [7:0] rx_eth_payload_axis_tdata, tx_eth_payload_axis_tdata;
+wire rx_eth_payload_axis_tvalid, rx_eth_payload_axis_tready, rx_eth_payload_axis_tlast, rx_eth_payload_axis_tuser;
+wire tx_eth_payload_axis_tvalid, tx_eth_payload_axis_tready, tx_eth_payload_axis_tlast, tx_eth_payload_axis_tuser;
+
+// IPv4 packets other than UDP: taken and dropped; none is sent
+wire rx_ip_payload_axis_tvalid, rx_ip_payload_axis_tlast;
+
+// UDP datagrams between the stack and the echo
+wire rx_udp_hdr_valid, rx_udp_hdr_ready, tx_udp_hdr_valid, tx_udp_hdr_ready;
+wire [31:0] rx_udp_ip_source_ip;
+wire [15:0] rx_udp_source_port, rx_udp_dest_port, rx_udp_length;
+wire [5:0] tx_udp_ip_dscp;
+wire [1:0] tx_udp_ip_ecn;
+wire [7:0] tx_udp_ip_ttl;
+wire [31:0] tx_udp_ip_source_ip, tx_udp_ip_dest_ip;
+wire [15:0] tx_udp_source_port, tx_udp_dest_port, tx_udp_length, tx_udp_checksum;
+wire [7:0] rx_udp_payload_axis_tdata, tx_udp_payload_axis_tdata;
+wire rx_udp_payload_axis_tvalid, rx_udp_payload_axis_tready, rx_udp_payload_axis_tlast, rx_udp_payload_axis_tuser;
+wire tx_udp_payload_axis_tvalid, tx_udp_payload_axis_tready, tx_udp_payload_axis_tlast, tx_udp_payload_axis_tuser;
+
+assign phy_reset_n = !rst;
+
+// the first payload byte of each reply, held on the LEDs
+reg [7:0] led_reg = 8'd0;
+reg in_reply_reg = 1'b0;
+
+assign led = led_reg;
+
+always @(posedge clk) begin
+    if (tx_udp_payload_axis_tvalid && tx_udp_payload_axis_tready) begin
+        if (!in_reply_reg) begin
+            led_reg <= tx_udp_payload_axis_tdata;
+        end
+        in_reply_reg <= !tx_udp_payload_axis_tlast;
+    end
+
+    if (rst) begin
+        led_reg <= 8'd0;
+        in_reply_reg <= 1'b0;
+    end
+end
+
+eth_mac_1g_rgmii_fifo #(
+    .TARGET(TARGET),
+    .USE_CLK90("TRUE"),
+    .ENABLE_PADDING(1),
+    .MIN_FRAME_LENGTH(64),
+    .TX_FIFO_DEPTH(4096),
+    .TX_FRAME_FIFO(1),
+    .RX_FIFO_DEPTH(4096),
+    .RX_FRAME_FIFO(1)
+)
+eth_mac_inst (
+    .gtx_clk(clk),
+    .gtx_clk90(clk90),
+    .gtx_rst(rst),
+    .logic_clk(clk),
+    .logic_rst(rst),
+    .tx_axis_tdata(tx_axis_tdata),
+    .tx_axis_tvalid(tx_axis_tvalid),
+    .tx_axis_tready(tx_axis_tready),
+    .tx_axis_tlast(tx_axis_tlast),
+    .tx_axis_tuser(tx_axis_tuser),
+    .rx_axis_tdata(rx_axis_tdata),
+    .rx_axis_tvalid(rx_axis_tvalid),
+    .rx_axis_tready(rx_axis_tready),
+    .rx_axis_tlast(rx_axis_tlast),
+    .rx_axis_tuser(rx_axis_tuser),
+    .rgmii_rx_clk(phy_rx_clk),
+    .rgmii_rxd(phy_rxd),
+    .rgmii_rx_ctl(phy_rx_ctl),
+    .rgmii_tx_clk(phy_tx_clk),
+    .rgmii_txd(phy_txd),
+    .rgmii_tx_ctl(phy_tx_ctl),
+    .tx_error_underflow(),
+    .tx_fifo_overflow(),
+    .tx_fifo_bad_frame(),
+    .tx_fifo_good_frame(),
+    .rx_error_bad_frame(),
+    .rx_error_bad_fcs(),
+    .rx_fifo_overflow(),
+    .rx_fifo_bad_frame(),
+    .rx_fifo_good_frame(),
+    .speed(),
+    .cfg_ifg(8'd12),
+    .cfg_tx_enable(1'b1),
+    .cfg_rx_enable(1'b1)
+);
+
+eth_axis_rx
+eth_axis_rx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_axis_tdata(rx_axis_tdata),
+    .s_axis_tvalid(rx_axis_tvalid),
+    .s_axis_tready(rx_axis_tready),
+    .s_axis_tlast(rx_axis_tlast),
+    .s_axis_tuser(rx_axis_tuser),
+    .m_eth_hdr_valid(rx_eth_hdr_valid),
+    .m_eth_hdr_ready(rx_eth_hdr_ready),
+    .m_eth_dest_mac(rx_eth_dest_mac),
+    .m_eth_src_mac(rx_eth_src_mac),
+    .m_eth_type(rx_eth_type),
+    .m_eth_payload_axis_tdata(rx_eth_payload_axis_tdata),
+    .m_eth_payload_axis_tvalid(rx_eth_payload_axis_tvalid),
+    .m_eth_payload_axis_tready(rx_eth_payload_axis_tready),
+    .m_eth_payload_axis_tlast(rx_eth_payload_axis_tlast),
+    .m_eth_payload_axis_tuser(rx_eth_payload_axis_tuser),
+    .busy(),
+    .error_header_early_termination()
+);
+
+eth_axis_tx
+eth_axis_tx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_eth_hdr_valid(tx_eth_hdr_valid),
+    .s_eth_hdr_ready(tx_eth_hdr_ready),
+    .s_eth_dest_mac(tx_eth_dest_mac),
+    .s_eth_src_mac(tx_eth_src_mac),
+    .s_eth_type(tx_eth_type),
+    .s_eth_payload_axis_tdata(tx_eth_payload_axis_tdata),
+    .s_eth_payload_axis_tvalid(tx_eth_payload_axis_tvalid),
+    .s_eth_payload_axis_tready(tx_eth_payload_axis_tready),
+    .s_eth_payload_axis_tlast(tx_eth_payload_axis_tlast),
+    .s_eth_payload_axis_tuser(tx_eth_payload_axis_tuser),
+    .m_axis_tdata(tx_axis_tdata),
+    .m_axis_tvalid(tx_axis_tvalid),
+    .m_axis_tready(tx_axis_tready),
+    .m_axis_tlast(tx_axis_tlast),
+    .m_axis_tuser(tx_axis_tuser),
+    .busy()
+);
+
+udp_complete
+udp_complete_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_eth_hdr_valid(rx_eth_hdr_valid),
+    .s_eth_hdr_ready(rx_eth_hdr_ready),
+    .s_eth_dest_mac(rx_eth_dest_mac),
+    .s_eth_src_mac(rx_eth_src_mac),
+    .s_eth_type(rx_eth_type),
+    .s_eth_payload_axis_tdata(rx_eth_payload_axis_tdata),
+    .s_eth_payload_axis_tvalid(rx_eth_payload_axis_tvalid),
+    .s_eth_payload_axis_tready(rx_eth_payload_axis_tready),
+    .s_eth_payload_axis_tlast(rx_eth_payload_axis_tlast),
+    .s_eth_payload_axis_tuser(rx_eth_payload_axis_tuser),
+    .m_eth_hdr_valid(tx_eth_hdr_valid),
+    .m_eth_hdr_ready(tx_eth_hdr_ready),
+    .m_eth_dest_mac(tx_eth_dest_mac),
+    .m_eth_src_mac(tx_eth_src_mac),
+    .m_eth_type(tx_eth_type),
+    .m_eth_payload_axis_tdata(tx_eth_payload_axis_tdata),
+    .m_eth_payload_axis_tvalid(tx_eth_payload_axis_tvalid),
+    .m_eth_payload_axis_tready(tx_eth_payload_axis_tready),
+    .m_eth_payload_axis_tlast(tx_eth_payload_axis_tlast),
+    .m_eth_payload_axis_tuser(tx_eth_payload_axis_tuser),
+    // no IPv4 packet is sent except UDP
+    .s_ip_hdr_valid(1'b0),
+    .s_ip_hdr_ready(),
+    .s_ip_dscp(6'd0),
+    .s_ip_ecn(2'd0),
+    .s_ip_length(16'd0),
+    .s_ip_ttl(8'd0),
+    .s_ip_protocol(8'd0),
+    .s_ip_source_ip(32'd0),
+    .s_ip_dest_ip(32'd0),
+    .s_ip_payload_axis_tdata(8'd0),
+    .s_ip_payload_axis_tvalid(1'b0),
+    .s_ip_payload_axis_tready(),
+    .s_ip_payload_axis_tlast(1'b0),
+    .s_ip_payload_axis_tuser(1'b0),
+    // IPv4 packets other than UDP are taken and dropped
+    .m_ip_hdr_valid(),
+    .m_ip_hdr_ready(1'b1),
+    .m_ip_eth_dest_mac(),
+    .m_ip_eth_src_mac(),
+    .m_ip_eth_type(),
+    .m_ip_version(),
+    .m_ip_ihl(),
+    .m_ip_dscp(),
+    .m_ip_ecn(),
+    .m_ip_length(),
+    .m_ip_identification(),
+    .m_ip_flags(),
+    .m_ip_fragment_offset(),
+    .m_ip_ttl(),
+    .m_ip_protocol(),
+    .m_ip_header_checksum(),
+    .m_ip_source_ip(),
+    .m_ip_dest_ip(),
+    .m_ip_payload_axis_tdata(),
+    .m_ip_payload_axis_tvalid(rx_ip_payload_axis_tvalid),
+    .m_ip_payload_axis_tready(1'b1),
+    .m_ip_payload_axis_tlast(rx_ip_payload_axis_tlast),
+    .m_ip_payload_axis_tuser(),
+    .s_udp_hdr_valid(tx_udp_hdr_valid),
+    .s_udp_hdr_ready(tx_udp_hdr_ready),
+    .s_udp_ip_dscp(tx_udp_ip_dscp),
+    .s_udp_ip_ecn(tx_udp_ip_ecn),
+    .s_udp_ip_ttl(tx_udp_ip_ttl),
+    .s_udp_ip_source_ip(tx_udp_ip_source_ip),
+    .s_udp_ip_dest_ip(tx_udp_ip_dest_ip),
+    .s_udp_source_port(tx_udp_source_port),
+    .s_udp_dest_port(tx_udp_dest_port),
+    .s_udp_length(tx_udp_length),
+    .s_udp_checksum(tx_udp_checksum),
+    .s_udp_payload_axis_tdata(tx_udp_payload_axis_tdata),
+    .s_udp_payload_axis_tvalid(tx_udp_payload_axis_tvalid),
+    .s_udp_payload_axis_tready(tx_udp_payload_axis_tready),
+    .s_udp_payload_axis_tlast(tx_udp_payload_axis_tlast),
+    .s_udp_payload_axis_tuser(tx_udp_payload_axis_tuser),
+    .m_udp_hdr_valid(rx_udp_hdr_valid),
+    .m_udp_hdr_ready(rx_udp_hdr_ready),
+    .m_udp_eth_dest_mac(),
+    .m_udp_eth_src_mac(),
+    .m_udp_eth_type(),
+    .m_udp_ip_version(),
+    .m_udp_ip_ihl(),
+    .m_udp_ip_dscp(),
+    .m_udp_ip_ecn(),
+    .m_udp_ip_length(),
+    .m_udp_ip_identification(),
+    .m_udp_ip_flags(),
+    .m_udp_ip_fragment_offset(),
+    .m_udp_ip_ttl(),
+    .m_udp_ip_protocol(),
+    .m_udp_ip_header_checksum(),
+    .m_udp_ip_source_ip(rx_udp_ip_source_ip),
+    .m_udp_ip_dest_ip(),
+    .m_udp_source_port(rx_udp_source_port),
+    .m_udp_dest_port(rx_udp_dest_port),
+    .m_udp_length(rx_udp_length),
+    .m_udp_checksum(),
+    .m_udp_payload_axis_tdata(rx_udp_payload_axis_tdata),
+    .m_udp_payload_axis_tvalid(rx_udp_payload_axis_tvalid),
+    .m_udp_payload_axis_tready(rx_udp_payload_axis_tready),
+    .m_udp_payload_axis_tlast(rx_udp_payload_axis_tlast),
+    .m_udp_payload_axis_tuser(rx_udp_payload_axis_tuser),
+    .ip_rx_busy(),
+    .ip_tx_busy(),
+    .udp_rx_busy(),
+    .udp_tx_busy(),
+    .ip_rx_error_header_early_termination(),
+    .ip_rx_error_payload_early_termination(),
+    .ip_rx_error_invalid_header(),
+    .ip_rx_error_invalid_checksum(),
+    .ip_tx_error_payload_early_termination(),
+    .ip_tx_error_arp_failed(),
+    .udp_rx_error_header_early_termination(),
+    .udp_rx_error_payload_early_termination(),
+    .udp_tx_error_payload_early_termination(),
+    .local_mac(LOCAL_MAC),
+    .local_ip(LOCAL_IP),
+    .gateway_ip(GATEWAY_IP),
+    .subnet_mask(SUBNET_MASK),
+    .clear_arp_cache(1'b0)
+);
+
+udp_echo #(
+    .PORT(UDP_PORT),
+    .FIFO_DEPTH(8192)
+)
+udp_echo_inst (
+    .clk(clk),
+    .rst(rst),
+    .local_ip(LOCAL_IP),
+    .s_udp_hdr_valid(rx_udp_hdr_valid),
+    .s_udp_hdr_ready(rx_udp_hdr_ready),
+    .s_udp_ip_source_ip(rx_udp_ip_source_ip),
+    .s_udp_source_port(rx_udp_source_port),
+    .s_udp_dest_port(rx_udp_dest_port),
+    .s_udp_length(rx_udp_length),
+    .s_udp_payload_axis_tdata(rx_udp_payload_axis_tdata),
+    .s_udp_payload_axis_tvalid(rx_udp_payload_axis_tvalid),
+    .s_udp_payload_axis_tready(rx_udp_payload_axis_tready),
+    .s_udp_payload_axis_tlast(rx_udp_payload_axis_tlast),
+    .s_udp_payload_axis_tuser(rx_udp_payload_axis_tuser),
+    .m_udp_hdr_valid(tx_udp_hdr_valid),
+    .m_udp_hdr_ready(tx_udp_hdr_ready),
+    .m_udp_ip_dscp(tx_udp_ip_dscp),
+    .m_udp_ip_ecn(tx_udp_ip_ecn),
+    .m_udp_ip_ttl(tx_udp_ip_ttl),
+    .m_udp_ip_source_ip(tx_udp_ip_source_ip),
+    .m_udp_ip_dest_ip(tx_udp_ip_dest_ip),
+    .m_udp_source_port(tx_udp_source_port),
+    .m_udp_dest_port(tx_udp_dest_port),
+    .m_udp_length(tx_udp_length),
+    .m_udp_checksum(tx_udp_checksum),
+    .m_udp_payload_axis_tdata(tx_udp_payload_axis_tdata),
+    .m_udp_payload_axis_tvalid(tx_udp_payload_axis_tvalid),
+    .m_udp_payload_axis_tready(tx_udp_payload_axis_tready),
+    .m_udp_payload_axis_tlast(tx_udp_payload_axis_tlast),
+    .m_udp_payload_axis_tuser(tx_udp_payload_axis_tuser)
+);
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+`include "uvm_macros.svh"
+
+// the core's RGMII pins, seen from the PHY
+interface rgmii_if (input logic rx_clk);
+    logic [3:0] rxd;
+    logic       rx_ctl;
+    logic       tx_clk;
+    logic [3:0] txd;
+    logic       tx_ctl;
+endinterface
+
+package core_pkg;
+import uvm_pkg::*;
+
+typedef enum int {ARP = 0, UDP = 1, BAD_FCS = 2, RUNT = 3, RUNT_CUT = 4, OTHER_PORT = 5} kind_t;
+
+// one frame of the pool: its bytes with the FCS, its kind, and the reply it must produce, if any
+class frame_item extends uvm_sequence_item;
+    `uvm_object_utils(frame_item)
+    byte unsigned data[];
+    kind_t kind;
+    byte unsigned reply[];
+    function new(string name = "frame_item");
+        super.new(name);
+    endfunction
+endclass
+
+// the pool, read once from the files tools/frames.py wrote
+class frame_pool;
+    static byte unsigned frames[$][$];
+    static int kinds[$];
+    static byte unsigned replies[$][$];
+    static int reply_of[$];
+    static function void load();
+        logic [8:0] mem [0:16383];
+        logic [3:0] kmem [0:63];
+        byte unsigned cur[$];
+        int r = 0;
+        $readmemh("p04_pool.hex", mem);
+        $readmemh("p04_kind.mem", kmem);
+        for (int i = 0; i < 16384 && mem[i] !== 9'bx; i++) begin
+            cur.push_back(mem[i][7:0]);
+            if (mem[i][8]) begin
+                frames.push_back(cur);
+                cur.delete();
+            end
+        end
+        $readmemh("p04_reply.hex", mem);
+        for (int i = 0; i < 16384 && mem[i] !== 9'bx; i++) begin
+            cur.push_back(mem[i][7:0]);
+            if (mem[i][8]) begin
+                replies.push_back(cur);
+                cur.delete();
+            end
+        end
+        foreach (frames[i]) begin
+            kinds.push_back(kmem[i]);
+            reply_of.push_back((kmem[i] == ARP || kmem[i] == UDP || kmem[i] == RUNT) ? r++ : -1);
+        end
+    endfunction
+    static function frame_item make(int i);
+        frame_item f = frame_item::type_id::create("f");
+        f.data = frames[i];
+        f.kind = kind_t'(kinds[i]);
+        if (reply_of[i] >= 0) f.reply = replies[reply_of[i]];
+        return f;
+    endfunction
+endclass
+
+// every frame of one kind from the pool, in order
+class kind_seq extends uvm_sequence #(frame_item);
+    `uvm_object_utils(kind_seq)
+    kind_t want;
+    function new(string name = "kind_seq");
+        super.new(name);
+    endfunction
+    task body();
+        foreach (frame_pool::kinds[i]) begin
+            if (frame_pool::kinds[i] == want || (want == RUNT && frame_pool::kinds[i] == RUNT_CUT)) begin
+                frame_item f = frame_pool::make(i);
+                start_item(f);
+                finish_item(f);
+            end
+        end
+    endtask
+endclass
+
+// frames drawn at random from the pool, all but the ARP request: an ARP reply can overtake an echo
+// that is still being summed, and the scoreboard expects the replies in order
+class mixed_seq extends uvm_sequence #(frame_item);
+    `uvm_object_utils(mixed_seq)
+    int count = 30;
+    function new(string name = "mixed_seq");
+        super.new(name);
+    endfunction
+    task body();
+        repeat (count) begin
+            frame_item f = frame_pool::make($urandom_range(frame_pool::frames.size() - 1, 1));
+            start_item(f);
+            finish_item(f);
+        end
+    endtask
+endclass
+
+// puts each frame on the receive pins: preamble, SFD, the bytes, 12 idle bytes
+class rgmii_driver extends uvm_driver #(frame_item);
+    `uvm_component_utils(rgmii_driver)
+    virtual rgmii_if vif;
+    uvm_analysis_port #(frame_item) ap;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+        ap = new("ap", this);
+    endfunction
+    function void build_phase(uvm_phase phase);
+        if (!uvm_config_db #(virtual rgmii_if)::get(this, "", "vif", vif)) `uvm_fatal("DRV", "no vif")
+    endfunction
+    task put_byte(byte unsigned d, bit dv);
+        @(negedge vif.rx_clk);
+        #2 vif.rxd = d[3:0];
+        vif.rx_ctl = dv;
+        @(posedge vif.rx_clk);
+        #2 vif.rxd = d[7:4];
+        vif.rx_ctl = dv;
+    endtask
+    task run_phase(uvm_phase phase);
+        frame_item f;
+        vif.rxd = 4'd0;
+        vif.rx_ctl = 1'b0;
+        forever begin
+            seq_item_port.get_next_item(f);
+            ap.write(f);
+            repeat (7) put_byte(8'h55, 1'b1);
+            put_byte(8'hD5, 1'b1);
+            foreach (f.data[k]) put_byte(f.data[k], 1'b1);
+            repeat (12) put_byte(8'h00, 1'b0);
+            seq_item_port.item_done();
+        end
+    endtask
+endclass
+
+// collects the frames that come out of the transmit pins, from the SFD on, FCS included
+class rgmii_monitor extends uvm_monitor;
+    `uvm_component_utils(rgmii_monitor)
+    virtual rgmii_if vif;
+    uvm_analysis_port #(frame_item) ap;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+        ap = new("ap", this);
+    endfunction
+    function void build_phase(uvm_phase phase);
+        if (!uvm_config_db #(virtual rgmii_if)::get(this, "", "vif", vif)) `uvm_fatal("MON", "no vif")
+    endfunction
+    task run_phase(uvm_phase phase);
+        byte unsigned q[$];
+        logic [3:0] lo;
+        logic en;
+        bit in_frame = 0, got_sfd = 0;
+        frame_item f;
+        forever begin
+            @(posedge vif.tx_clk);
+            lo = vif.txd;
+            en = vif.tx_ctl;
+            @(negedge vif.tx_clk);
+            if (en) begin
+                if (!in_frame) begin
+                    in_frame = 1;
+                    got_sfd = 0;
+                end
+                if (!got_sfd) got_sfd = ({vif.txd, lo} == 8'hD5);
+                else q.push_back({vif.txd, lo});
+            end else if (in_frame) begin
+                in_frame = 0;
+                f = frame_item::type_id::create("f");
+                f.data = q;
+                ap.write(f);
+                q.delete();
+            end
+        end
+    endtask
+endclass
+
+class rgmii_agent extends uvm_agent;
+    `uvm_component_utils(rgmii_agent)
+    rgmii_driver drv;
+    uvm_sequencer #(frame_item) sqr;
+    rgmii_monitor mon;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
+    function void build_phase(uvm_phase phase);
+        drv = rgmii_driver::type_id::create("drv", this);
+        sqr = uvm_sequencer #(frame_item)::type_id::create("sqr", this);
+        mon = rgmii_monitor::type_id::create("mon", this);
+    endfunction
+    function void connect_phase(uvm_phase phase);
+        drv.seq_item_port.connect(sqr.seq_item_export);
+    endfunction
+endclass
+
+`uvm_analysis_imp_decl(_sent)
+`uvm_analysis_imp_decl(_got)
+
+// every frame that must be answered queues its reply; every frame that comes out must be the next
+class core_scoreboard extends uvm_scoreboard;
+    `uvm_component_utils(core_scoreboard)
+    uvm_analysis_imp_sent #(frame_item, core_scoreboard) sent_imp;
+    uvm_analysis_imp_got #(frame_item, core_scoreboard) got_imp;
+    frame_item expected[$];
+    int matched = 0, errors = 0, sent = 0;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+        sent_imp = new("sent_imp", this);
+        got_imp = new("got_imp", this);
+    endfunction
+    function void write_sent(frame_item f);
+        sent = sent + 1;
+        if (f.reply.size() > 0) expected.push_back(f);
+    endfunction
+    function void write_got(frame_item f);
+        frame_item e;
+        bit wrong;
+        if (expected.size() == 0) begin
+            $display("t=%0d ns: a frame of %0d bytes came out that nothing asked for", $time, f.data.size());
+            `uvm_error("SB", "a frame came out that nothing asked for")
+            errors = errors + 1;
+            return;
+        end
+        e = expected.pop_front();
+        wrong = f.data.size() != e.reply.size();
+        foreach (e.reply[k]) if (k < f.data.size() && f.data[k] !== e.reply[k]) wrong = 1;
+        if (wrong) begin
+            $display("t=%0d ns: the reply to a frame of kind %0d came out wrong: %0d bytes, expected %0d",
+                     $time, e.kind, f.data.size(), e.reply.size());
+            `uvm_error("SB", "a reply came out wrong")
+            errors = errors + 1;
+        end else begin
+            matched = matched + 1;
+        end
+    endfunction
+endclass
+
+class core_env extends uvm_env;
+    `uvm_component_utils(core_env)
+    rgmii_agent agent;
+    core_scoreboard sb;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
+    function void build_phase(uvm_phase phase);
+        agent = rgmii_agent::type_id::create("agent", this);
+        sb = core_scoreboard::type_id::create("sb", this);
+    endfunction
+    function void connect_phase(uvm_phase phase);
+        agent.drv.ap.connect(sb.sent_imp);
+        agent.mon.ap.connect(sb.got_imp);
+    endfunction
+endclass
+
+class core_test extends uvm_test;
+    `uvm_component_utils(core_test)
+    core_env env;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
+    function void build_phase(uvm_phase phase);
+        frame_pool::load();
+        env = core_env::type_id::create("env", this);
+    endfunction
+    task run_kind(kind_t k);
+        kind_seq s = kind_seq::type_id::create("s");
+        s.want = k;
+        s.start(env.agent.sqr);
+    endtask
+    task run_phase(uvm_phase phase);
+        mixed_seq m = mixed_seq::type_id::create("m");
+        phase.raise_objection(this);
+        #9000;                      // the ARP cache clears for 4.1 us after reset
+        run_kind(ARP);              // the board learns the PC first
+        run_kind(UDP);
+        run_kind(BAD_FCS);
+        run_kind(RUNT);
+        run_kind(OTHER_PORT);
+        m.start(env.agent.sqr);
+        #60000;                     // time for the last replies
+        phase.drop_objection(this);
+    endtask
+    function void report_phase(uvm_phase phase);
+        if (env.sb.errors == 0 && env.sb.expected.size() == 0 && env.sb.matched > 10) $display("TEST PASSED");
+        else $display("TEST FAILED: %0d replies matched, %0d wrong or unasked, %0d never came out",
+                      env.sb.matched, env.sb.errors, env.sb.expected.size());
+    endfunction
+endclass
+
+endpackage
+
+module tb;
+import uvm_pkg::*;
+import core_pkg::*;
+
+logic clk = 1'b0, clk90 = 1'b0, rst = 1'b1, phy_rx_clk = 1'b0;
+always #4 clk = ~clk;
+initial begin
+    #2;
+    forever #4 clk90 = ~clk90;
+end
+initial begin
+    #1;
+    forever #4 phy_rx_clk = ~phy_rx_clk;
+end
+
+rgmii_if pins (phy_rx_clk);
+wire [7:0] led;
+wire       phy_reset_n;
+
+fpga_core dut (
+    .clk(clk), .clk90(clk90), .rst(rst), .led(led),
+    .phy_rx_clk(phy_rx_clk), .phy_rxd(pins.rxd), .phy_rx_ctl(pins.rx_ctl),
+    .phy_tx_clk(pins.tx_clk), .phy_txd(pins.txd), .phy_tx_ctl(pins.tx_ctl), .phy_reset_n(phy_reset_n)
+);
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(1, tb);              // the testbench's own signals: the whole core is a lot
+end
+
+initial begin
+    uvm_config_db #(virtual rgmii_if)::set(null, "uvm_test_top.env.agent.*", "vif", pins);
+    uvm_top.finish_on_completion = 0;
+    run_test("core_test");
+    $finish;
+end
+
+initial begin
+    repeat (10) @(posedge clk);
+    rst = 1'b0;
+end
+
+endmodule
+
+@@ solution notes
+The four bodies are small because the work is divided: the sequence chooses frames, the driver only drives, the monitor only watches, and the scoreboard only compares. Each planted bug is caught by a different kind of frame: the frames to other ports catch an echo that answers everything, the 1-byte datagram and the runt catch a MAC without padding, the 1472-byte datagram catches a transmit FIFO too small for a full frame, and the eight different source ports catch an echo that always answers to 1234. The random sequence repeats all of them in a different order.
+
+> **For advanced readers:** the reference testbench is plain SystemVerilog without UVM: it sends the pool in order, once frame by frame and once back to back, and checks the replies the same way. Both reach the same verdicts.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+// The reference testbench without UVM: every frame of the pool in order, frame by frame, then all
+// but the ARP request again, back to back; the frames that come out against the replies in order.
+module tb;
+
+logic clk = 1'b0, clk90 = 1'b0, rst = 1'b1, phy_rx_clk = 1'b0;
+always #4 clk = ~clk;
+initial begin
+    #2;
+    forever #4 clk90 = ~clk90;
+end
+initial begin
+    #1;
+    forever #4 phy_rx_clk = ~phy_rx_clk;
+end
+
+logic [3:0] phy_rxd = 4'd0;
+logic       phy_rx_ctl = 1'b0;
+wire  [3:0] phy_txd;
+wire        phy_tx_clk, phy_tx_ctl, phy_reset_n;
+wire  [7:0] led;
+
+fpga_core dut (
+    .clk(clk), .clk90(clk90), .rst(rst), .led(led),
+    .phy_rx_clk(phy_rx_clk), .phy_rxd(phy_rxd), .phy_rx_ctl(phy_rx_ctl),
+    .phy_tx_clk(phy_tx_clk), .phy_txd(phy_txd), .phy_tx_ctl(phy_tx_ctl), .phy_reset_n(phy_reset_n)
+);
+
+integer errors = 0;
+task check(input bit bad, input [8*64-1:0] what);
+    if (bad) begin
+        if (errors < 6) $display("t=%0d ns: %0s", $time, what);
+        errors = errors + 1;
+    end
+endtask
+
+logic [8:0] pool [0:16383];
+logic [8:0] reply [0:16383];
+logic [3:0] kind [0:63];
+byte unsigned want [$];                 // the bytes still to come out, in order
+int n_frames = 0, n_pool = 0, n_reply_bytes = 0;
+
+task put_byte(input byte unsigned d, input bit dv);
+    @(negedge phy_rx_clk);
+    #2 phy_rxd = d[3:0];
+    phy_rx_ctl = dv;
+    @(posedge phy_rx_clk);
+    #2 phy_rxd = d[7:4];
+    phy_rx_ctl = dv;
+endtask
+
+// sends frame number f of the pool and queues the bytes of its reply, if it has one
+int starts [0:63];
+int reply_starts [0:63];
+task send(input int f);
+    int k;
+    repeat (7) put_byte(8'h55, 1'b1);
+    put_byte(8'hD5, 1'b1);
+    k = starts[f];
+    do begin
+        put_byte(pool[k][7:0], 1'b1);
+        k = k + 1;
+    end while (!pool[k - 1][8]);
+    repeat (12) put_byte(8'h00, 1'b0);
+    if (reply_starts[f] >= 0) begin
+        k = reply_starts[f];
+        do begin
+            want.push_back(reply[k][7:0]);
+            k = k + 1;
+        end while (!reply[k - 1][8]);
+    end
+endtask
+
+logic [3:0] lo;
+logic en_lo, in_frame = 1'b0, got_sfd = 1'b0;
+always @(posedge phy_tx_clk) begin
+    lo <= phy_txd;
+    en_lo <= phy_tx_ctl;
+end
+always @(negedge phy_tx_clk) begin
+    if (en_lo) begin
+        if (!in_frame) begin
+            in_frame = 1'b1;
+            got_sfd = 1'b0;
+        end
+        if (!got_sfd) got_sfd = ({phy_txd, lo} == 8'hD5);
+        else if (want.size() == 0) check(1'b1, "a byte came out that no frame asked for");
+        else check(want.pop_front() !== {phy_txd, lo}, "a byte of a reply differs");
+    end else if (in_frame) begin
+        in_frame = 1'b0;
+        n_frames = n_frames + 1;
+    end
+end
+
+initial begin
+    int p, r, w;
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    $readmemh("p04_pool.hex", pool);
+    $readmemh("p04_reply.hex", reply);
+    $readmemh("p04_kind.mem", kind);
+    // where each frame of the pool starts, and where its reply starts (-1: none)
+    p = 0;
+    r = 0;
+    while (pool[p] !== 9'bx) begin
+        starts[n_pool] = p;
+        while (!pool[p][8]) p = p + 1;
+        p = p + 1;
+        if (kind[n_pool] == 0 || kind[n_pool] == 1 || kind[n_pool] == 3) begin
+            reply_starts[n_pool] = r;
+            while (!reply[r][8]) r = r + 1;
+            r = r + 1;
+        end else begin
+            reply_starts[n_pool] = -1;
+        end
+        n_pool = n_pool + 1;
+    end
+    repeat (10) @(posedge clk);
+    rst = 1'b0;
+    repeat (1100) @(posedge clk);       // the ARP cache clears for 4.1 us after reset
+    $dumpoff;
+    // one at a time, the ARP request first
+    for (int f = 0; f < n_pool; f++) begin
+        send(f);
+        w = 0;
+        while (want.size() > 0 && w < 1000) begin
+            #100;
+            w = w + 1;
+        end
+    end
+    check(want.size() > 0, "a reply never came out");
+    // all again but the ARP request, back to back (an ARP reply can overtake an echo that is
+    // still being summed, and this testbench expects the replies in order)
+    for (int f = 1; f < n_pool; f++) send(f);
+    w = 0;
+    while (want.size() > 0 && w < 2000) begin
+        #100;
+        w = w + 1;
+    end
+    #5000;
+    check(want.size() > 0, "a reply never came out of the frames sent back to back");
+    check(n_frames !== 19, "not exactly 19 frames came out");
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ data p04_pool.hex
+0ff
+0ff
+0ff
+0ff
+0ff
+0ff
+002
+000
+000
+000
+000
+001
+008
+006
+000
+001
+008
+000
+006
+004
+000
+001
+002
+000
+000
+000
+000
+001
+0c0
+0a8
+001
+064
+000
+000
+000
+000
+000
+000
+0c0
+0a8
+001
+080
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+02b
+012
+012
+163
+002
+000
+000
+000
+000
+000
+002
+000
+000
+000
+000
+001
+008
+000
+045
+000
+000
+01d
+000
+014
+040
+000
+040
+011
+0b6
+087
+0c0
+0a8
+001
+064
+0c0
+0a8
+001
+080
+0a0
+028
+004
+0d2
+000
+009
+0d6
+0ac
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+07e
+0e2
+0d1
+120
+002
+000
+000
+000
+000
+000
+002
+000
+000
+000
+000
+001
+008
+000
+045
+000
+000
+02e
+000
+015
+040
+000
+040
+011
+0b6
+075
+0c0
+0a8
+001
+064
+0c0
+0a8
+001
+080
+0a0
+029
+004
+0d2
+000
+01a
+009
+090
+00b
+010
+015
+01a
+01f
+024
+029
+02e
+033
+038
+03d
+042
+047
+04c
+051
+056
+05b
+060
+065
+073
+048
+1d8
+002
+000
+000
+000
+000
+000
+002
+000
+000
+000
+000
+001
+008
+000
+045
+000
+000
+02f
+000
+016
+040
+000
+040
+011
+0b6
+073
+0c0
+0a8
+001
+064
+0c0
+0a8
+001
+080
+0a0
+02a
+004
+0d2
+000
+01b
+036
+029
+016
+01b
+020
+025
+02a
+02f
+034
+039
+03e
+043
+048
+04d
+052
+057
+05c
+061
+066
+06b
+070
+00b
+076
+0b3
+188
+002
+000
+000
+000
+000
+000
+002
+000
+000
+000
+000
+001
+008
+000
+045
+000
+000
+05c
+000
+017
+040
+000
+040
+011
+0b6
+045
+0c0
+0a8
+001
+064
+0c0
+0a8
+001
+080
+0a0
+02b
+004
+0d2
+000
+048
+047
+0fd
+021
+026
+02b
+030
+035
+03a
+03f
+044
+049
+04e
+053
+058
+05d
+062
+067
+06c
+071
+076
+07b
+080
+085
+08a
+08f
+094
+099
+09e
+0a3
+0a8
+0ad
+0b2
+0b7
+0bc
+0c1
+0c6
+0cb
+0d0
+0d5
+0da
+0df
+0e4
+0e9
+0ee
+0f3
+0f8
+0fd
+002
+007
+00c
+011
+016
+01b
+020
+025
+02a
+02f
+034
+039
+03e
+043
+048
+04d
+052
+057
+05c
+0c7
+092
+083
+1c9
+002
+000
+000
+000
+000
+000
+002
+000
+000
+000
+000
+001
+008
+000
+045
+000
+000
+0e4
+000
+018
+040
+000
+040
+011
+0b5
+0bc
+0c0
+0a8
+001
+064
+0c0
+0a8
+001
+080
+0a0
+02c
+004
+0d2
+000
+0d0
+016
+068
+02c
+031
+036
+03b
+040
+045
+04a
+04f
+054
+059
+05e
+063
+068
+06d
+072
+077
+07c
+081
+086
+08b
+090
+095
+09a
+09f
+0a4
+0a9
+0ae
+0b3
+0b8
+0bd
+0c2
+0c7
+0cc
+0d1
+0d6
+0db
+0e0
+0e5
+0ea
+0ef
+0f4
+0f9
+0fe
+003
+008
+00d
+012
+017
+01c
+021
+026
+02b
+030
+035
+03a
+03f
+044
+049
+04e
+053
+058
+05d
+062
+067
+06c
+071
+076
+07b
+080
+085
+08a
+08f
+094
+099
+09e
+0a3
+0a8
+0ad
+0b2
+0b7
+0bc
+0c1
+0c6
+0cb
+0d0
+0d5
+0da
+0df
+0e4
+0e9
+0ee
+0f3
+0f8
+0fd
+002
+007
+00c
+011
+016
+01b
+020
+025
+02a
+02f
+034
+039
+03e
+043
+048
+04d
+052
+057
+05c
+061
+066
+06b
+070
+075
+07a
+07f
+084
+089
+08e
+093
+098
+09d
+0a2
+0a7
+0ac
+0b1
+0b6
+0bb
+0c0
+0c5
+0ca
+0cf
+0d4
+0d9
+0de
+0e3
+0e8
+0ed
+0f2
+0f7
+0fc
+001
+006
+00b
+010
+015
+01a
+01f
+024
+029
+02e
+033
+038
+03d
+042
+047
+04c
+051
+056
+05b
+060
+065
+06a
+06f
+074
+079
+07e
+083
+088
+08d
+092
+097
+09c
+0a1
+0a6
+0ab
+0b0
+0b5
+0ba
+0bf
+0c4
+0c9
+0ce
+0d3
+0d8
+0dd
+0e2
+0e7
+0ec
+0f1
+0f6
+0fb
+000
+005
+00a
+00f
+0c1
+034
+0a7
+19e
+002
+000
+000
+000
+000
+000
+002
+000
+000
+000
+000
+001
+008
+000
+045
+000
+003
+025
+000
+019
+040
+000
+040
+011
+0b3
+07a
+0c0
+0a8
+001
+064
+0c0
+0a8
+001
+080
+0a0
+02d
+004
+0d2
+003
+011
+099
+029
+037
+03c
+041
+046
+04b
+050
+055
+05a
+05f
+064
+069
+06e
+073
+078
+07d
+082
+087
+08c
+091
+096
+09b
+0a0
+0a5
+0aa
+0af
+0b4
+0b9
+0be
+0c3
+0c8
+0cd
+0d2
+0d7
+0dc
+0e1
+0e6
+0eb
+0f0
+0f5
+0fa
+0ff
+004
+009
+00e
+013
+018
+01d
+022
+027
+02c
+031
+036
+03b
+040
+045
+04a
+04f
+054
+059
+05e
+063
+068
+06d
+072
+077
+07c
+081
+086
+08b
+090
+095
+09a
+09f
+0a4
+0a9
+0ae
+0b3
+0b8
+0bd
+0c2
+0c7
+0cc
+0d1
+0d6
+0db
+0e0
+0e5
+0ea
+0ef
+0f4
+0f9
+0fe
+003
+008
+00d
+012
+017
+01c
+021
+026
+02b
+030
+035
+03a
+03f
+044
+049
+04e
+053
+058
+05d
+062
+067
+06c
+071
+076
+07b
+080
+085
+08a
+08f
+094
+099
+09e
+0a3
+0a8
+0ad
+0b2
+0b7
+0bc
+0c1
+0c6
+0cb
+0d0
+0d5
+0da
+0df
+0e4
+0e9
+0ee
+0f3
+0f8
+0fd
+002
+007
+00c
+011
+016
+01b
+020
+025
+02a
+02f
+034
+039
+03e
+043
+048
+04d
+052
+057
+05c
+061
+066
+06b
+070
+075
+07a
+07f
+084
+089
+08e
+093
+098
+09d
+0a2
+0a7
+0ac
+0b1
+0b6
+0bb
+0c0
+0c5
+0ca
+0cf
+0d4
+0d9
+0de
+0e3
+0e8
+0ed
+0f2
+0f7
+0fc
+001
+006
+00b
+010
+015
+01a
+01f
+024
+029
+02e
+033
+038
+03d
+042
+047
+04c
+051
+056
+05b
+060
+065
+06a
+06f
+074
+079
+07e
+083
+088
+08d
+092
+097
+09c
+0a1
+0a6
+0ab
+0b0
+0b5
+0ba
+0bf
+0c4
+0c9
+0ce
+0d3
+0d8
+0dd
+0e2
+0e7
+0ec
+0f1
+0f6
+0fb
+000
+005
+00a
+00f
+014
+019
+01e
+023
+028
+02d
+032
+037
+03c
+041
+046
+04b
+050
+055
+05a
+05f
+064
+069
+06e
+073
+078
+07d
+082
+087
+08c
+091
+096
+09b
+0a0
+0a5
+0aa
+0af
+0b4
+0b9
+0be
+0c3
+0c8
+0cd
+0d2
+0d7
+0dc
+0e1
+0e6
+0eb
+0f0
+0f5
+0fa
+0ff
+004
+009
+00e
+013
+018
+01d
+022
+027
+02c
+031
+036
+03b
+040
+045
+04a
+04f
+054
+059
+05e
+063
+068
+06d
+072
+077
+07c
+081
+086
+08b
+090
+095
+09a
+09f
+0a4
+0a9
+0ae
+0b3
+0b8
+0bd
+0c2
+0c7
+0cc
+0d1
+0d6
+0db
+0e0
+0e5
+0ea
+0ef
+0f4
+0f9
+0fe
+003
+008
+00d
+012
+017
+01c
+021
+026
+02b
+030
+035
+03a
+03f
+044
+049
+04e
+053
+058
+05d
+062
+067
+06c
+071
+076
+07b
+080
+085
+08a
+08f
+094
+099
+09e
+0a3
+0a8
+0ad
+0b2
+0b7
+0bc
+0c1
+0c6
+0cb
+0d0
+0d5
+0da
+0df
+0e4
+0e9
+0ee
+0f3
+0f8
+0fd
+002
+007
+00c
+011
+016
+01b
+020
+025
+02a
+02f
+034
+039
+03e
+043
+048
+04d
+052
+057
+05c
+061
+066
+06b
+070
+075
+07a
+07f
+084
+089
+08e
+093
+098
+09d
+0a2
+0a7
+0ac
+0b1
+0b6
+0bb
+0c0
+0c5
+0ca
+0cf
+0d4
+0d9
+0de
+0e3
+0e8
+0ed
+0f2
+0f7
+0fc
+001
+006
+00b
+010
+015
+01a
+01f
+024
+029
+02e
+033
+038
+03d
+042
+047
+04c
+051
+056
+05b
+060
+065
+06a
+06f
+074
+079
+07e
+083
+088
+08d
+092
+097
+09c
+0a1
+0a6
+0ab
+0b0
+0b5
+0ba
+0bf
+0c4
+0c9
+0ce
+0d3
+0d8
+0dd
+0e2
+0e7
+0ec
+0f1
+0f6
+0fb
+000
+005
+00a
+00f
+014
+019
+01e
+023
+028
+02d
+032
+037
+03c
+041
+046
+04b
+050
+055
+05a
+05f
+064
+069
+06e
+073
+078
+07d
+082
+087
+08c
+091
+096
+09b
+0a0
+0a5
+0aa
+0af
+0b4
+0b9
+0be
+0c3
+0c8
+0cd
+0d2
+0d7
+0dc
+0e1
+0e6
+0eb
+0f0
+0f5
+0fa
+0ff
+004
+009
+00e
+013
+018
+01d
+022
+027
+02c
+031
+036
+03b
+040
+045
+04a
+04f
+054
+059
+05e
+063
+068
+06d
+072
+077
+07c
+081
+086
+08b
+090
+095
+09a
+09f
+0a4
+0a9
+0ae
+0b3
+0b8
+0bd
+0c2
+0c7
+0cc
+0d1
+0d6
+0db
+0e0
+0e5
+0ea
+0ef
+0f4
+0f9
+0fe
+003
+008
+00d
+012
+017
+01c
+021
+026
+02b
+030
+035
+03a
+03f
+044
+049
+04e
+053
+058
+05d
+062
+067
+06c
+071
+076
+07b
+080
+085
+08a
+08f
+094
+099
+09e
+0a3
+0a8
+0ad
+0b2
+0b7
+0bc
+0c1
+0c6
+0cb
+0d0
+0d5
+0da
+0df
+0e4
+0e9
+0ee
+0f3
+0f8
+0fd
+002
+007
+00c
+011
+016
+01b
+020
+025
+02a
+02f
+034
+039
+03e
+043
+048
+04d
+052
+057
+05c
+061
+066
+06b
+070
+075
+07a
+07f
+084
+089
+08e
+093
+098
+09d
+0a2
+0a7
+0ac
+0b1
+0b6
+0bb
+0c0
+0c5
+0ca
+0cf
+0d4
+0d9
+0de
+0e3
+0e8
+0ed
+0f2
+0f7
+0fc
+001
+006
+00b
+010
+015
+01a
+01f
+024
+029
+02e
+033
+038
+03d
+042
+047
+04c
+051
+056
+05b
+060
+065
+06a
+06f
+074
+079
+07e
+083
+088
+08d
+092
+097
+09c
+0a1
+0a6
+0ab
+0b0
+0b5
+0ba
+0bf
+0c4
+0c9
+0ce
+0d3
+0d8
+0dd
+0e2
+0e7
+0ec
+0f1
+0f6
+0fb
+000
+005
+00a
+00f
+014
+019
+01e
+023
+028
+02d
+032
+037
+03c
+041
+046
+04b
+050
+055
+05a
+05f
+064
+016
+086
+186
+002
+000
+000
+000
+000
+000
+002
+000
+000
+000
+000
+001
+008
+000
+045
+000
+005
+0dc
+000
+01a
+040
+000
+040
+011
+0b0
+0c2
+0c0
+0a8
+001
+064
+0c0
+0a8
+001
+080
+0a0
+02e
+004
+0d2
+005
+0c8
+0f6
+0f7
+042
+047
+04c
+051
+056
+05b
+060
+065
+06a
+06f
+074
+079
+07e
+083
+088
+08d
+092
+097
+09c
+0a1
+0a6
+0ab
+0b0
+0b5
+0ba
+0bf
+0c4
+0c9
+0ce
+0d3
+0d8
+0dd
+0e2
+0e7
+0ec
+0f1
+0f6
+0fb
+000
+005
+00a
+00f
+014
+019
+01e
+023
+028
+02d
+032
+037
+03c
+041
+046
+04b
+050
+055
+05a
+05f
+064
+069
+06e
+073
+078
+07d
+082
+087
+08c
+091
+096
+09b
+0a0
+0a5
+0aa
+0af
+0b4
+0b9
+0be
+0c3
+0c8
+0cd
+0d2
+0d7
+0dc
+0e1
+0e6
+0eb
+0f0
+0f5
+0fa
+0ff
+004
+009
+00e
+013
+018
+01d
+022
+027
+02c
+031
+036
+03b
+040
+045
+04a
+04f
+054
+059
+05e
+063
+068
+06d
+072
+077
+07c
+081
+086
+08b
+090
+095
+09a
+09f
+0a4
+0a9
+0ae
+0b3
+0b8
+0bd
+0c2
+0c7
+0cc
+0d1
+0d6
+0db
+0e0
+0e5
+0ea
+0ef
+0f4
+0f9
+0fe
+003
+008
+00d
+012
+017
+01c
+021
+026
+02b
+030
+035
+03a
+03f
+044
+049
+04e
+053
+058
+05d
+062
+067
+06c
+071
+076
+07b
+080
+085
+08a
+08f
+094
+099
+09e
+0a3
+0a8
+0ad
+0b2
+0b7
+0bc
+0c1
+0c6
+0cb
+0d0
+0d5
+0da
+0df
+0e4
+0e9
+0ee
+0f3
+0f8
+0fd
+002
+007
+00c
+011
+016
+01b
+020
+025
+02a
+02f
+034
+039
+03e
+043
+048
+04d
+052
+057
+05c
+061
+066
+06b
+070
+075
+07a
+07f
+084
+089
+08e
+093
+098
+09d
+0a2
+0a7
+0ac
+0b1
+0b6
+0bb
+0c0
+0c5
+0ca
+0cf
+0d4
+0d9
+0de
+0e3
+0e8
+0ed
+0f2
+0f7
+0fc
+001
+006
+00b
+010
+015
+01a
+01f
+024
+029
+02e
+033
+038
+03d
+042
+047
+04c
+051
+056
+05b
+060
+065
+06a
+06f
+074
+079
+07e
+083
+088
+08d
+092
+097
+09c
+0a1
+0a6
+0ab
+0b0
+0b5
+0ba
+0bf
+0c4
+0c9
+0ce
+0d3
+0d8
+0dd
+0e2
+0e7
+0ec
+0f1
+0f6
+0fb
+000
+005
+00a
+00f
+014
+019
+01e
+023
+028
+02d
+032
+037
+03c
+041
+046
+04b
+050
+055
+05a
+05f
+064
+069
+06e
+073
+078
+07d
+082
+087
+08c
+091
+096
+09b
+0a0
+0a5
+0aa
+0af
+0b4
+0b9
+0be
+0c3
+0c8
+0cd
+0d2
+0d7
+0dc
+0e1
+0e6
+0eb
+0f0
+0f5
+0fa
+0ff
+004
+009
+00e
+013
+018
+01d
+022
+027
+02c
+031
+036
+03b
+040
+045
+04a
+04f
+054
+059
+05e
+063
+068
+06d
+072
+077
+07c
+081
+086
+08b
+090
+095
+09a
+09f
+0a4
+0a9
+0ae
+0b3
+0b8
+0bd
+0c2
+0c7
+0cc
+0d1
+0d6
+0db
+0e0
+0e5
+0ea
+0ef
+0f4
+0f9
+0fe
+003
+008
+00d
+012
+017
+01c
+021
+026
+02b
+030
+035
+03a
+03f
+044
+049
+04e
+053
+058
+05d
+062
+067
+06c
+071
+076
+07b
+080
+085
+08a
+08f
+094
+099
+09e
+0a3
+0a8
+0ad
+0b2
+0b7
+0bc
+0c1
+0c6
+0cb
+0d0
+0d5
+0da
+0df
+0e4
+0e9
+0ee
+0f3
+0f8
+0fd
+002
+007
+00c
+011
+016
+01b
+020
+025
+02a
+02f
+034
+039
+03e
+043
+048
+04d
+052
+057
+05c
+061
+066
+06b
+070
+075
+07a
+07f
+084
+089
+08e
+093
+098
+09d
+0a2
+0a7
+0ac
+0b1
+0b6
+0bb
+0c0
+0c5
+0ca
+0cf
+0d4
+0d9
+0de
+0e3
+0e8
+0ed
+0f2
+0f7
+0fc
+001
+006
+00b
+010
+015
+01a
+01f
+024
+029
+02e
+033
+038
+03d
+042
+047
+04c
+051
+056
+05b
+060
+065
+06a
+06f
+074
+079
+07e
+083
+088
+08d
+092
+097
+09c
+0a1
+0a6
+0ab
+0b0
+0b5
+0ba
+0bf
+0c4
+0c9
+0ce
+0d3
+0d8
+0dd
+0e2
+0e7
+0ec
+0f1
+0f6
+0fb
+000
+005
+00a
+00f
+014
+019
+01e
+023
+028
+02d
+032
+037
+03c
+041
+046
+04b
+050
+055
+05a
+05f
+064
+069
+06e
+073
+078
+07d
+082
+087
+08c
+091
+096
+09b
+0a0
+0a5
+0aa
+0af
+0b4
+0b9
+0be
+0c3
+0c8
+0cd
+0d2
+0d7
+0dc
+0e1
+0e6
+0eb
+0f0
+0f5
+0fa
+0ff
+004
+009
+00e
+013
+018
+01d
+022
+027
+02c
+031
+036
+03b
+040
+045
+04a
+04f
+054
+059
+05e
+063
+068
+06d
+072
+077
+07c
+081
+086
+08b
+090
+095
+09a
+09f
+0a4
+0a9
+0ae
+0b3
+0b8
+0bd
+0c2
+0c7
+0cc
+0d1
+0d6
+0db
+0e0
+0e5
+0ea
+0ef
+0f4
+0f9
+0fe
+003
+008
+00d
+012
+017
+01c
+021
+026
+02b
+030
+035
+03a
+03f
+044
+049
+04e
+053
+058
+05d
+062
+067
+06c
+071
+076
+07b
+080
+085
+08a
+08f
+094
+099
+09e
+0a3
+0a8
+0ad
+0b2
+0b7
+0bc
+0c1
+0c6
+0cb
+0d0
+0d5
+0da
+0df
+0e4
+0e9
+0ee
+0f3
+0f8
+0fd
+002
+007
+00c
+011
+016
+01b
+020
+025
+02a
+02f
+034
+039
+03e
+043
+048
+04d
+052
+057
+05c
+061
+066
+06b
+070
+075
+07a
+07f
+084
+089
+08e
+093
+098
+09d
+0a2
+0a7
+0ac
+0b1
+0b6
+0bb
+0c0
+0c5
+0ca
+0cf
+0d4
+0d9
+0de
+0e3
+0e8
+0ed
+0f2
+0f7
+0fc
+001
+006
+00b
+010
+015
+01a
+01f
+024
+029
+02e
+033
+038
+03d
+042
+047
+04c
+051
+056
+05b
+060
+065
+06a
+06f
+074
+079
+07e
+083
+088
+08d
+092
+097
+09c
+0a1
+0a6
+0ab
+0b0
+0b5
+0ba
+0bf
+0c4
+0c9
+0ce
+0d3
+0d8
+0dd
+0e2
+0e7
+0ec
+0f1
+0f6
+0fb
+000
+005
+00a
+00f
+014
+019
+01e
+023
+028
+02d
+032
+037
+03c
+041
+046
+04b
+050
+055
+05a
+05f
+064
+069
+06e
+073
+078
+07d
+082
+087
+08c
+091
+096
+09b
+0a0
+0a5
+0aa
+0af
+0b4
+0b9
+0be
+0c3
+0c8
+0cd
+0d2
+0d7
+0dc
+0e1
+0e6
+0eb
+0f0
+0f5
+0fa
+0ff
+004
+009
+00e
+013
+018
+01d
+022
+027
+02c
+031
+036
+03b
+040
+045
+04a
+04f
+054
+059
+05e
+063
+068
+06d
+072
+077
+07c
+081
+086
+08b
+090
+095
+09a
+09f
+0a4
+0a9
+0ae
+0b3
+0b8
+0bd
+0c2
+0c7
+0cc
+0d1
+0d6
+0db
+0e0
+0e5
+0ea
+0ef
+0f4
+0f9
+0fe
+003
+008
+00d
+012
+017
+01c
+021
+026
+02b
+030
+035
+03a
+03f
+044
+049
+04e
+053
+058
+05d
+062
+067
+06c
+071
+076
+07b
+080
+085
+08a
+08f
+094
+099
+09e
+0a3
+0a8
+0ad
+0b2
+0b7
+0bc
+0c1
+0c6
+0cb
+0d0
+0d5
+0da
+0df
+0e4
+0e9
+0ee
+0f3
+0f8
+0fd
+002
+007
+00c
+011
+016
+01b
+020
+025
+02a
+02f
+034
+039
+03e
+043
+048
+04d
+052
+057
+05c
+061
+066
+06b
+070
+075
+07a
+07f
+084
+089
+08e
+093
+098
+09d
+0a2
+0a7
+0ac
+0b1
+0b6
+0bb
+0c0
+0c5
+0ca
+0cf
+0d4
+0d9
+0de
+0e3
+0e8
+0ed
+0f2
+0f7
+0fc
+001
+006
+00b
+010
+015
+01a
+01f
+024
+029
+02e
+033
+038
+03d
+042
+047
+04c
+051
+056
+05b
+060
+065
+06a
+06f
+074
+079
+07e
+083
+088
+08d
+092
+097
+09c
+0a1
+0a6
+0ab
+0b0
+0b5
+0ba
+0bf
+0c4
+0c9
+0ce
+0d3
+0d8
+0dd
+0e2
+0e7
+0ec
+0f1
+0f6
+0fb
+000
+005
+00a
+00f
+014
+019
+01e
+023
+028
+02d
+032
+037
+03c
+041
+046
+04b
+050
+055
+05a
+05f
+064
+069
+06e
+073
+078
+07d
+082
+087
+08c
+091
+096
+09b
+0a0
+0a5
+0aa
+0af
+0b4
+0b9
+0be
+0c3
+0c8
+0cd
+0d2
+0d7
+0dc
+0e1
+0e6
+0eb
+0f0
+0f5
+0fa
+0ff
+004
+009
+00e
+013
+018
+01d
+022
+027
+02c
+031
+036
+03b
+040
+045
+04a
+04f
+054
+059
+05e
+063
+068
+06d
+072
+077
+07c
+081
+086
+08b
+090
+095
+09a
+09f
+0a4
+0a9
+0ae
+0b3
+0b8
+0bd
+0c2
+0c7
+0cc
+0d1
+0d6
+0db
+0e0
+0e5
+0ea
+0ef
+0f4
+0f9
+0fe
+003
+008
+00d
+012
+017
+01c
+021
+026
+02b
+030
+035
+03a
+03f
+044
+049
+04e
+053
+058
+05d
+062
+067
+06c
+071
+076
+07b
+080
+085
+08a
+08f
+094
+099
+09e
+0a3
+0a8
+0ad
+0b2
+0b7
+0bc
+0c1
+0c6
+0cb
+0d0
+0d5
+0da
+0df
+0e4
+0e9
+0ee
+0f3
+0f8
+0fd
+002
+007
+00c
+011
+016
+01b
+020
+025
+02a
+02f
+034
+039
+03e
+043
+048
+04d
+052
+057
+05c
+061
+066
+06b
+070
+075
+07a
+07f
+084
+089
+08e
+093
+098
+09d
+0a2
+0a7
+0ac
+0b1
+0b6
+0bb
+0c0
+0c5
+0ca
+0cf
+0d4
+0d9
+0de
+0e3
+0e8
+0ed
+0f2
+0f7
+0fc
+001
+006
+00b
+010
+015
+01a
+01f
+024
+029
+02e
+033
+038
+03d
+042
+047
+04c
+051
+056
+05b
+060
+065
+06a
+06f
+074
+079
+07e
+083
+088
+08d
+092
+097
+09c
+0a1
+0a6
+0ab
+0b0
+0b5
+0ba
+0bf
+0c4
+0c9
+0ce
+0d3
+0d8
+0dd
+0e2
+0e7
+0ec
+0f1
+0f6
+0fb
+000
+005
+00a
+00f
+014
+019
+01e
+023
+028
+02d
+032
+037
+03c
+041
+046
+04b
+050
+055
+05a
+05f
+064
+069
+06e
+073
+078
+07d
+082
+087
+08c
+091
+096
+09b
+0a0
+0a5
+0aa
+0af
+0b4
+0b9
+0be
+0c3
+0c8
+0cd
+0d2
+0d7
+0dc
+0e1
+0e6
+0eb
+0f0
+0f5
+0fa
+0ff
+004
+009
+00e
+013
+018
+01d
+022
+027
+02c
+031
+036
+03b
+040
+045
+04a
+04f
+054
+059
+05e
+063
+068
+06d
+072
+077
+07c
+081
+086
+08b
+090
+095
+09a
+09f
+0a4
+0a9
+0ae
+0b3
+0b8
+0bd
+0c2
+0c7
+0cc
+0d1
+0d6
+0db
+0e0
+0e5
+0ea
+0ef
+0f4
+0f9
+0fe
+003
+008
+00d
+012
+017
+01c
+021
+026
+02b
+030
+035
+03a
+03f
+044
+049
+04e
+053
+058
+05d
+062
+067
+06c
+071
+076
+07b
+080
+085
+08a
+08f
+094
+099
+09e
+0a3
+0a8
+0ad
+0b2
+0b7
+0bc
+0c1
+0c6
+0cb
+0d0
+0d5
+0da
+0df
+0e4
+0e9
+0ee
+0f3
+0f8
+0fd
+0f7
+0e6
+067
+1c5
+002
+000
+000
+000
+000
+000
+002
+000
+000
+000
+000
+001
+008
+000
+045
+000
+000
+01f
+000
+01b
+040
+000
+040
+011
+0b6
+07e
+0c0
+0a8
+001
+064
+0c0
+0a8
+001
+080
+0a0
+02f
+004
+0d2
+000
+00b
+032
+04f
+04d
+052
+057
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+06a
+0ae
+09d
+1c5
+002
+000
+000
+000
+000
+000
+002
+000
+000
+000
+000
+001
+008
+000
+045
+000
+000
+025
+000
+028
+040
+000
+040
+011
+0b6
+06b
+0c0
+0a8
+001
+064
+0c0
+0a8
+001
+080
+0a4
+010
+004
+0d2
+000
+011
+002
+0af
+062
+061
+064
+020
+066
+063
+073
+020
+030
+000
+000
+000
+000
+000
+000
+000
+000
+000
+0d1
+0b5
+012
+165
+002
+000
+000
+000
+000
+000
+002
+000
+000
+000
+000
+001
+008
+000
+045
+000
+000
+025
+000
+029
+040
+000
+040
+011
+0b6
+06a
+0c0
+0a8
+001
+064
+0c0
+0a8
+001
+080
+0a4
+011
+004
+0d2
+000
+011
+001
+0ae
+062
+061
+064
+020
+066
+063
+073
+020
+031
+000
+000
+000
+000
+000
+000
+000
+000
+000
+01a
+004
+089
+160
+002
+000
+000
+000
+000
+000
+002
+000
+000
+000
+000
+001
+008
+000
+045
+000
+000
+01f
+000
+032
+040
+000
+040
+011
+0b6
+067
+0c0
+0a8
+001
+064
+0c0
+0a8
+001
+080
+0a7
+0f8
+004
+0d2
+000
+00b
+0ed
+072
+068
+065
+079
+077
+024
+0dd
+192
+002
+000
+000
+000
+000
+000
+002
+000
+000
+000
+000
+001
+008
+000
+045
+000
+000
+025
+000
+033
+040
+000
+040
+011
+0b6
+060
+0c0
+0a8
+001
+064
+025
+047
+07e
+1fb
+002
+000
+000
+000
+000
+000
+002
+000
+000
+000
+000
+001
+008
+000
+045
+000
+000
+025
+000
+03c
+040
+000
+040
+011
+0b6
+057
+0c0
+0a8
+001
+064
+0c0
+0a8
+001
+080
+0ab
+0e0
+000
+050
+000
+011
+0b4
+0b9
+065
+06c
+073
+065
+077
+068
+065
+072
+065
+000
+000
+000
+000
+000
+000
+000
+000
+000
+0e8
+0a8
+0a4
+15d
+002
+000
+000
+000
+000
+000
+002
+000
+000
+000
+000
+001
+008
+000
+045
+000
+000
+025
+000
+03d
+040
+000
+040
+011
+0b6
+056
+0c0
+0a8
+001
+064
+0c0
+0a8
+001
+080
+0ab
+0e1
+004
+0d3
+000
+011
+0b0
+035
+065
+06c
+073
+065
+077
+068
+065
+072
+065
+000
+000
+000
+000
+000
+000
+000
+000
+000
+0e3
+009
+0e4
+1ff
+
+@@ data p04_kind.mem
+0
+1
+1
+1
+1
+1
+1
+1
+1
+2
+2
+3
+4
+5
+5
+
+@@ data p04_reply.hex
+002
+000
+000
+000
+000
+001
+002
+000
+000
+000
+000
+000
+008
+006
+000
+001
+008
+000
+006
+004
+000
+002
+002
+000
+000
+000
+000
+000
+0c0
+0a8
+001
+080
+002
+000
+000
+000
+000
+001
+0c0
+0a8
+001
+064
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+0eb
+066
+094
+1b9
+002
+000
+000
+000
+000
+001
+002
+000
+000
+000
+000
+000
+008
+000
+045
+000
+000
+01d
+000
+000
+040
+000
+040
+011
+0b6
+09b
+0c0
+0a8
+001
+080
+0c0
+0a8
+001
+064
+004
+0d2
+0a0
+028
+000
+009
+0d6
+0ac
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+003
+0b2
+0bc
+18f
+002
+000
+000
+000
+000
+001
+002
+000
+000
+000
+000
+000
+008
+000
+045
+000
+000
+02e
+000
+000
+040
+000
+040
+011
+0b6
+08a
+0c0
+0a8
+001
+080
+0c0
+0a8
+001
+064
+004
+0d2
+0a0
+029
+000
+01a
+009
+090
+00b
+010
+015
+01a
+01f
+024
+029
+02e
+033
+038
+03d
+042
+047
+04c
+051
+056
+05b
+060
+01a
+040
+034
+143
+002
+000
+000
+000
+000
+001
+002
+000
+000
+000
+000
+000
+008
+000
+045
+000
+000
+02f
+000
+000
+040
+000
+040
+011
+0b6
+089
+0c0
+0a8
+001
+080
+0c0
+0a8
+001
+064
+004
+0d2
+0a0
+02a
+000
+01b
+036
+029
+016
+01b
+020
+025
+02a
+02f
+034
+039
+03e
+043
+048
+04d
+052
+057
+05c
+061
+066
+06b
+070
+034
+025
+0c0
+177
+002
+000
+000
+000
+000
+001
+002
+000
+000
+000
+000
+000
+008
+000
+045
+000
+000
+05c
+000
+000
+040
+000
+040
+011
+0b6
+05c
+0c0
+0a8
+001
+080
+0c0
+0a8
+001
+064
+004
+0d2
+0a0
+02b
+000
+048
+047
+0fd
+021
+026
+02b
+030
+035
+03a
+03f
+044
+049
+04e
+053
+058
+05d
+062
+067
+06c
+071
+076
+07b
+080
+085
+08a
+08f
+094
+099
+09e
+0a3
+0a8
+0ad
+0b2
+0b7
+0bc
+0c1
+0c6
+0cb
+0d0
+0d5
+0da
+0df
+0e4
+0e9
+0ee
+0f3
+0f8
+0fd
+002
+007
+00c
+011
+016
+01b
+020
+025
+02a
+02f
+034
+039
+03e
+043
+048
+04d
+052
+057
+05c
+077
+0e9
+02a
+13a
+002
+000
+000
+000
+000
+001
+002
+000
+000
+000
+000
+000
+008
+000
+045
+000
+000
+0e4
+000
+000
+040
+000
+040
+011
+0b5
+0d4
+0c0
+0a8
+001
+080
+0c0
+0a8
+001
+064
+004
+0d2
+0a0
+02c
+000
+0d0
+016
+068
+02c
+031
+036
+03b
+040
+045
+04a
+04f
+054
+059
+05e
+063
+068
+06d
+072
+077
+07c
+081
+086
+08b
+090
+095
+09a
+09f
+0a4
+0a9
+0ae
+0b3
+0b8
+0bd
+0c2
+0c7
+0cc
+0d1
+0d6
+0db
+0e0
+0e5
+0ea
+0ef
+0f4
+0f9
+0fe
+003
+008
+00d
+012
+017
+01c
+021
+026
+02b
+030
+035
+03a
+03f
+044
+049
+04e
+053
+058
+05d
+062
+067
+06c
+071
+076
+07b
+080
+085
+08a
+08f
+094
+099
+09e
+0a3
+0a8
+0ad
+0b2
+0b7
+0bc
+0c1
+0c6
+0cb
+0d0
+0d5
+0da
+0df
+0e4
+0e9
+0ee
+0f3
+0f8
+0fd
+002
+007
+00c
+011
+016
+01b
+020
+025
+02a
+02f
+034
+039
+03e
+043
+048
+04d
+052
+057
+05c
+061
+066
+06b
+070
+075
+07a
+07f
+084
+089
+08e
+093
+098
+09d
+0a2
+0a7
+0ac
+0b1
+0b6
+0bb
+0c0
+0c5
+0ca
+0cf
+0d4
+0d9
+0de
+0e3
+0e8
+0ed
+0f2
+0f7
+0fc
+001
+006
+00b
+010
+015
+01a
+01f
+024
+029
+02e
+033
+038
+03d
+042
+047
+04c
+051
+056
+05b
+060
+065
+06a
+06f
+074
+079
+07e
+083
+088
+08d
+092
+097
+09c
+0a1
+0a6
+0ab
+0b0
+0b5
+0ba
+0bf
+0c4
+0c9
+0ce
+0d3
+0d8
+0dd
+0e2
+0e7
+0ec
+0f1
+0f6
+0fb
+000
+005
+00a
+00f
+0c0
+07c
+0e4
+1ef
+002
+000
+000
+000
+000
+001
+002
+000
+000
+000
+000
+000
+008
+000
+045
+000
+003
+025
+000
+000
+040
+000
+040
+011
+0b3
+093
+0c0
+0a8
+001
+080
+0c0
+0a8
+001
+064
+004
+0d2
+0a0
+02d
+003
+011
+099
+029
+037
+03c
+041
+046
+04b
+050
+055
+05a
+05f
+064
+069
+06e
+073
+078
+07d
+082
+087
+08c
+091
+096
+09b
+0a0
+0a5
+0aa
+0af
+0b4
+0b9
+0be
+0c3
+0c8
+0cd
+0d2
+0d7
+0dc
+0e1
+0e6
+0eb
+0f0
+0f5
+0fa
+0ff
+004
+009
+00e
+013
+018
+01d
+022
+027
+02c
+031
+036
+03b
+040
+045
+04a
+04f
+054
+059
+05e
+063
+068
+06d
+072
+077
+07c
+081
+086
+08b
+090
+095
+09a
+09f
+0a4
+0a9
+0ae
+0b3
+0b8
+0bd
+0c2
+0c7
+0cc
+0d1
+0d6
+0db
+0e0
+0e5
+0ea
+0ef
+0f4
+0f9
+0fe
+003
+008
+00d
+012
+017
+01c
+021
+026
+02b
+030
+035
+03a
+03f
+044
+049
+04e
+053
+058
+05d
+062
+067
+06c
+071
+076
+07b
+080
+085
+08a
+08f
+094
+099
+09e
+0a3
+0a8
+0ad
+0b2
+0b7
+0bc
+0c1
+0c6
+0cb
+0d0
+0d5
+0da
+0df
+0e4
+0e9
+0ee
+0f3
+0f8
+0fd
+002
+007
+00c
+011
+016
+01b
+020
+025
+02a
+02f
+034
+039
+03e
+043
+048
+04d
+052
+057
+05c
+061
+066
+06b
+070
+075
+07a
+07f
+084
+089
+08e
+093
+098
+09d
+0a2
+0a7
+0ac
+0b1
+0b6
+0bb
+0c0
+0c5
+0ca
+0cf
+0d4
+0d9
+0de
+0e3
+0e8
+0ed
+0f2
+0f7
+0fc
+001
+006
+00b
+010
+015
+01a
+01f
+024
+029
+02e
+033
+038
+03d
+042
+047
+04c
+051
+056
+05b
+060
+065
+06a
+06f
+074
+079
+07e
+083
+088
+08d
+092
+097
+09c
+0a1
+0a6
+0ab
+0b0
+0b5
+0ba
+0bf
+0c4
+0c9
+0ce
+0d3
+0d8
+0dd
+0e2
+0e7
+0ec
+0f1
+0f6
+0fb
+000
+005
+00a
+00f
+014
+019
+01e
+023
+028
+02d
+032
+037
+03c
+041
+046
+04b
+050
+055
+05a
+05f
+064
+069
+06e
+073
+078
+07d
+082
+087
+08c
+091
+096
+09b
+0a0
+0a5
+0aa
+0af
+0b4
+0b9
+0be
+0c3
+0c8
+0cd
+0d2
+0d7
+0dc
+0e1
+0e6
+0eb
+0f0
+0f5
+0fa
+0ff
+004
+009
+00e
+013
+018
+01d
+022
+027
+02c
+031
+036
+03b
+040
+045
+04a
+04f
+054
+059
+05e
+063
+068
+06d
+072
+077
+07c
+081
+086
+08b
+090
+095
+09a
+09f
+0a4
+0a9
+0ae
+0b3
+0b8
+0bd
+0c2
+0c7
+0cc
+0d1
+0d6
+0db
+0e0
+0e5
+0ea
+0ef
+0f4
+0f9
+0fe
+003
+008
+00d
+012
+017
+01c
+021
+026
+02b
+030
+035
+03a
+03f
+044
+049
+04e
+053
+058
+05d
+062
+067
+06c
+071
+076
+07b
+080
+085
+08a
+08f
+094
+099
+09e
+0a3
+0a8
+0ad
+0b2
+0b7
+0bc
+0c1
+0c6
+0cb
+0d0
+0d5
+0da
+0df
+0e4
+0e9
+0ee
+0f3
+0f8
+0fd
+002
+007
+00c
+011
+016
+01b
+020
+025
+02a
+02f
+034
+039
+03e
+043
+048
+04d
+052
+057
+05c
+061
+066
+06b
+070
+075
+07a
+07f
+084
+089
+08e
+093
+098
+09d
+0a2
+0a7
+0ac
+0b1
+0b6
+0bb
+0c0
+0c5
+0ca
+0cf
+0d4
+0d9
+0de
+0e3
+0e8
+0ed
+0f2
+0f7
+0fc
+001
+006
+00b
+010
+015
+01a
+01f
+024
+029
+02e
+033
+038
+03d
+042
+047
+04c
+051
+056
+05b
+060
+065
+06a
+06f
+074
+079
+07e
+083
+088
+08d
+092
+097
+09c
+0a1
+0a6
+0ab
+0b0
+0b5
+0ba
+0bf
+0c4
+0c9
+0ce
+0d3
+0d8
+0dd
+0e2
+0e7
+0ec
+0f1
+0f6
+0fb
+000
+005
+00a
+00f
+014
+019
+01e
+023
+028
+02d
+032
+037
+03c
+041
+046
+04b
+050
+055
+05a
+05f
+064
+069
+06e
+073
+078
+07d
+082
+087
+08c
+091
+096
+09b
+0a0
+0a5
+0aa
+0af
+0b4
+0b9
+0be
+0c3
+0c8
+0cd
+0d2
+0d7
+0dc
+0e1
+0e6
+0eb
+0f0
+0f5
+0fa
+0ff
+004
+009
+00e
+013
+018
+01d
+022
+027
+02c
+031
+036
+03b
+040
+045
+04a
+04f
+054
+059
+05e
+063
+068
+06d
+072
+077
+07c
+081
+086
+08b
+090
+095
+09a
+09f
+0a4
+0a9
+0ae
+0b3
+0b8
+0bd
+0c2
+0c7
+0cc
+0d1
+0d6
+0db
+0e0
+0e5
+0ea
+0ef
+0f4
+0f9
+0fe
+003
+008
+00d
+012
+017
+01c
+021
+026
+02b
+030
+035
+03a
+03f
+044
+049
+04e
+053
+058
+05d
+062
+067
+06c
+071
+076
+07b
+080
+085
+08a
+08f
+094
+099
+09e
+0a3
+0a8
+0ad
+0b2
+0b7
+0bc
+0c1
+0c6
+0cb
+0d0
+0d5
+0da
+0df
+0e4
+0e9
+0ee
+0f3
+0f8
+0fd
+002
+007
+00c
+011
+016
+01b
+020
+025
+02a
+02f
+034
+039
+03e
+043
+048
+04d
+052
+057
+05c
+061
+066
+06b
+070
+075
+07a
+07f
+084
+089
+08e
+093
+098
+09d
+0a2
+0a7
+0ac
+0b1
+0b6
+0bb
+0c0
+0c5
+0ca
+0cf
+0d4
+0d9
+0de
+0e3
+0e8
+0ed
+0f2
+0f7
+0fc
+001
+006
+00b
+010
+015
+01a
+01f
+024
+029
+02e
+033
+038
+03d
+042
+047
+04c
+051
+056
+05b
+060
+065
+06a
+06f
+074
+079
+07e
+083
+088
+08d
+092
+097
+09c
+0a1
+0a6
+0ab
+0b0
+0b5
+0ba
+0bf
+0c4
+0c9
+0ce
+0d3
+0d8
+0dd
+0e2
+0e7
+0ec
+0f1
+0f6
+0fb
+000
+005
+00a
+00f
+014
+019
+01e
+023
+028
+02d
+032
+037
+03c
+041
+046
+04b
+050
+055
+05a
+05f
+0c2
+0b9
+098
+12d
+002
+000
+000
+000
+000
+001
+002
+000
+000
+000
+000
+000
+008
+000
+045
+000
+005
+0dc
+000
+000
+040
+000
+040
+011
+0b0
+0dc
+0c0
+0a8
+001
+080
+0c0
+0a8
+001
+064
+004
+0d2
+0a0
+02e
+005
+0c8
+0f6
+0f7
+042
+047
+04c
+051
+056
+05b
+060
+065
+06a
+06f
+074
+079
+07e
+083
+088
+08d
+092
+097
+09c
+0a1
+0a6
+0ab
+0b0
+0b5
+0ba
+0bf
+0c4
+0c9
+0ce
+0d3
+0d8
+0dd
+0e2
+0e7
+0ec
+0f1
+0f6
+0fb
+000
+005
+00a
+00f
+014
+019
+01e
+023
+028
+02d
+032
+037
+03c
+041
+046
+04b
+050
+055
+05a
+05f
+064
+069
+06e
+073
+078
+07d
+082
+087
+08c
+091
+096
+09b
+0a0
+0a5
+0aa
+0af
+0b4
+0b9
+0be
+0c3
+0c8
+0cd
+0d2
+0d7
+0dc
+0e1
+0e6
+0eb
+0f0
+0f5
+0fa
+0ff
+004
+009
+00e
+013
+018
+01d
+022
+027
+02c
+031
+036
+03b
+040
+045
+04a
+04f
+054
+059
+05e
+063
+068
+06d
+072
+077
+07c
+081
+086
+08b
+090
+095
+09a
+09f
+0a4
+0a9
+0ae
+0b3
+0b8
+0bd
+0c2
+0c7
+0cc
+0d1
+0d6
+0db
+0e0
+0e5
+0ea
+0ef
+0f4
+0f9
+0fe
+003
+008
+00d
+012
+017
+01c
+021
+026
+02b
+030
+035
+03a
+03f
+044
+049
+04e
+053
+058
+05d
+062
+067
+06c
+071
+076
+07b
+080
+085
+08a
+08f
+094
+099
+09e
+0a3
+0a8
+0ad
+0b2
+0b7
+0bc
+0c1
+0c6
+0cb
+0d0
+0d5
+0da
+0df
+0e4
+0e9
+0ee
+0f3
+0f8
+0fd
+002
+007
+00c
+011
+016
+01b
+020
+025
+02a
+02f
+034
+039
+03e
+043
+048
+04d
+052
+057
+05c
+061
+066
+06b
+070
+075
+07a
+07f
+084
+089
+08e
+093
+098
+09d
+0a2
+0a7
+0ac
+0b1
+0b6
+0bb
+0c0
+0c5
+0ca
+0cf
+0d4
+0d9
+0de
+0e3
+0e8
+0ed
+0f2
+0f7
+0fc
+001
+006
+00b
+010
+015
+01a
+01f
+024
+029
+02e
+033
+038
+03d
+042
+047
+04c
+051
+056
+05b
+060
+065
+06a
+06f
+074
+079
+07e
+083
+088
+08d
+092
+097
+09c
+0a1
+0a6
+0ab
+0b0
+0b5
+0ba
+0bf
+0c4
+0c9
+0ce
+0d3
+0d8
+0dd
+0e2
+0e7
+0ec
+0f1
+0f6
+0fb
+000
+005
+00a
+00f
+014
+019
+01e
+023
+028
+02d
+032
+037
+03c
+041
+046
+04b
+050
+055
+05a
+05f
+064
+069
+06e
+073
+078
+07d
+082
+087
+08c
+091
+096
+09b
+0a0
+0a5
+0aa
+0af
+0b4
+0b9
+0be
+0c3
+0c8
+0cd
+0d2
+0d7
+0dc
+0e1
+0e6
+0eb
+0f0
+0f5
+0fa
+0ff
+004
+009
+00e
+013
+018
+01d
+022
+027
+02c
+031
+036
+03b
+040
+045
+04a
+04f
+054
+059
+05e
+063
+068
+06d
+072
+077
+07c
+081
+086
+08b
+090
+095
+09a
+09f
+0a4
+0a9
+0ae
+0b3
+0b8
+0bd
+0c2
+0c7
+0cc
+0d1
+0d6
+0db
+0e0
+0e5
+0ea
+0ef
+0f4
+0f9
+0fe
+003
+008
+00d
+012
+017
+01c
+021
+026
+02b
+030
+035
+03a
+03f
+044
+049
+04e
+053
+058
+05d
+062
+067
+06c
+071
+076
+07b
+080
+085
+08a
+08f
+094
+099
+09e
+0a3
+0a8
+0ad
+0b2
+0b7
+0bc
+0c1
+0c6
+0cb
+0d0
+0d5
+0da
+0df
+0e4
+0e9
+0ee
+0f3
+0f8
+0fd
+002
+007
+00c
+011
+016
+01b
+020
+025
+02a
+02f
+034
+039
+03e
+043
+048
+04d
+052
+057
+05c
+061
+066
+06b
+070
+075
+07a
+07f
+084
+089
+08e
+093
+098
+09d
+0a2
+0a7
+0ac
+0b1
+0b6
+0bb
+0c0
+0c5
+0ca
+0cf
+0d4
+0d9
+0de
+0e3
+0e8
+0ed
+0f2
+0f7
+0fc
+001
+006
+00b
+010
+015
+01a
+01f
+024
+029
+02e
+033
+038
+03d
+042
+047
+04c
+051
+056
+05b
+060
+065
+06a
+06f
+074
+079
+07e
+083
+088
+08d
+092
+097
+09c
+0a1
+0a6
+0ab
+0b0
+0b5
+0ba
+0bf
+0c4
+0c9
+0ce
+0d3
+0d8
+0dd
+0e2
+0e7
+0ec
+0f1
+0f6
+0fb
+000
+005
+00a
+00f
+014
+019
+01e
+023
+028
+02d
+032
+037
+03c
+041
+046
+04b
+050
+055
+05a
+05f
+064
+069
+06e
+073
+078
+07d
+082
+087
+08c
+091
+096
+09b
+0a0
+0a5
+0aa
+0af
+0b4
+0b9
+0be
+0c3
+0c8
+0cd
+0d2
+0d7
+0dc
+0e1
+0e6
+0eb
+0f0
+0f5
+0fa
+0ff
+004
+009
+00e
+013
+018
+01d
+022
+027
+02c
+031
+036
+03b
+040
+045
+04a
+04f
+054
+059
+05e
+063
+068
+06d
+072
+077
+07c
+081
+086
+08b
+090
+095
+09a
+09f
+0a4
+0a9
+0ae
+0b3
+0b8
+0bd
+0c2
+0c7
+0cc
+0d1
+0d6
+0db
+0e0
+0e5
+0ea
+0ef
+0f4
+0f9
+0fe
+003
+008
+00d
+012
+017
+01c
+021
+026
+02b
+030
+035
+03a
+03f
+044
+049
+04e
+053
+058
+05d
+062
+067
+06c
+071
+076
+07b
+080
+085
+08a
+08f
+094
+099
+09e
+0a3
+0a8
+0ad
+0b2
+0b7
+0bc
+0c1
+0c6
+0cb
+0d0
+0d5
+0da
+0df
+0e4
+0e9
+0ee
+0f3
+0f8
+0fd
+002
+007
+00c
+011
+016
+01b
+020
+025
+02a
+02f
+034
+039
+03e
+043
+048
+04d
+052
+057
+05c
+061
+066
+06b
+070
+075
+07a
+07f
+084
+089
+08e
+093
+098
+09d
+0a2
+0a7
+0ac
+0b1
+0b6
+0bb
+0c0
+0c5
+0ca
+0cf
+0d4
+0d9
+0de
+0e3
+0e8
+0ed
+0f2
+0f7
+0fc
+001
+006
+00b
+010
+015
+01a
+01f
+024
+029
+02e
+033
+038
+03d
+042
+047
+04c
+051
+056
+05b
+060
+065
+06a
+06f
+074
+079
+07e
+083
+088
+08d
+092
+097
+09c
+0a1
+0a6
+0ab
+0b0
+0b5
+0ba
+0bf
+0c4
+0c9
+0ce
+0d3
+0d8
+0dd
+0e2
+0e7
+0ec
+0f1
+0f6
+0fb
+000
+005
+00a
+00f
+014
+019
+01e
+023
+028
+02d
+032
+037
+03c
+041
+046
+04b
+050
+055
+05a
+05f
+064
+069
+06e
+073
+078
+07d
+082
+087
+08c
+091
+096
+09b
+0a0
+0a5
+0aa
+0af
+0b4
+0b9
+0be
+0c3
+0c8
+0cd
+0d2
+0d7
+0dc
+0e1
+0e6
+0eb
+0f0
+0f5
+0fa
+0ff
+004
+009
+00e
+013
+018
+01d
+022
+027
+02c
+031
+036
+03b
+040
+045
+04a
+04f
+054
+059
+05e
+063
+068
+06d
+072
+077
+07c
+081
+086
+08b
+090
+095
+09a
+09f
+0a4
+0a9
+0ae
+0b3
+0b8
+0bd
+0c2
+0c7
+0cc
+0d1
+0d6
+0db
+0e0
+0e5
+0ea
+0ef
+0f4
+0f9
+0fe
+003
+008
+00d
+012
+017
+01c
+021
+026
+02b
+030
+035
+03a
+03f
+044
+049
+04e
+053
+058
+05d
+062
+067
+06c
+071
+076
+07b
+080
+085
+08a
+08f
+094
+099
+09e
+0a3
+0a8
+0ad
+0b2
+0b7
+0bc
+0c1
+0c6
+0cb
+0d0
+0d5
+0da
+0df
+0e4
+0e9
+0ee
+0f3
+0f8
+0fd
+002
+007
+00c
+011
+016
+01b
+020
+025
+02a
+02f
+034
+039
+03e
+043
+048
+04d
+052
+057
+05c
+061
+066
+06b
+070
+075
+07a
+07f
+084
+089
+08e
+093
+098
+09d
+0a2
+0a7
+0ac
+0b1
+0b6
+0bb
+0c0
+0c5
+0ca
+0cf
+0d4
+0d9
+0de
+0e3
+0e8
+0ed
+0f2
+0f7
+0fc
+001
+006
+00b
+010
+015
+01a
+01f
+024
+029
+02e
+033
+038
+03d
+042
+047
+04c
+051
+056
+05b
+060
+065
+06a
+06f
+074
+079
+07e
+083
+088
+08d
+092
+097
+09c
+0a1
+0a6
+0ab
+0b0
+0b5
+0ba
+0bf
+0c4
+0c9
+0ce
+0d3
+0d8
+0dd
+0e2
+0e7
+0ec
+0f1
+0f6
+0fb
+000
+005
+00a
+00f
+014
+019
+01e
+023
+028
+02d
+032
+037
+03c
+041
+046
+04b
+050
+055
+05a
+05f
+064
+069
+06e
+073
+078
+07d
+082
+087
+08c
+091
+096
+09b
+0a0
+0a5
+0aa
+0af
+0b4
+0b9
+0be
+0c3
+0c8
+0cd
+0d2
+0d7
+0dc
+0e1
+0e6
+0eb
+0f0
+0f5
+0fa
+0ff
+004
+009
+00e
+013
+018
+01d
+022
+027
+02c
+031
+036
+03b
+040
+045
+04a
+04f
+054
+059
+05e
+063
+068
+06d
+072
+077
+07c
+081
+086
+08b
+090
+095
+09a
+09f
+0a4
+0a9
+0ae
+0b3
+0b8
+0bd
+0c2
+0c7
+0cc
+0d1
+0d6
+0db
+0e0
+0e5
+0ea
+0ef
+0f4
+0f9
+0fe
+003
+008
+00d
+012
+017
+01c
+021
+026
+02b
+030
+035
+03a
+03f
+044
+049
+04e
+053
+058
+05d
+062
+067
+06c
+071
+076
+07b
+080
+085
+08a
+08f
+094
+099
+09e
+0a3
+0a8
+0ad
+0b2
+0b7
+0bc
+0c1
+0c6
+0cb
+0d0
+0d5
+0da
+0df
+0e4
+0e9
+0ee
+0f3
+0f8
+0fd
+002
+007
+00c
+011
+016
+01b
+020
+025
+02a
+02f
+034
+039
+03e
+043
+048
+04d
+052
+057
+05c
+061
+066
+06b
+070
+075
+07a
+07f
+084
+089
+08e
+093
+098
+09d
+0a2
+0a7
+0ac
+0b1
+0b6
+0bb
+0c0
+0c5
+0ca
+0cf
+0d4
+0d9
+0de
+0e3
+0e8
+0ed
+0f2
+0f7
+0fc
+001
+006
+00b
+010
+015
+01a
+01f
+024
+029
+02e
+033
+038
+03d
+042
+047
+04c
+051
+056
+05b
+060
+065
+06a
+06f
+074
+079
+07e
+083
+088
+08d
+092
+097
+09c
+0a1
+0a6
+0ab
+0b0
+0b5
+0ba
+0bf
+0c4
+0c9
+0ce
+0d3
+0d8
+0dd
+0e2
+0e7
+0ec
+0f1
+0f6
+0fb
+000
+005
+00a
+00f
+014
+019
+01e
+023
+028
+02d
+032
+037
+03c
+041
+046
+04b
+050
+055
+05a
+05f
+064
+069
+06e
+073
+078
+07d
+082
+087
+08c
+091
+096
+09b
+0a0
+0a5
+0aa
+0af
+0b4
+0b9
+0be
+0c3
+0c8
+0cd
+0d2
+0d7
+0dc
+0e1
+0e6
+0eb
+0f0
+0f5
+0fa
+0ff
+004
+009
+00e
+013
+018
+01d
+022
+027
+02c
+031
+036
+03b
+040
+045
+04a
+04f
+054
+059
+05e
+063
+068
+06d
+072
+077
+07c
+081
+086
+08b
+090
+095
+09a
+09f
+0a4
+0a9
+0ae
+0b3
+0b8
+0bd
+0c2
+0c7
+0cc
+0d1
+0d6
+0db
+0e0
+0e5
+0ea
+0ef
+0f4
+0f9
+0fe
+003
+008
+00d
+012
+017
+01c
+021
+026
+02b
+030
+035
+03a
+03f
+044
+049
+04e
+053
+058
+05d
+062
+067
+06c
+071
+076
+07b
+080
+085
+08a
+08f
+094
+099
+09e
+0a3
+0a8
+0ad
+0b2
+0b7
+0bc
+0c1
+0c6
+0cb
+0d0
+0d5
+0da
+0df
+0e4
+0e9
+0ee
+0f3
+0f8
+0fd
+05e
+084
+02d
+1d7
+002
+000
+000
+000
+000
+001
+002
+000
+000
+000
+000
+000
+008
+000
+045
+000
+000
+01f
+000
+000
+040
+000
+040
+011
+0b6
+099
+0c0
+0a8
+001
+080
+0c0
+0a8
+001
+064
+004
+0d2
+0a0
+02f
+000
+00b
+032
+04f
+04d
+052
+057
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+08e
+093
+0d5
+16d
+002
+000
+000
+000
+000
+001
+002
+000
+000
+000
+000
+000
+008
+000
+045
+000
+000
+01f
+000
+000
+040
+000
+040
+011
+0b6
+099
+0c0
+0a8
+001
+080
+0c0
+0a8
+001
+064
+004
+0d2
+0a7
+0f8
+000
+00b
+0ed
+072
+068
+065
+079
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+000
+099
+0f4
+084
+172
+
+@@ mutant The echo answers datagrams to every port, not only to 1234
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+/*
+ * The core of the board's design: one RGMII port, the MAC with its FIFOs, the Ethernet layer,
+ * the UDP/IPv4 stack with ARP, and the echo on UDP port 1234. It answers ARP for LOCAL_IP and
+ * sends every datagram to that port back to its sender. As example/KC705/fpga_rgmii/rtl/
+ * fpga_core.v in verilog-ethernet, with the addresses as parameters and no buttons or UART.
+ */
+module fpga_core #(
+    parameter TARGET = "GENERIC",
+    parameter [47:0] LOCAL_MAC = 48'h02_00_00_00_00_00,
+    parameter [31:0] LOCAL_IP = {8'd192, 8'd168, 8'd1, 8'd128},
+    parameter [31:0] GATEWAY_IP = {8'd192, 8'd168, 8'd1, 8'd1},
+    parameter [31:0] SUBNET_MASK = {8'd255, 8'd255, 8'd255, 8'd0},
+    parameter UDP_PORT = 1234
+) (
+    // 125 MHz, and the same clock 90 degrees later; synchronous reset
+    input  wire       clk,
+    input  wire       clk90,
+    input  wire       rst,
+
+    // the first byte of the last reply
+    output wire [7:0] led,
+
+    // Ethernet: 1000BASE-T over RGMII
+    input  wire       phy_rx_clk,
+    input  wire [3:0] phy_rxd,
+    input  wire       phy_rx_ctl,
+    output wire       phy_tx_clk,
+    output wire [3:0] phy_txd,
+    output wire       phy_tx_ctl,
+    output wire       phy_reset_n
+);
+
+// frames between the MAC and the Ethernet layer
+wire [7:0] rx_axis_tdata, tx_axis_tdata;
+wire rx_axis_tvalid, rx_axis_tready, rx_axis_tlast, rx_axis_tuser;
+wire tx_axis_tvalid, tx_axis_tready, tx_axis_tlast, tx_axis_tuser;
+
+// Ethernet headers and payloads between the Ethernet layer and the stack
+wire rx_eth_hdr_valid, rx_eth_hdr_ready, tx_eth_hdr_valid, tx_eth_hdr_ready;
+wire [47:0] rx_eth_dest_mac, rx_eth_src_mac, tx_eth_dest_mac, tx_eth_src_mac;
+wire [15:0] rx_eth_type, tx_eth_type;
+wire [7:0] rx_eth_payload_axis_tdata, tx_eth_payload_axis_tdata;
+wire rx_eth_payload_axis_tvalid, rx_eth_payload_axis_tready, rx_eth_payload_axis_tlast, rx_eth_payload_axis_tuser;
+wire tx_eth_payload_axis_tvalid, tx_eth_payload_axis_tready, tx_eth_payload_axis_tlast, tx_eth_payload_axis_tuser;
+
+// IPv4 packets other than UDP: taken and dropped; none is sent
+wire rx_ip_payload_axis_tvalid, rx_ip_payload_axis_tlast;
+
+// UDP datagrams between the stack and the echo
+wire rx_udp_hdr_valid, rx_udp_hdr_ready, tx_udp_hdr_valid, tx_udp_hdr_ready;
+wire [31:0] rx_udp_ip_source_ip;
+wire [15:0] rx_udp_source_port, rx_udp_dest_port, rx_udp_length;
+wire [5:0] tx_udp_ip_dscp;
+wire [1:0] tx_udp_ip_ecn;
+wire [7:0] tx_udp_ip_ttl;
+wire [31:0] tx_udp_ip_source_ip, tx_udp_ip_dest_ip;
+wire [15:0] tx_udp_source_port, tx_udp_dest_port, tx_udp_length, tx_udp_checksum;
+wire [7:0] rx_udp_payload_axis_tdata, tx_udp_payload_axis_tdata;
+wire rx_udp_payload_axis_tvalid, rx_udp_payload_axis_tready, rx_udp_payload_axis_tlast, rx_udp_payload_axis_tuser;
+wire tx_udp_payload_axis_tvalid, tx_udp_payload_axis_tready, tx_udp_payload_axis_tlast, tx_udp_payload_axis_tuser;
+
+assign phy_reset_n = !rst;
+
+// the first payload byte of each reply, held on the LEDs
+reg [7:0] led_reg = 8'd0;
+reg in_reply_reg = 1'b0;
+
+assign led = led_reg;
+
+always @(posedge clk) begin
+    if (tx_udp_payload_axis_tvalid && tx_udp_payload_axis_tready) begin
+        if (!in_reply_reg) begin
+            led_reg <= tx_udp_payload_axis_tdata;
+        end
+        in_reply_reg <= !tx_udp_payload_axis_tlast;
+    end
+
+    if (rst) begin
+        led_reg <= 8'd0;
+        in_reply_reg <= 1'b0;
+    end
+end
+
+eth_mac_1g_rgmii_fifo #(
+    .TARGET(TARGET),
+    .USE_CLK90("TRUE"),
+    .ENABLE_PADDING(1),
+    .MIN_FRAME_LENGTH(64),
+    .TX_FIFO_DEPTH(4096),
+    .TX_FRAME_FIFO(1),
+    .RX_FIFO_DEPTH(4096),
+    .RX_FRAME_FIFO(1)
+)
+eth_mac_inst (
+    .gtx_clk(clk),
+    .gtx_clk90(clk90),
+    .gtx_rst(rst),
+    .logic_clk(clk),
+    .logic_rst(rst),
+    .tx_axis_tdata(tx_axis_tdata),
+    .tx_axis_tvalid(tx_axis_tvalid),
+    .tx_axis_tready(tx_axis_tready),
+    .tx_axis_tlast(tx_axis_tlast),
+    .tx_axis_tuser(tx_axis_tuser),
+    .rx_axis_tdata(rx_axis_tdata),
+    .rx_axis_tvalid(rx_axis_tvalid),
+    .rx_axis_tready(rx_axis_tready),
+    .rx_axis_tlast(rx_axis_tlast),
+    .rx_axis_tuser(rx_axis_tuser),
+    .rgmii_rx_clk(phy_rx_clk),
+    .rgmii_rxd(phy_rxd),
+    .rgmii_rx_ctl(phy_rx_ctl),
+    .rgmii_tx_clk(phy_tx_clk),
+    .rgmii_txd(phy_txd),
+    .rgmii_tx_ctl(phy_tx_ctl),
+    .tx_error_underflow(),
+    .tx_fifo_overflow(),
+    .tx_fifo_bad_frame(),
+    .tx_fifo_good_frame(),
+    .rx_error_bad_frame(),
+    .rx_error_bad_fcs(),
+    .rx_fifo_overflow(),
+    .rx_fifo_bad_frame(),
+    .rx_fifo_good_frame(),
+    .speed(),
+    .cfg_ifg(8'd12),
+    .cfg_tx_enable(1'b1),
+    .cfg_rx_enable(1'b1)
+);
+
+eth_axis_rx
+eth_axis_rx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_axis_tdata(rx_axis_tdata),
+    .s_axis_tvalid(rx_axis_tvalid),
+    .s_axis_tready(rx_axis_tready),
+    .s_axis_tlast(rx_axis_tlast),
+    .s_axis_tuser(rx_axis_tuser),
+    .m_eth_hdr_valid(rx_eth_hdr_valid),
+    .m_eth_hdr_ready(rx_eth_hdr_ready),
+    .m_eth_dest_mac(rx_eth_dest_mac),
+    .m_eth_src_mac(rx_eth_src_mac),
+    .m_eth_type(rx_eth_type),
+    .m_eth_payload_axis_tdata(rx_eth_payload_axis_tdata),
+    .m_eth_payload_axis_tvalid(rx_eth_payload_axis_tvalid),
+    .m_eth_payload_axis_tready(rx_eth_payload_axis_tready),
+    .m_eth_payload_axis_tlast(rx_eth_payload_axis_tlast),
+    .m_eth_payload_axis_tuser(rx_eth_payload_axis_tuser),
+    .busy(),
+    .error_header_early_termination()
+);
+
+eth_axis_tx
+eth_axis_tx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_eth_hdr_valid(tx_eth_hdr_valid),
+    .s_eth_hdr_ready(tx_eth_hdr_ready),
+    .s_eth_dest_mac(tx_eth_dest_mac),
+    .s_eth_src_mac(tx_eth_src_mac),
+    .s_eth_type(tx_eth_type),
+    .s_eth_payload_axis_tdata(tx_eth_payload_axis_tdata),
+    .s_eth_payload_axis_tvalid(tx_eth_payload_axis_tvalid),
+    .s_eth_payload_axis_tready(tx_eth_payload_axis_tready),
+    .s_eth_payload_axis_tlast(tx_eth_payload_axis_tlast),
+    .s_eth_payload_axis_tuser(tx_eth_payload_axis_tuser),
+    .m_axis_tdata(tx_axis_tdata),
+    .m_axis_tvalid(tx_axis_tvalid),
+    .m_axis_tready(tx_axis_tready),
+    .m_axis_tlast(tx_axis_tlast),
+    .m_axis_tuser(tx_axis_tuser),
+    .busy()
+);
+
+udp_complete
+udp_complete_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_eth_hdr_valid(rx_eth_hdr_valid),
+    .s_eth_hdr_ready(rx_eth_hdr_ready),
+    .s_eth_dest_mac(rx_eth_dest_mac),
+    .s_eth_src_mac(rx_eth_src_mac),
+    .s_eth_type(rx_eth_type),
+    .s_eth_payload_axis_tdata(rx_eth_payload_axis_tdata),
+    .s_eth_payload_axis_tvalid(rx_eth_payload_axis_tvalid),
+    .s_eth_payload_axis_tready(rx_eth_payload_axis_tready),
+    .s_eth_payload_axis_tlast(rx_eth_payload_axis_tlast),
+    .s_eth_payload_axis_tuser(rx_eth_payload_axis_tuser),
+    .m_eth_hdr_valid(tx_eth_hdr_valid),
+    .m_eth_hdr_ready(tx_eth_hdr_ready),
+    .m_eth_dest_mac(tx_eth_dest_mac),
+    .m_eth_src_mac(tx_eth_src_mac),
+    .m_eth_type(tx_eth_type),
+    .m_eth_payload_axis_tdata(tx_eth_payload_axis_tdata),
+    .m_eth_payload_axis_tvalid(tx_eth_payload_axis_tvalid),
+    .m_eth_payload_axis_tready(tx_eth_payload_axis_tready),
+    .m_eth_payload_axis_tlast(tx_eth_payload_axis_tlast),
+    .m_eth_payload_axis_tuser(tx_eth_payload_axis_tuser),
+    // no IPv4 packet is sent except UDP
+    .s_ip_hdr_valid(1'b0),
+    .s_ip_hdr_ready(),
+    .s_ip_dscp(6'd0),
+    .s_ip_ecn(2'd0),
+    .s_ip_length(16'd0),
+    .s_ip_ttl(8'd0),
+    .s_ip_protocol(8'd0),
+    .s_ip_source_ip(32'd0),
+    .s_ip_dest_ip(32'd0),
+    .s_ip_payload_axis_tdata(8'd0),
+    .s_ip_payload_axis_tvalid(1'b0),
+    .s_ip_payload_axis_tready(),
+    .s_ip_payload_axis_tlast(1'b0),
+    .s_ip_payload_axis_tuser(1'b0),
+    // IPv4 packets other than UDP are taken and dropped
+    .m_ip_hdr_valid(),
+    .m_ip_hdr_ready(1'b1),
+    .m_ip_eth_dest_mac(),
+    .m_ip_eth_src_mac(),
+    .m_ip_eth_type(),
+    .m_ip_version(),
+    .m_ip_ihl(),
+    .m_ip_dscp(),
+    .m_ip_ecn(),
+    .m_ip_length(),
+    .m_ip_identification(),
+    .m_ip_flags(),
+    .m_ip_fragment_offset(),
+    .m_ip_ttl(),
+    .m_ip_protocol(),
+    .m_ip_header_checksum(),
+    .m_ip_source_ip(),
+    .m_ip_dest_ip(),
+    .m_ip_payload_axis_tdata(),
+    .m_ip_payload_axis_tvalid(rx_ip_payload_axis_tvalid),
+    .m_ip_payload_axis_tready(1'b1),
+    .m_ip_payload_axis_tlast(rx_ip_payload_axis_tlast),
+    .m_ip_payload_axis_tuser(),
+    .s_udp_hdr_valid(tx_udp_hdr_valid),
+    .s_udp_hdr_ready(tx_udp_hdr_ready),
+    .s_udp_ip_dscp(tx_udp_ip_dscp),
+    .s_udp_ip_ecn(tx_udp_ip_ecn),
+    .s_udp_ip_ttl(tx_udp_ip_ttl),
+    .s_udp_ip_source_ip(tx_udp_ip_source_ip),
+    .s_udp_ip_dest_ip(tx_udp_ip_dest_ip),
+    .s_udp_source_port(tx_udp_source_port),
+    .s_udp_dest_port(tx_udp_dest_port),
+    .s_udp_length(tx_udp_length),
+    .s_udp_checksum(tx_udp_checksum),
+    .s_udp_payload_axis_tdata(tx_udp_payload_axis_tdata),
+    .s_udp_payload_axis_tvalid(tx_udp_payload_axis_tvalid),
+    .s_udp_payload_axis_tready(tx_udp_payload_axis_tready),
+    .s_udp_payload_axis_tlast(tx_udp_payload_axis_tlast),
+    .s_udp_payload_axis_tuser(tx_udp_payload_axis_tuser),
+    .m_udp_hdr_valid(rx_udp_hdr_valid),
+    .m_udp_hdr_ready(rx_udp_hdr_ready),
+    .m_udp_eth_dest_mac(),
+    .m_udp_eth_src_mac(),
+    .m_udp_eth_type(),
+    .m_udp_ip_version(),
+    .m_udp_ip_ihl(),
+    .m_udp_ip_dscp(),
+    .m_udp_ip_ecn(),
+    .m_udp_ip_length(),
+    .m_udp_ip_identification(),
+    .m_udp_ip_flags(),
+    .m_udp_ip_fragment_offset(),
+    .m_udp_ip_ttl(),
+    .m_udp_ip_protocol(),
+    .m_udp_ip_header_checksum(),
+    .m_udp_ip_source_ip(rx_udp_ip_source_ip),
+    .m_udp_ip_dest_ip(),
+    .m_udp_source_port(rx_udp_source_port),
+    .m_udp_dest_port(rx_udp_dest_port),
+    .m_udp_length(rx_udp_length),
+    .m_udp_checksum(),
+    .m_udp_payload_axis_tdata(rx_udp_payload_axis_tdata),
+    .m_udp_payload_axis_tvalid(rx_udp_payload_axis_tvalid),
+    .m_udp_payload_axis_tready(rx_udp_payload_axis_tready),
+    .m_udp_payload_axis_tlast(rx_udp_payload_axis_tlast),
+    .m_udp_payload_axis_tuser(rx_udp_payload_axis_tuser),
+    .ip_rx_busy(),
+    .ip_tx_busy(),
+    .udp_rx_busy(),
+    .udp_tx_busy(),
+    .ip_rx_error_header_early_termination(),
+    .ip_rx_error_payload_early_termination(),
+    .ip_rx_error_invalid_header(),
+    .ip_rx_error_invalid_checksum(),
+    .ip_tx_error_payload_early_termination(),
+    .ip_tx_error_arp_failed(),
+    .udp_rx_error_header_early_termination(),
+    .udp_rx_error_payload_early_termination(),
+    .udp_tx_error_payload_early_termination(),
+    .local_mac(LOCAL_MAC),
+    .local_ip(LOCAL_IP),
+    .gateway_ip(GATEWAY_IP),
+    .subnet_mask(SUBNET_MASK),
+    .clear_arp_cache(1'b0)
+);
+
+udp_echo_all #(
+    .PORT(UDP_PORT),
+    .FIFO_DEPTH(8192)
+)
+udp_echo_inst (
+    .clk(clk),
+    .rst(rst),
+    .local_ip(LOCAL_IP),
+    .s_udp_hdr_valid(rx_udp_hdr_valid),
+    .s_udp_hdr_ready(rx_udp_hdr_ready),
+    .s_udp_ip_source_ip(rx_udp_ip_source_ip),
+    .s_udp_source_port(rx_udp_source_port),
+    .s_udp_dest_port(rx_udp_dest_port),
+    .s_udp_length(rx_udp_length),
+    .s_udp_payload_axis_tdata(rx_udp_payload_axis_tdata),
+    .s_udp_payload_axis_tvalid(rx_udp_payload_axis_tvalid),
+    .s_udp_payload_axis_tready(rx_udp_payload_axis_tready),
+    .s_udp_payload_axis_tlast(rx_udp_payload_axis_tlast),
+    .s_udp_payload_axis_tuser(rx_udp_payload_axis_tuser),
+    .m_udp_hdr_valid(tx_udp_hdr_valid),
+    .m_udp_hdr_ready(tx_udp_hdr_ready),
+    .m_udp_ip_dscp(tx_udp_ip_dscp),
+    .m_udp_ip_ecn(tx_udp_ip_ecn),
+    .m_udp_ip_ttl(tx_udp_ip_ttl),
+    .m_udp_ip_source_ip(tx_udp_ip_source_ip),
+    .m_udp_ip_dest_ip(tx_udp_ip_dest_ip),
+    .m_udp_source_port(tx_udp_source_port),
+    .m_udp_dest_port(tx_udp_dest_port),
+    .m_udp_length(tx_udp_length),
+    .m_udp_checksum(tx_udp_checksum),
+    .m_udp_payload_axis_tdata(tx_udp_payload_axis_tdata),
+    .m_udp_payload_axis_tvalid(tx_udp_payload_axis_tvalid),
+    .m_udp_payload_axis_tready(tx_udp_payload_axis_tready),
+    .m_udp_payload_axis_tlast(tx_udp_payload_axis_tlast),
+    .m_udp_payload_axis_tuser(tx_udp_payload_axis_tuser)
+);
+
+endmodule
+
+`resetall
+
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+/*
+ * UDP echo: every datagram to PORT goes back to where it came from, from the same port, with the
+ * same payload; datagrams to any other port are taken and dropped. The payload waits in a FIFO
+ * while udp_complete builds the reply's header. The logic of fpga_core.v in verilog-ethernet's
+ * examples (example/KC705/fpga_rgmii/rtl), as a module of its own.
+ */
+module udp_echo_all #(
+    parameter PORT = 1234,
+    parameter FIFO_DEPTH = 8192
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    // our own address: the source of every reply
+    input  wire [31:0] local_ip,
+
+    // datagrams in, from udp_complete's m_udp_* outputs
+    input  wire        s_udp_hdr_valid,
+    output wire        s_udp_hdr_ready,
+    input  wire [31:0] s_udp_ip_source_ip,
+    input  wire [15:0] s_udp_source_port,
+    input  wire [15:0] s_udp_dest_port,
+    input  wire [15:0] s_udp_length,
+    input  wire [7:0]  s_udp_payload_axis_tdata,
+    input  wire        s_udp_payload_axis_tvalid,
+    output wire        s_udp_payload_axis_tready,
+    input  wire        s_udp_payload_axis_tlast,
+    input  wire        s_udp_payload_axis_tuser,
+
+    // replies out, to udp_complete's s_udp_* inputs
+    output wire        m_udp_hdr_valid,
+    input  wire        m_udp_hdr_ready,
+    output wire [5:0]  m_udp_ip_dscp,
+    output wire [1:0]  m_udp_ip_ecn,
+    output wire [7:0]  m_udp_ip_ttl,
+    output wire [31:0] m_udp_ip_source_ip,
+    output wire [31:0] m_udp_ip_dest_ip,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum,
+    output wire [7:0]  m_udp_payload_axis_tdata,
+    output wire        m_udp_payload_axis_tvalid,
+    input  wire        m_udp_payload_axis_tready,
+    output wire        m_udp_payload_axis_tlast,
+    output wire        m_udp_payload_axis_tuser
+);
+
+// the header decides, while it is up
+wire match_cond = 1'b1;
+wire no_match = !match_cond;
+
+// the payload keeps the choice made at its first byte until its last byte has gone
+reg match_cond_reg = 1'b0, match_cond_next;
+reg no_match_reg = 1'b0, no_match_next;
+
+wire fifo_tready;
+
+// the reply: back to the sender, ports swapped, same length; udp_complete fills in the checksum
+assign m_udp_hdr_valid = s_udp_hdr_valid && match_cond;
+assign s_udp_hdr_ready = (m_udp_hdr_ready && match_cond) || no_match;
+assign m_udp_ip_dscp = 6'd0;
+assign m_udp_ip_ecn = 2'd0;
+assign m_udp_ip_ttl = 8'd64;
+assign m_udp_ip_source_ip = local_ip;
+assign m_udp_ip_dest_ip = s_udp_ip_source_ip;
+assign m_udp_source_port = s_udp_dest_port;
+assign m_udp_dest_port = s_udp_source_port;
+assign m_udp_length = s_udp_length;
+assign m_udp_checksum = 16'd0;
+
+// a matching payload goes into the FIFO; any other is taken and dropped
+assign s_udp_payload_axis_tready = (fifo_tready && match_cond_reg) || no_match_reg;
+
+always @* begin
+    match_cond_next = match_cond_reg;
+    no_match_next = no_match_reg;
+
+    if (s_udp_payload_axis_tvalid) begin
+        if ((!match_cond_reg && !no_match_reg) ||
+            (s_udp_payload_axis_tready && s_udp_payload_axis_tlast)) begin
+            match_cond_next = match_cond;
+            no_match_next = no_match;
+        end
+    end else begin
+        match_cond_next = 1'b0;
+        no_match_next = 1'b0;
+    end
+end
+
+always @(posedge clk) begin
+    match_cond_reg <= match_cond_next;
+    no_match_reg <= no_match_next;
+
+    if (rst) begin
+        match_cond_reg <= 1'b0;
+        no_match_reg <= 1'b0;
+    end
+end
+
+axis_fifo #(
+    .DEPTH(FIFO_DEPTH)
+)
+udp_payload_fifo (
+    .clk(clk),
+    .rst(rst),
+    .s_axis_tdata(s_udp_payload_axis_tdata),
+    .s_axis_tvalid(s_udp_payload_axis_tvalid && match_cond_reg),
+    .s_axis_tready(fifo_tready),
+    .s_axis_tlast(s_udp_payload_axis_tlast),
+    .s_axis_tuser(s_udp_payload_axis_tuser),
+    .m_axis_tdata(m_udp_payload_axis_tdata),
+    .m_axis_tvalid(m_udp_payload_axis_tvalid),
+    .m_axis_tready(m_udp_payload_axis_tready),
+    .m_axis_tlast(m_udp_payload_axis_tlast),
+    .m_axis_tuser(m_udp_payload_axis_tuser)
+);
+
+endmodule
+
+`resetall
+
+@@ mutant Replies leave without padding: a short reply is a frame of less than 64 bytes
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+/*
+ * The core of the board's design: one RGMII port, the MAC with its FIFOs, the Ethernet layer,
+ * the UDP/IPv4 stack with ARP, and the echo on UDP port 1234. It answers ARP for LOCAL_IP and
+ * sends every datagram to that port back to its sender. As example/KC705/fpga_rgmii/rtl/
+ * fpga_core.v in verilog-ethernet, with the addresses as parameters and no buttons or UART.
+ */
+module fpga_core #(
+    parameter TARGET = "GENERIC",
+    parameter [47:0] LOCAL_MAC = 48'h02_00_00_00_00_00,
+    parameter [31:0] LOCAL_IP = {8'd192, 8'd168, 8'd1, 8'd128},
+    parameter [31:0] GATEWAY_IP = {8'd192, 8'd168, 8'd1, 8'd1},
+    parameter [31:0] SUBNET_MASK = {8'd255, 8'd255, 8'd255, 8'd0},
+    parameter UDP_PORT = 1234
+) (
+    // 125 MHz, and the same clock 90 degrees later; synchronous reset
+    input  wire       clk,
+    input  wire       clk90,
+    input  wire       rst,
+
+    // the first byte of the last reply
+    output wire [7:0] led,
+
+    // Ethernet: 1000BASE-T over RGMII
+    input  wire       phy_rx_clk,
+    input  wire [3:0] phy_rxd,
+    input  wire       phy_rx_ctl,
+    output wire       phy_tx_clk,
+    output wire [3:0] phy_txd,
+    output wire       phy_tx_ctl,
+    output wire       phy_reset_n
+);
+
+// frames between the MAC and the Ethernet layer
+wire [7:0] rx_axis_tdata, tx_axis_tdata;
+wire rx_axis_tvalid, rx_axis_tready, rx_axis_tlast, rx_axis_tuser;
+wire tx_axis_tvalid, tx_axis_tready, tx_axis_tlast, tx_axis_tuser;
+
+// Ethernet headers and payloads between the Ethernet layer and the stack
+wire rx_eth_hdr_valid, rx_eth_hdr_ready, tx_eth_hdr_valid, tx_eth_hdr_ready;
+wire [47:0] rx_eth_dest_mac, rx_eth_src_mac, tx_eth_dest_mac, tx_eth_src_mac;
+wire [15:0] rx_eth_type, tx_eth_type;
+wire [7:0] rx_eth_payload_axis_tdata, tx_eth_payload_axis_tdata;
+wire rx_eth_payload_axis_tvalid, rx_eth_payload_axis_tready, rx_eth_payload_axis_tlast, rx_eth_payload_axis_tuser;
+wire tx_eth_payload_axis_tvalid, tx_eth_payload_axis_tready, tx_eth_payload_axis_tlast, tx_eth_payload_axis_tuser;
+
+// IPv4 packets other than UDP: taken and dropped; none is sent
+wire rx_ip_payload_axis_tvalid, rx_ip_payload_axis_tlast;
+
+// UDP datagrams between the stack and the echo
+wire rx_udp_hdr_valid, rx_udp_hdr_ready, tx_udp_hdr_valid, tx_udp_hdr_ready;
+wire [31:0] rx_udp_ip_source_ip;
+wire [15:0] rx_udp_source_port, rx_udp_dest_port, rx_udp_length;
+wire [5:0] tx_udp_ip_dscp;
+wire [1:0] tx_udp_ip_ecn;
+wire [7:0] tx_udp_ip_ttl;
+wire [31:0] tx_udp_ip_source_ip, tx_udp_ip_dest_ip;
+wire [15:0] tx_udp_source_port, tx_udp_dest_port, tx_udp_length, tx_udp_checksum;
+wire [7:0] rx_udp_payload_axis_tdata, tx_udp_payload_axis_tdata;
+wire rx_udp_payload_axis_tvalid, rx_udp_payload_axis_tready, rx_udp_payload_axis_tlast, rx_udp_payload_axis_tuser;
+wire tx_udp_payload_axis_tvalid, tx_udp_payload_axis_tready, tx_udp_payload_axis_tlast, tx_udp_payload_axis_tuser;
+
+assign phy_reset_n = !rst;
+
+// the first payload byte of each reply, held on the LEDs
+reg [7:0] led_reg = 8'd0;
+reg in_reply_reg = 1'b0;
+
+assign led = led_reg;
+
+always @(posedge clk) begin
+    if (tx_udp_payload_axis_tvalid && tx_udp_payload_axis_tready) begin
+        if (!in_reply_reg) begin
+            led_reg <= tx_udp_payload_axis_tdata;
+        end
+        in_reply_reg <= !tx_udp_payload_axis_tlast;
+    end
+
+    if (rst) begin
+        led_reg <= 8'd0;
+        in_reply_reg <= 1'b0;
+    end
+end
+
+eth_mac_1g_rgmii_fifo #(
+    .TARGET(TARGET),
+    .USE_CLK90("TRUE"),
+    .ENABLE_PADDING(0),
+    .MIN_FRAME_LENGTH(64),
+    .TX_FIFO_DEPTH(4096),
+    .TX_FRAME_FIFO(1),
+    .RX_FIFO_DEPTH(4096),
+    .RX_FRAME_FIFO(1)
+)
+eth_mac_inst (
+    .gtx_clk(clk),
+    .gtx_clk90(clk90),
+    .gtx_rst(rst),
+    .logic_clk(clk),
+    .logic_rst(rst),
+    .tx_axis_tdata(tx_axis_tdata),
+    .tx_axis_tvalid(tx_axis_tvalid),
+    .tx_axis_tready(tx_axis_tready),
+    .tx_axis_tlast(tx_axis_tlast),
+    .tx_axis_tuser(tx_axis_tuser),
+    .rx_axis_tdata(rx_axis_tdata),
+    .rx_axis_tvalid(rx_axis_tvalid),
+    .rx_axis_tready(rx_axis_tready),
+    .rx_axis_tlast(rx_axis_tlast),
+    .rx_axis_tuser(rx_axis_tuser),
+    .rgmii_rx_clk(phy_rx_clk),
+    .rgmii_rxd(phy_rxd),
+    .rgmii_rx_ctl(phy_rx_ctl),
+    .rgmii_tx_clk(phy_tx_clk),
+    .rgmii_txd(phy_txd),
+    .rgmii_tx_ctl(phy_tx_ctl),
+    .tx_error_underflow(),
+    .tx_fifo_overflow(),
+    .tx_fifo_bad_frame(),
+    .tx_fifo_good_frame(),
+    .rx_error_bad_frame(),
+    .rx_error_bad_fcs(),
+    .rx_fifo_overflow(),
+    .rx_fifo_bad_frame(),
+    .rx_fifo_good_frame(),
+    .speed(),
+    .cfg_ifg(8'd12),
+    .cfg_tx_enable(1'b1),
+    .cfg_rx_enable(1'b1)
+);
+
+eth_axis_rx
+eth_axis_rx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_axis_tdata(rx_axis_tdata),
+    .s_axis_tvalid(rx_axis_tvalid),
+    .s_axis_tready(rx_axis_tready),
+    .s_axis_tlast(rx_axis_tlast),
+    .s_axis_tuser(rx_axis_tuser),
+    .m_eth_hdr_valid(rx_eth_hdr_valid),
+    .m_eth_hdr_ready(rx_eth_hdr_ready),
+    .m_eth_dest_mac(rx_eth_dest_mac),
+    .m_eth_src_mac(rx_eth_src_mac),
+    .m_eth_type(rx_eth_type),
+    .m_eth_payload_axis_tdata(rx_eth_payload_axis_tdata),
+    .m_eth_payload_axis_tvalid(rx_eth_payload_axis_tvalid),
+    .m_eth_payload_axis_tready(rx_eth_payload_axis_tready),
+    .m_eth_payload_axis_tlast(rx_eth_payload_axis_tlast),
+    .m_eth_payload_axis_tuser(rx_eth_payload_axis_tuser),
+    .busy(),
+    .error_header_early_termination()
+);
+
+eth_axis_tx
+eth_axis_tx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_eth_hdr_valid(tx_eth_hdr_valid),
+    .s_eth_hdr_ready(tx_eth_hdr_ready),
+    .s_eth_dest_mac(tx_eth_dest_mac),
+    .s_eth_src_mac(tx_eth_src_mac),
+    .s_eth_type(tx_eth_type),
+    .s_eth_payload_axis_tdata(tx_eth_payload_axis_tdata),
+    .s_eth_payload_axis_tvalid(tx_eth_payload_axis_tvalid),
+    .s_eth_payload_axis_tready(tx_eth_payload_axis_tready),
+    .s_eth_payload_axis_tlast(tx_eth_payload_axis_tlast),
+    .s_eth_payload_axis_tuser(tx_eth_payload_axis_tuser),
+    .m_axis_tdata(tx_axis_tdata),
+    .m_axis_tvalid(tx_axis_tvalid),
+    .m_axis_tready(tx_axis_tready),
+    .m_axis_tlast(tx_axis_tlast),
+    .m_axis_tuser(tx_axis_tuser),
+    .busy()
+);
+
+udp_complete
+udp_complete_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_eth_hdr_valid(rx_eth_hdr_valid),
+    .s_eth_hdr_ready(rx_eth_hdr_ready),
+    .s_eth_dest_mac(rx_eth_dest_mac),
+    .s_eth_src_mac(rx_eth_src_mac),
+    .s_eth_type(rx_eth_type),
+    .s_eth_payload_axis_tdata(rx_eth_payload_axis_tdata),
+    .s_eth_payload_axis_tvalid(rx_eth_payload_axis_tvalid),
+    .s_eth_payload_axis_tready(rx_eth_payload_axis_tready),
+    .s_eth_payload_axis_tlast(rx_eth_payload_axis_tlast),
+    .s_eth_payload_axis_tuser(rx_eth_payload_axis_tuser),
+    .m_eth_hdr_valid(tx_eth_hdr_valid),
+    .m_eth_hdr_ready(tx_eth_hdr_ready),
+    .m_eth_dest_mac(tx_eth_dest_mac),
+    .m_eth_src_mac(tx_eth_src_mac),
+    .m_eth_type(tx_eth_type),
+    .m_eth_payload_axis_tdata(tx_eth_payload_axis_tdata),
+    .m_eth_payload_axis_tvalid(tx_eth_payload_axis_tvalid),
+    .m_eth_payload_axis_tready(tx_eth_payload_axis_tready),
+    .m_eth_payload_axis_tlast(tx_eth_payload_axis_tlast),
+    .m_eth_payload_axis_tuser(tx_eth_payload_axis_tuser),
+    // no IPv4 packet is sent except UDP
+    .s_ip_hdr_valid(1'b0),
+    .s_ip_hdr_ready(),
+    .s_ip_dscp(6'd0),
+    .s_ip_ecn(2'd0),
+    .s_ip_length(16'd0),
+    .s_ip_ttl(8'd0),
+    .s_ip_protocol(8'd0),
+    .s_ip_source_ip(32'd0),
+    .s_ip_dest_ip(32'd0),
+    .s_ip_payload_axis_tdata(8'd0),
+    .s_ip_payload_axis_tvalid(1'b0),
+    .s_ip_payload_axis_tready(),
+    .s_ip_payload_axis_tlast(1'b0),
+    .s_ip_payload_axis_tuser(1'b0),
+    // IPv4 packets other than UDP are taken and dropped
+    .m_ip_hdr_valid(),
+    .m_ip_hdr_ready(1'b1),
+    .m_ip_eth_dest_mac(),
+    .m_ip_eth_src_mac(),
+    .m_ip_eth_type(),
+    .m_ip_version(),
+    .m_ip_ihl(),
+    .m_ip_dscp(),
+    .m_ip_ecn(),
+    .m_ip_length(),
+    .m_ip_identification(),
+    .m_ip_flags(),
+    .m_ip_fragment_offset(),
+    .m_ip_ttl(),
+    .m_ip_protocol(),
+    .m_ip_header_checksum(),
+    .m_ip_source_ip(),
+    .m_ip_dest_ip(),
+    .m_ip_payload_axis_tdata(),
+    .m_ip_payload_axis_tvalid(rx_ip_payload_axis_tvalid),
+    .m_ip_payload_axis_tready(1'b1),
+    .m_ip_payload_axis_tlast(rx_ip_payload_axis_tlast),
+    .m_ip_payload_axis_tuser(),
+    .s_udp_hdr_valid(tx_udp_hdr_valid),
+    .s_udp_hdr_ready(tx_udp_hdr_ready),
+    .s_udp_ip_dscp(tx_udp_ip_dscp),
+    .s_udp_ip_ecn(tx_udp_ip_ecn),
+    .s_udp_ip_ttl(tx_udp_ip_ttl),
+    .s_udp_ip_source_ip(tx_udp_ip_source_ip),
+    .s_udp_ip_dest_ip(tx_udp_ip_dest_ip),
+    .s_udp_source_port(tx_udp_source_port),
+    .s_udp_dest_port(tx_udp_dest_port),
+    .s_udp_length(tx_udp_length),
+    .s_udp_checksum(tx_udp_checksum),
+    .s_udp_payload_axis_tdata(tx_udp_payload_axis_tdata),
+    .s_udp_payload_axis_tvalid(tx_udp_payload_axis_tvalid),
+    .s_udp_payload_axis_tready(tx_udp_payload_axis_tready),
+    .s_udp_payload_axis_tlast(tx_udp_payload_axis_tlast),
+    .s_udp_payload_axis_tuser(tx_udp_payload_axis_tuser),
+    .m_udp_hdr_valid(rx_udp_hdr_valid),
+    .m_udp_hdr_ready(rx_udp_hdr_ready),
+    .m_udp_eth_dest_mac(),
+    .m_udp_eth_src_mac(),
+    .m_udp_eth_type(),
+    .m_udp_ip_version(),
+    .m_udp_ip_ihl(),
+    .m_udp_ip_dscp(),
+    .m_udp_ip_ecn(),
+    .m_udp_ip_length(),
+    .m_udp_ip_identification(),
+    .m_udp_ip_flags(),
+    .m_udp_ip_fragment_offset(),
+    .m_udp_ip_ttl(),
+    .m_udp_ip_protocol(),
+    .m_udp_ip_header_checksum(),
+    .m_udp_ip_source_ip(rx_udp_ip_source_ip),
+    .m_udp_ip_dest_ip(),
+    .m_udp_source_port(rx_udp_source_port),
+    .m_udp_dest_port(rx_udp_dest_port),
+    .m_udp_length(rx_udp_length),
+    .m_udp_checksum(),
+    .m_udp_payload_axis_tdata(rx_udp_payload_axis_tdata),
+    .m_udp_payload_axis_tvalid(rx_udp_payload_axis_tvalid),
+    .m_udp_payload_axis_tready(rx_udp_payload_axis_tready),
+    .m_udp_payload_axis_tlast(rx_udp_payload_axis_tlast),
+    .m_udp_payload_axis_tuser(rx_udp_payload_axis_tuser),
+    .ip_rx_busy(),
+    .ip_tx_busy(),
+    .udp_rx_busy(),
+    .udp_tx_busy(),
+    .ip_rx_error_header_early_termination(),
+    .ip_rx_error_payload_early_termination(),
+    .ip_rx_error_invalid_header(),
+    .ip_rx_error_invalid_checksum(),
+    .ip_tx_error_payload_early_termination(),
+    .ip_tx_error_arp_failed(),
+    .udp_rx_error_header_early_termination(),
+    .udp_rx_error_payload_early_termination(),
+    .udp_tx_error_payload_early_termination(),
+    .local_mac(LOCAL_MAC),
+    .local_ip(LOCAL_IP),
+    .gateway_ip(GATEWAY_IP),
+    .subnet_mask(SUBNET_MASK),
+    .clear_arp_cache(1'b0)
+);
+
+udp_echo #(
+    .PORT(UDP_PORT),
+    .FIFO_DEPTH(8192)
+)
+udp_echo_inst (
+    .clk(clk),
+    .rst(rst),
+    .local_ip(LOCAL_IP),
+    .s_udp_hdr_valid(rx_udp_hdr_valid),
+    .s_udp_hdr_ready(rx_udp_hdr_ready),
+    .s_udp_ip_source_ip(rx_udp_ip_source_ip),
+    .s_udp_source_port(rx_udp_source_port),
+    .s_udp_dest_port(rx_udp_dest_port),
+    .s_udp_length(rx_udp_length),
+    .s_udp_payload_axis_tdata(rx_udp_payload_axis_tdata),
+    .s_udp_payload_axis_tvalid(rx_udp_payload_axis_tvalid),
+    .s_udp_payload_axis_tready(rx_udp_payload_axis_tready),
+    .s_udp_payload_axis_tlast(rx_udp_payload_axis_tlast),
+    .s_udp_payload_axis_tuser(rx_udp_payload_axis_tuser),
+    .m_udp_hdr_valid(tx_udp_hdr_valid),
+    .m_udp_hdr_ready(tx_udp_hdr_ready),
+    .m_udp_ip_dscp(tx_udp_ip_dscp),
+    .m_udp_ip_ecn(tx_udp_ip_ecn),
+    .m_udp_ip_ttl(tx_udp_ip_ttl),
+    .m_udp_ip_source_ip(tx_udp_ip_source_ip),
+    .m_udp_ip_dest_ip(tx_udp_ip_dest_ip),
+    .m_udp_source_port(tx_udp_source_port),
+    .m_udp_dest_port(tx_udp_dest_port),
+    .m_udp_length(tx_udp_length),
+    .m_udp_checksum(tx_udp_checksum),
+    .m_udp_payload_axis_tdata(tx_udp_payload_axis_tdata),
+    .m_udp_payload_axis_tvalid(tx_udp_payload_axis_tvalid),
+    .m_udp_payload_axis_tready(tx_udp_payload_axis_tready),
+    .m_udp_payload_axis_tlast(tx_udp_payload_axis_tlast),
+    .m_udp_payload_axis_tuser(tx_udp_payload_axis_tuser)
+);
+
+endmodule
+
+`resetall
+
+@@ mutant The transmit FIFO holds 1024 bytes, so the echo of a full-size datagram is dropped
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+/*
+ * The core of the board's design: one RGMII port, the MAC with its FIFOs, the Ethernet layer,
+ * the UDP/IPv4 stack with ARP, and the echo on UDP port 1234. It answers ARP for LOCAL_IP and
+ * sends every datagram to that port back to its sender. As example/KC705/fpga_rgmii/rtl/
+ * fpga_core.v in verilog-ethernet, with the addresses as parameters and no buttons or UART.
+ */
+module fpga_core #(
+    parameter TARGET = "GENERIC",
+    parameter [47:0] LOCAL_MAC = 48'h02_00_00_00_00_00,
+    parameter [31:0] LOCAL_IP = {8'd192, 8'd168, 8'd1, 8'd128},
+    parameter [31:0] GATEWAY_IP = {8'd192, 8'd168, 8'd1, 8'd1},
+    parameter [31:0] SUBNET_MASK = {8'd255, 8'd255, 8'd255, 8'd0},
+    parameter UDP_PORT = 1234
+) (
+    // 125 MHz, and the same clock 90 degrees later; synchronous reset
+    input  wire       clk,
+    input  wire       clk90,
+    input  wire       rst,
+
+    // the first byte of the last reply
+    output wire [7:0] led,
+
+    // Ethernet: 1000BASE-T over RGMII
+    input  wire       phy_rx_clk,
+    input  wire [3:0] phy_rxd,
+    input  wire       phy_rx_ctl,
+    output wire       phy_tx_clk,
+    output wire [3:0] phy_txd,
+    output wire       phy_tx_ctl,
+    output wire       phy_reset_n
+);
+
+// frames between the MAC and the Ethernet layer
+wire [7:0] rx_axis_tdata, tx_axis_tdata;
+wire rx_axis_tvalid, rx_axis_tready, rx_axis_tlast, rx_axis_tuser;
+wire tx_axis_tvalid, tx_axis_tready, tx_axis_tlast, tx_axis_tuser;
+
+// Ethernet headers and payloads between the Ethernet layer and the stack
+wire rx_eth_hdr_valid, rx_eth_hdr_ready, tx_eth_hdr_valid, tx_eth_hdr_ready;
+wire [47:0] rx_eth_dest_mac, rx_eth_src_mac, tx_eth_dest_mac, tx_eth_src_mac;
+wire [15:0] rx_eth_type, tx_eth_type;
+wire [7:0] rx_eth_payload_axis_tdata, tx_eth_payload_axis_tdata;
+wire rx_eth_payload_axis_tvalid, rx_eth_payload_axis_tready, rx_eth_payload_axis_tlast, rx_eth_payload_axis_tuser;
+wire tx_eth_payload_axis_tvalid, tx_eth_payload_axis_tready, tx_eth_payload_axis_tlast, tx_eth_payload_axis_tuser;
+
+// IPv4 packets other than UDP: taken and dropped; none is sent
+wire rx_ip_payload_axis_tvalid, rx_ip_payload_axis_tlast;
+
+// UDP datagrams between the stack and the echo
+wire rx_udp_hdr_valid, rx_udp_hdr_ready, tx_udp_hdr_valid, tx_udp_hdr_ready;
+wire [31:0] rx_udp_ip_source_ip;
+wire [15:0] rx_udp_source_port, rx_udp_dest_port, rx_udp_length;
+wire [5:0] tx_udp_ip_dscp;
+wire [1:0] tx_udp_ip_ecn;
+wire [7:0] tx_udp_ip_ttl;
+wire [31:0] tx_udp_ip_source_ip, tx_udp_ip_dest_ip;
+wire [15:0] tx_udp_source_port, tx_udp_dest_port, tx_udp_length, tx_udp_checksum;
+wire [7:0] rx_udp_payload_axis_tdata, tx_udp_payload_axis_tdata;
+wire rx_udp_payload_axis_tvalid, rx_udp_payload_axis_tready, rx_udp_payload_axis_tlast, rx_udp_payload_axis_tuser;
+wire tx_udp_payload_axis_tvalid, tx_udp_payload_axis_tready, tx_udp_payload_axis_tlast, tx_udp_payload_axis_tuser;
+
+assign phy_reset_n = !rst;
+
+// the first payload byte of each reply, held on the LEDs
+reg [7:0] led_reg = 8'd0;
+reg in_reply_reg = 1'b0;
+
+assign led = led_reg;
+
+always @(posedge clk) begin
+    if (tx_udp_payload_axis_tvalid && tx_udp_payload_axis_tready) begin
+        if (!in_reply_reg) begin
+            led_reg <= tx_udp_payload_axis_tdata;
+        end
+        in_reply_reg <= !tx_udp_payload_axis_tlast;
+    end
+
+    if (rst) begin
+        led_reg <= 8'd0;
+        in_reply_reg <= 1'b0;
+    end
+end
+
+eth_mac_1g_rgmii_fifo #(
+    .TARGET(TARGET),
+    .USE_CLK90("TRUE"),
+    .ENABLE_PADDING(1),
+    .MIN_FRAME_LENGTH(64),
+    .TX_FIFO_DEPTH(1024),
+    .TX_FRAME_FIFO(1),
+    .RX_FIFO_DEPTH(4096),
+    .RX_FRAME_FIFO(1)
+)
+eth_mac_inst (
+    .gtx_clk(clk),
+    .gtx_clk90(clk90),
+    .gtx_rst(rst),
+    .logic_clk(clk),
+    .logic_rst(rst),
+    .tx_axis_tdata(tx_axis_tdata),
+    .tx_axis_tvalid(tx_axis_tvalid),
+    .tx_axis_tready(tx_axis_tready),
+    .tx_axis_tlast(tx_axis_tlast),
+    .tx_axis_tuser(tx_axis_tuser),
+    .rx_axis_tdata(rx_axis_tdata),
+    .rx_axis_tvalid(rx_axis_tvalid),
+    .rx_axis_tready(rx_axis_tready),
+    .rx_axis_tlast(rx_axis_tlast),
+    .rx_axis_tuser(rx_axis_tuser),
+    .rgmii_rx_clk(phy_rx_clk),
+    .rgmii_rxd(phy_rxd),
+    .rgmii_rx_ctl(phy_rx_ctl),
+    .rgmii_tx_clk(phy_tx_clk),
+    .rgmii_txd(phy_txd),
+    .rgmii_tx_ctl(phy_tx_ctl),
+    .tx_error_underflow(),
+    .tx_fifo_overflow(),
+    .tx_fifo_bad_frame(),
+    .tx_fifo_good_frame(),
+    .rx_error_bad_frame(),
+    .rx_error_bad_fcs(),
+    .rx_fifo_overflow(),
+    .rx_fifo_bad_frame(),
+    .rx_fifo_good_frame(),
+    .speed(),
+    .cfg_ifg(8'd12),
+    .cfg_tx_enable(1'b1),
+    .cfg_rx_enable(1'b1)
+);
+
+eth_axis_rx
+eth_axis_rx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_axis_tdata(rx_axis_tdata),
+    .s_axis_tvalid(rx_axis_tvalid),
+    .s_axis_tready(rx_axis_tready),
+    .s_axis_tlast(rx_axis_tlast),
+    .s_axis_tuser(rx_axis_tuser),
+    .m_eth_hdr_valid(rx_eth_hdr_valid),
+    .m_eth_hdr_ready(rx_eth_hdr_ready),
+    .m_eth_dest_mac(rx_eth_dest_mac),
+    .m_eth_src_mac(rx_eth_src_mac),
+    .m_eth_type(rx_eth_type),
+    .m_eth_payload_axis_tdata(rx_eth_payload_axis_tdata),
+    .m_eth_payload_axis_tvalid(rx_eth_payload_axis_tvalid),
+    .m_eth_payload_axis_tready(rx_eth_payload_axis_tready),
+    .m_eth_payload_axis_tlast(rx_eth_payload_axis_tlast),
+    .m_eth_payload_axis_tuser(rx_eth_payload_axis_tuser),
+    .busy(),
+    .error_header_early_termination()
+);
+
+eth_axis_tx
+eth_axis_tx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_eth_hdr_valid(tx_eth_hdr_valid),
+    .s_eth_hdr_ready(tx_eth_hdr_ready),
+    .s_eth_dest_mac(tx_eth_dest_mac),
+    .s_eth_src_mac(tx_eth_src_mac),
+    .s_eth_type(tx_eth_type),
+    .s_eth_payload_axis_tdata(tx_eth_payload_axis_tdata),
+    .s_eth_payload_axis_tvalid(tx_eth_payload_axis_tvalid),
+    .s_eth_payload_axis_tready(tx_eth_payload_axis_tready),
+    .s_eth_payload_axis_tlast(tx_eth_payload_axis_tlast),
+    .s_eth_payload_axis_tuser(tx_eth_payload_axis_tuser),
+    .m_axis_tdata(tx_axis_tdata),
+    .m_axis_tvalid(tx_axis_tvalid),
+    .m_axis_tready(tx_axis_tready),
+    .m_axis_tlast(tx_axis_tlast),
+    .m_axis_tuser(tx_axis_tuser),
+    .busy()
+);
+
+udp_complete
+udp_complete_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_eth_hdr_valid(rx_eth_hdr_valid),
+    .s_eth_hdr_ready(rx_eth_hdr_ready),
+    .s_eth_dest_mac(rx_eth_dest_mac),
+    .s_eth_src_mac(rx_eth_src_mac),
+    .s_eth_type(rx_eth_type),
+    .s_eth_payload_axis_tdata(rx_eth_payload_axis_tdata),
+    .s_eth_payload_axis_tvalid(rx_eth_payload_axis_tvalid),
+    .s_eth_payload_axis_tready(rx_eth_payload_axis_tready),
+    .s_eth_payload_axis_tlast(rx_eth_payload_axis_tlast),
+    .s_eth_payload_axis_tuser(rx_eth_payload_axis_tuser),
+    .m_eth_hdr_valid(tx_eth_hdr_valid),
+    .m_eth_hdr_ready(tx_eth_hdr_ready),
+    .m_eth_dest_mac(tx_eth_dest_mac),
+    .m_eth_src_mac(tx_eth_src_mac),
+    .m_eth_type(tx_eth_type),
+    .m_eth_payload_axis_tdata(tx_eth_payload_axis_tdata),
+    .m_eth_payload_axis_tvalid(tx_eth_payload_axis_tvalid),
+    .m_eth_payload_axis_tready(tx_eth_payload_axis_tready),
+    .m_eth_payload_axis_tlast(tx_eth_payload_axis_tlast),
+    .m_eth_payload_axis_tuser(tx_eth_payload_axis_tuser),
+    // no IPv4 packet is sent except UDP
+    .s_ip_hdr_valid(1'b0),
+    .s_ip_hdr_ready(),
+    .s_ip_dscp(6'd0),
+    .s_ip_ecn(2'd0),
+    .s_ip_length(16'd0),
+    .s_ip_ttl(8'd0),
+    .s_ip_protocol(8'd0),
+    .s_ip_source_ip(32'd0),
+    .s_ip_dest_ip(32'd0),
+    .s_ip_payload_axis_tdata(8'd0),
+    .s_ip_payload_axis_tvalid(1'b0),
+    .s_ip_payload_axis_tready(),
+    .s_ip_payload_axis_tlast(1'b0),
+    .s_ip_payload_axis_tuser(1'b0),
+    // IPv4 packets other than UDP are taken and dropped
+    .m_ip_hdr_valid(),
+    .m_ip_hdr_ready(1'b1),
+    .m_ip_eth_dest_mac(),
+    .m_ip_eth_src_mac(),
+    .m_ip_eth_type(),
+    .m_ip_version(),
+    .m_ip_ihl(),
+    .m_ip_dscp(),
+    .m_ip_ecn(),
+    .m_ip_length(),
+    .m_ip_identification(),
+    .m_ip_flags(),
+    .m_ip_fragment_offset(),
+    .m_ip_ttl(),
+    .m_ip_protocol(),
+    .m_ip_header_checksum(),
+    .m_ip_source_ip(),
+    .m_ip_dest_ip(),
+    .m_ip_payload_axis_tdata(),
+    .m_ip_payload_axis_tvalid(rx_ip_payload_axis_tvalid),
+    .m_ip_payload_axis_tready(1'b1),
+    .m_ip_payload_axis_tlast(rx_ip_payload_axis_tlast),
+    .m_ip_payload_axis_tuser(),
+    .s_udp_hdr_valid(tx_udp_hdr_valid),
+    .s_udp_hdr_ready(tx_udp_hdr_ready),
+    .s_udp_ip_dscp(tx_udp_ip_dscp),
+    .s_udp_ip_ecn(tx_udp_ip_ecn),
+    .s_udp_ip_ttl(tx_udp_ip_ttl),
+    .s_udp_ip_source_ip(tx_udp_ip_source_ip),
+    .s_udp_ip_dest_ip(tx_udp_ip_dest_ip),
+    .s_udp_source_port(tx_udp_source_port),
+    .s_udp_dest_port(tx_udp_dest_port),
+    .s_udp_length(tx_udp_length),
+    .s_udp_checksum(tx_udp_checksum),
+    .s_udp_payload_axis_tdata(tx_udp_payload_axis_tdata),
+    .s_udp_payload_axis_tvalid(tx_udp_payload_axis_tvalid),
+    .s_udp_payload_axis_tready(tx_udp_payload_axis_tready),
+    .s_udp_payload_axis_tlast(tx_udp_payload_axis_tlast),
+    .s_udp_payload_axis_tuser(tx_udp_payload_axis_tuser),
+    .m_udp_hdr_valid(rx_udp_hdr_valid),
+    .m_udp_hdr_ready(rx_udp_hdr_ready),
+    .m_udp_eth_dest_mac(),
+    .m_udp_eth_src_mac(),
+    .m_udp_eth_type(),
+    .m_udp_ip_version(),
+    .m_udp_ip_ihl(),
+    .m_udp_ip_dscp(),
+    .m_udp_ip_ecn(),
+    .m_udp_ip_length(),
+    .m_udp_ip_identification(),
+    .m_udp_ip_flags(),
+    .m_udp_ip_fragment_offset(),
+    .m_udp_ip_ttl(),
+    .m_udp_ip_protocol(),
+    .m_udp_ip_header_checksum(),
+    .m_udp_ip_source_ip(rx_udp_ip_source_ip),
+    .m_udp_ip_dest_ip(),
+    .m_udp_source_port(rx_udp_source_port),
+    .m_udp_dest_port(rx_udp_dest_port),
+    .m_udp_length(rx_udp_length),
+    .m_udp_checksum(),
+    .m_udp_payload_axis_tdata(rx_udp_payload_axis_tdata),
+    .m_udp_payload_axis_tvalid(rx_udp_payload_axis_tvalid),
+    .m_udp_payload_axis_tready(rx_udp_payload_axis_tready),
+    .m_udp_payload_axis_tlast(rx_udp_payload_axis_tlast),
+    .m_udp_payload_axis_tuser(rx_udp_payload_axis_tuser),
+    .ip_rx_busy(),
+    .ip_tx_busy(),
+    .udp_rx_busy(),
+    .udp_tx_busy(),
+    .ip_rx_error_header_early_termination(),
+    .ip_rx_error_payload_early_termination(),
+    .ip_rx_error_invalid_header(),
+    .ip_rx_error_invalid_checksum(),
+    .ip_tx_error_payload_early_termination(),
+    .ip_tx_error_arp_failed(),
+    .udp_rx_error_header_early_termination(),
+    .udp_rx_error_payload_early_termination(),
+    .udp_tx_error_payload_early_termination(),
+    .local_mac(LOCAL_MAC),
+    .local_ip(LOCAL_IP),
+    .gateway_ip(GATEWAY_IP),
+    .subnet_mask(SUBNET_MASK),
+    .clear_arp_cache(1'b0)
+);
+
+udp_echo #(
+    .PORT(UDP_PORT),
+    .FIFO_DEPTH(8192)
+)
+udp_echo_inst (
+    .clk(clk),
+    .rst(rst),
+    .local_ip(LOCAL_IP),
+    .s_udp_hdr_valid(rx_udp_hdr_valid),
+    .s_udp_hdr_ready(rx_udp_hdr_ready),
+    .s_udp_ip_source_ip(rx_udp_ip_source_ip),
+    .s_udp_source_port(rx_udp_source_port),
+    .s_udp_dest_port(rx_udp_dest_port),
+    .s_udp_length(rx_udp_length),
+    .s_udp_payload_axis_tdata(rx_udp_payload_axis_tdata),
+    .s_udp_payload_axis_tvalid(rx_udp_payload_axis_tvalid),
+    .s_udp_payload_axis_tready(rx_udp_payload_axis_tready),
+    .s_udp_payload_axis_tlast(rx_udp_payload_axis_tlast),
+    .s_udp_payload_axis_tuser(rx_udp_payload_axis_tuser),
+    .m_udp_hdr_valid(tx_udp_hdr_valid),
+    .m_udp_hdr_ready(tx_udp_hdr_ready),
+    .m_udp_ip_dscp(tx_udp_ip_dscp),
+    .m_udp_ip_ecn(tx_udp_ip_ecn),
+    .m_udp_ip_ttl(tx_udp_ip_ttl),
+    .m_udp_ip_source_ip(tx_udp_ip_source_ip),
+    .m_udp_ip_dest_ip(tx_udp_ip_dest_ip),
+    .m_udp_source_port(tx_udp_source_port),
+    .m_udp_dest_port(tx_udp_dest_port),
+    .m_udp_length(tx_udp_length),
+    .m_udp_checksum(tx_udp_checksum),
+    .m_udp_payload_axis_tdata(tx_udp_payload_axis_tdata),
+    .m_udp_payload_axis_tvalid(tx_udp_payload_axis_tvalid),
+    .m_udp_payload_axis_tready(tx_udp_payload_axis_tready),
+    .m_udp_payload_axis_tlast(tx_udp_payload_axis_tlast),
+    .m_udp_payload_axis_tuser(tx_udp_payload_axis_tuser)
+);
+
+endmodule
+
+`resetall
+
+@@ mutant Every reply goes to port 1234, whatever port its datagram came from
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+/*
+ * The core of the board's design: one RGMII port, the MAC with its FIFOs, the Ethernet layer,
+ * the UDP/IPv4 stack with ARP, and the echo on UDP port 1234. It answers ARP for LOCAL_IP and
+ * sends every datagram to that port back to its sender. As example/KC705/fpga_rgmii/rtl/
+ * fpga_core.v in verilog-ethernet, with the addresses as parameters and no buttons or UART.
+ */
+module fpga_core #(
+    parameter TARGET = "GENERIC",
+    parameter [47:0] LOCAL_MAC = 48'h02_00_00_00_00_00,
+    parameter [31:0] LOCAL_IP = {8'd192, 8'd168, 8'd1, 8'd128},
+    parameter [31:0] GATEWAY_IP = {8'd192, 8'd168, 8'd1, 8'd1},
+    parameter [31:0] SUBNET_MASK = {8'd255, 8'd255, 8'd255, 8'd0},
+    parameter UDP_PORT = 1234
+) (
+    // 125 MHz, and the same clock 90 degrees later; synchronous reset
+    input  wire       clk,
+    input  wire       clk90,
+    input  wire       rst,
+
+    // the first byte of the last reply
+    output wire [7:0] led,
+
+    // Ethernet: 1000BASE-T over RGMII
+    input  wire       phy_rx_clk,
+    input  wire [3:0] phy_rxd,
+    input  wire       phy_rx_ctl,
+    output wire       phy_tx_clk,
+    output wire [3:0] phy_txd,
+    output wire       phy_tx_ctl,
+    output wire       phy_reset_n
+);
+
+// frames between the MAC and the Ethernet layer
+wire [7:0] rx_axis_tdata, tx_axis_tdata;
+wire rx_axis_tvalid, rx_axis_tready, rx_axis_tlast, rx_axis_tuser;
+wire tx_axis_tvalid, tx_axis_tready, tx_axis_tlast, tx_axis_tuser;
+
+// Ethernet headers and payloads between the Ethernet layer and the stack
+wire rx_eth_hdr_valid, rx_eth_hdr_ready, tx_eth_hdr_valid, tx_eth_hdr_ready;
+wire [47:0] rx_eth_dest_mac, rx_eth_src_mac, tx_eth_dest_mac, tx_eth_src_mac;
+wire [15:0] rx_eth_type, tx_eth_type;
+wire [7:0] rx_eth_payload_axis_tdata, tx_eth_payload_axis_tdata;
+wire rx_eth_payload_axis_tvalid, rx_eth_payload_axis_tready, rx_eth_payload_axis_tlast, rx_eth_payload_axis_tuser;
+wire tx_eth_payload_axis_tvalid, tx_eth_payload_axis_tready, tx_eth_payload_axis_tlast, tx_eth_payload_axis_tuser;
+
+// IPv4 packets other than UDP: taken and dropped; none is sent
+wire rx_ip_payload_axis_tvalid, rx_ip_payload_axis_tlast;
+
+// UDP datagrams between the stack and the echo
+wire rx_udp_hdr_valid, rx_udp_hdr_ready, tx_udp_hdr_valid, tx_udp_hdr_ready;
+wire [31:0] rx_udp_ip_source_ip;
+wire [15:0] rx_udp_source_port, rx_udp_dest_port, rx_udp_length;
+wire [5:0] tx_udp_ip_dscp;
+wire [1:0] tx_udp_ip_ecn;
+wire [7:0] tx_udp_ip_ttl;
+wire [31:0] tx_udp_ip_source_ip, tx_udp_ip_dest_ip;
+wire [15:0] tx_udp_source_port, tx_udp_dest_port, tx_udp_length, tx_udp_checksum;
+wire [7:0] rx_udp_payload_axis_tdata, tx_udp_payload_axis_tdata;
+wire rx_udp_payload_axis_tvalid, rx_udp_payload_axis_tready, rx_udp_payload_axis_tlast, rx_udp_payload_axis_tuser;
+wire tx_udp_payload_axis_tvalid, tx_udp_payload_axis_tready, tx_udp_payload_axis_tlast, tx_udp_payload_axis_tuser;
+
+assign phy_reset_n = !rst;
+
+// the first payload byte of each reply, held on the LEDs
+reg [7:0] led_reg = 8'd0;
+reg in_reply_reg = 1'b0;
+
+assign led = led_reg;
+
+always @(posedge clk) begin
+    if (tx_udp_payload_axis_tvalid && tx_udp_payload_axis_tready) begin
+        if (!in_reply_reg) begin
+            led_reg <= tx_udp_payload_axis_tdata;
+        end
+        in_reply_reg <= !tx_udp_payload_axis_tlast;
+    end
+
+    if (rst) begin
+        led_reg <= 8'd0;
+        in_reply_reg <= 1'b0;
+    end
+end
+
+eth_mac_1g_rgmii_fifo #(
+    .TARGET(TARGET),
+    .USE_CLK90("TRUE"),
+    .ENABLE_PADDING(1),
+    .MIN_FRAME_LENGTH(64),
+    .TX_FIFO_DEPTH(4096),
+    .TX_FRAME_FIFO(1),
+    .RX_FIFO_DEPTH(4096),
+    .RX_FRAME_FIFO(1)
+)
+eth_mac_inst (
+    .gtx_clk(clk),
+    .gtx_clk90(clk90),
+    .gtx_rst(rst),
+    .logic_clk(clk),
+    .logic_rst(rst),
+    .tx_axis_tdata(tx_axis_tdata),
+    .tx_axis_tvalid(tx_axis_tvalid),
+    .tx_axis_tready(tx_axis_tready),
+    .tx_axis_tlast(tx_axis_tlast),
+    .tx_axis_tuser(tx_axis_tuser),
+    .rx_axis_tdata(rx_axis_tdata),
+    .rx_axis_tvalid(rx_axis_tvalid),
+    .rx_axis_tready(rx_axis_tready),
+    .rx_axis_tlast(rx_axis_tlast),
+    .rx_axis_tuser(rx_axis_tuser),
+    .rgmii_rx_clk(phy_rx_clk),
+    .rgmii_rxd(phy_rxd),
+    .rgmii_rx_ctl(phy_rx_ctl),
+    .rgmii_tx_clk(phy_tx_clk),
+    .rgmii_txd(phy_txd),
+    .rgmii_tx_ctl(phy_tx_ctl),
+    .tx_error_underflow(),
+    .tx_fifo_overflow(),
+    .tx_fifo_bad_frame(),
+    .tx_fifo_good_frame(),
+    .rx_error_bad_frame(),
+    .rx_error_bad_fcs(),
+    .rx_fifo_overflow(),
+    .rx_fifo_bad_frame(),
+    .rx_fifo_good_frame(),
+    .speed(),
+    .cfg_ifg(8'd12),
+    .cfg_tx_enable(1'b1),
+    .cfg_rx_enable(1'b1)
+);
+
+eth_axis_rx
+eth_axis_rx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_axis_tdata(rx_axis_tdata),
+    .s_axis_tvalid(rx_axis_tvalid),
+    .s_axis_tready(rx_axis_tready),
+    .s_axis_tlast(rx_axis_tlast),
+    .s_axis_tuser(rx_axis_tuser),
+    .m_eth_hdr_valid(rx_eth_hdr_valid),
+    .m_eth_hdr_ready(rx_eth_hdr_ready),
+    .m_eth_dest_mac(rx_eth_dest_mac),
+    .m_eth_src_mac(rx_eth_src_mac),
+    .m_eth_type(rx_eth_type),
+    .m_eth_payload_axis_tdata(rx_eth_payload_axis_tdata),
+    .m_eth_payload_axis_tvalid(rx_eth_payload_axis_tvalid),
+    .m_eth_payload_axis_tready(rx_eth_payload_axis_tready),
+    .m_eth_payload_axis_tlast(rx_eth_payload_axis_tlast),
+    .m_eth_payload_axis_tuser(rx_eth_payload_axis_tuser),
+    .busy(),
+    .error_header_early_termination()
+);
+
+eth_axis_tx
+eth_axis_tx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_eth_hdr_valid(tx_eth_hdr_valid),
+    .s_eth_hdr_ready(tx_eth_hdr_ready),
+    .s_eth_dest_mac(tx_eth_dest_mac),
+    .s_eth_src_mac(tx_eth_src_mac),
+    .s_eth_type(tx_eth_type),
+    .s_eth_payload_axis_tdata(tx_eth_payload_axis_tdata),
+    .s_eth_payload_axis_tvalid(tx_eth_payload_axis_tvalid),
+    .s_eth_payload_axis_tready(tx_eth_payload_axis_tready),
+    .s_eth_payload_axis_tlast(tx_eth_payload_axis_tlast),
+    .s_eth_payload_axis_tuser(tx_eth_payload_axis_tuser),
+    .m_axis_tdata(tx_axis_tdata),
+    .m_axis_tvalid(tx_axis_tvalid),
+    .m_axis_tready(tx_axis_tready),
+    .m_axis_tlast(tx_axis_tlast),
+    .m_axis_tuser(tx_axis_tuser),
+    .busy()
+);
+
+udp_complete
+udp_complete_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_eth_hdr_valid(rx_eth_hdr_valid),
+    .s_eth_hdr_ready(rx_eth_hdr_ready),
+    .s_eth_dest_mac(rx_eth_dest_mac),
+    .s_eth_src_mac(rx_eth_src_mac),
+    .s_eth_type(rx_eth_type),
+    .s_eth_payload_axis_tdata(rx_eth_payload_axis_tdata),
+    .s_eth_payload_axis_tvalid(rx_eth_payload_axis_tvalid),
+    .s_eth_payload_axis_tready(rx_eth_payload_axis_tready),
+    .s_eth_payload_axis_tlast(rx_eth_payload_axis_tlast),
+    .s_eth_payload_axis_tuser(rx_eth_payload_axis_tuser),
+    .m_eth_hdr_valid(tx_eth_hdr_valid),
+    .m_eth_hdr_ready(tx_eth_hdr_ready),
+    .m_eth_dest_mac(tx_eth_dest_mac),
+    .m_eth_src_mac(tx_eth_src_mac),
+    .m_eth_type(tx_eth_type),
+    .m_eth_payload_axis_tdata(tx_eth_payload_axis_tdata),
+    .m_eth_payload_axis_tvalid(tx_eth_payload_axis_tvalid),
+    .m_eth_payload_axis_tready(tx_eth_payload_axis_tready),
+    .m_eth_payload_axis_tlast(tx_eth_payload_axis_tlast),
+    .m_eth_payload_axis_tuser(tx_eth_payload_axis_tuser),
+    // no IPv4 packet is sent except UDP
+    .s_ip_hdr_valid(1'b0),
+    .s_ip_hdr_ready(),
+    .s_ip_dscp(6'd0),
+    .s_ip_ecn(2'd0),
+    .s_ip_length(16'd0),
+    .s_ip_ttl(8'd0),
+    .s_ip_protocol(8'd0),
+    .s_ip_source_ip(32'd0),
+    .s_ip_dest_ip(32'd0),
+    .s_ip_payload_axis_tdata(8'd0),
+    .s_ip_payload_axis_tvalid(1'b0),
+    .s_ip_payload_axis_tready(),
+    .s_ip_payload_axis_tlast(1'b0),
+    .s_ip_payload_axis_tuser(1'b0),
+    // IPv4 packets other than UDP are taken and dropped
+    .m_ip_hdr_valid(),
+    .m_ip_hdr_ready(1'b1),
+    .m_ip_eth_dest_mac(),
+    .m_ip_eth_src_mac(),
+    .m_ip_eth_type(),
+    .m_ip_version(),
+    .m_ip_ihl(),
+    .m_ip_dscp(),
+    .m_ip_ecn(),
+    .m_ip_length(),
+    .m_ip_identification(),
+    .m_ip_flags(),
+    .m_ip_fragment_offset(),
+    .m_ip_ttl(),
+    .m_ip_protocol(),
+    .m_ip_header_checksum(),
+    .m_ip_source_ip(),
+    .m_ip_dest_ip(),
+    .m_ip_payload_axis_tdata(),
+    .m_ip_payload_axis_tvalid(rx_ip_payload_axis_tvalid),
+    .m_ip_payload_axis_tready(1'b1),
+    .m_ip_payload_axis_tlast(rx_ip_payload_axis_tlast),
+    .m_ip_payload_axis_tuser(),
+    .s_udp_hdr_valid(tx_udp_hdr_valid),
+    .s_udp_hdr_ready(tx_udp_hdr_ready),
+    .s_udp_ip_dscp(tx_udp_ip_dscp),
+    .s_udp_ip_ecn(tx_udp_ip_ecn),
+    .s_udp_ip_ttl(tx_udp_ip_ttl),
+    .s_udp_ip_source_ip(tx_udp_ip_source_ip),
+    .s_udp_ip_dest_ip(tx_udp_ip_dest_ip),
+    .s_udp_source_port(tx_udp_source_port),
+    .s_udp_dest_port(tx_udp_dest_port),
+    .s_udp_length(tx_udp_length),
+    .s_udp_checksum(tx_udp_checksum),
+    .s_udp_payload_axis_tdata(tx_udp_payload_axis_tdata),
+    .s_udp_payload_axis_tvalid(tx_udp_payload_axis_tvalid),
+    .s_udp_payload_axis_tready(tx_udp_payload_axis_tready),
+    .s_udp_payload_axis_tlast(tx_udp_payload_axis_tlast),
+    .s_udp_payload_axis_tuser(tx_udp_payload_axis_tuser),
+    .m_udp_hdr_valid(rx_udp_hdr_valid),
+    .m_udp_hdr_ready(rx_udp_hdr_ready),
+    .m_udp_eth_dest_mac(),
+    .m_udp_eth_src_mac(),
+    .m_udp_eth_type(),
+    .m_udp_ip_version(),
+    .m_udp_ip_ihl(),
+    .m_udp_ip_dscp(),
+    .m_udp_ip_ecn(),
+    .m_udp_ip_length(),
+    .m_udp_ip_identification(),
+    .m_udp_ip_flags(),
+    .m_udp_ip_fragment_offset(),
+    .m_udp_ip_ttl(),
+    .m_udp_ip_protocol(),
+    .m_udp_ip_header_checksum(),
+    .m_udp_ip_source_ip(rx_udp_ip_source_ip),
+    .m_udp_ip_dest_ip(),
+    .m_udp_source_port(rx_udp_source_port),
+    .m_udp_dest_port(rx_udp_dest_port),
+    .m_udp_length(rx_udp_length),
+    .m_udp_checksum(),
+    .m_udp_payload_axis_tdata(rx_udp_payload_axis_tdata),
+    .m_udp_payload_axis_tvalid(rx_udp_payload_axis_tvalid),
+    .m_udp_payload_axis_tready(rx_udp_payload_axis_tready),
+    .m_udp_payload_axis_tlast(rx_udp_payload_axis_tlast),
+    .m_udp_payload_axis_tuser(rx_udp_payload_axis_tuser),
+    .ip_rx_busy(),
+    .ip_tx_busy(),
+    .udp_rx_busy(),
+    .udp_tx_busy(),
+    .ip_rx_error_header_early_termination(),
+    .ip_rx_error_payload_early_termination(),
+    .ip_rx_error_invalid_header(),
+    .ip_rx_error_invalid_checksum(),
+    .ip_tx_error_payload_early_termination(),
+    .ip_tx_error_arp_failed(),
+    .udp_rx_error_header_early_termination(),
+    .udp_rx_error_payload_early_termination(),
+    .udp_tx_error_payload_early_termination(),
+    .local_mac(LOCAL_MAC),
+    .local_ip(LOCAL_IP),
+    .gateway_ip(GATEWAY_IP),
+    .subnet_mask(SUBNET_MASK),
+    .clear_arp_cache(1'b0)
+);
+
+udp_echo_to_port #(
+    .PORT(UDP_PORT),
+    .FIFO_DEPTH(8192)
+)
+udp_echo_inst (
+    .clk(clk),
+    .rst(rst),
+    .local_ip(LOCAL_IP),
+    .s_udp_hdr_valid(rx_udp_hdr_valid),
+    .s_udp_hdr_ready(rx_udp_hdr_ready),
+    .s_udp_ip_source_ip(rx_udp_ip_source_ip),
+    .s_udp_source_port(rx_udp_source_port),
+    .s_udp_dest_port(rx_udp_dest_port),
+    .s_udp_length(rx_udp_length),
+    .s_udp_payload_axis_tdata(rx_udp_payload_axis_tdata),
+    .s_udp_payload_axis_tvalid(rx_udp_payload_axis_tvalid),
+    .s_udp_payload_axis_tready(rx_udp_payload_axis_tready),
+    .s_udp_payload_axis_tlast(rx_udp_payload_axis_tlast),
+    .s_udp_payload_axis_tuser(rx_udp_payload_axis_tuser),
+    .m_udp_hdr_valid(tx_udp_hdr_valid),
+    .m_udp_hdr_ready(tx_udp_hdr_ready),
+    .m_udp_ip_dscp(tx_udp_ip_dscp),
+    .m_udp_ip_ecn(tx_udp_ip_ecn),
+    .m_udp_ip_ttl(tx_udp_ip_ttl),
+    .m_udp_ip_source_ip(tx_udp_ip_source_ip),
+    .m_udp_ip_dest_ip(tx_udp_ip_dest_ip),
+    .m_udp_source_port(tx_udp_source_port),
+    .m_udp_dest_port(tx_udp_dest_port),
+    .m_udp_length(tx_udp_length),
+    .m_udp_checksum(tx_udp_checksum),
+    .m_udp_payload_axis_tdata(tx_udp_payload_axis_tdata),
+    .m_udp_payload_axis_tvalid(tx_udp_payload_axis_tvalid),
+    .m_udp_payload_axis_tready(tx_udp_payload_axis_tready),
+    .m_udp_payload_axis_tlast(tx_udp_payload_axis_tlast),
+    .m_udp_payload_axis_tuser(tx_udp_payload_axis_tuser)
+);
+
+endmodule
+
+`resetall
+
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+/*
+ * UDP echo: every datagram to PORT goes back to where it came from, from the same port, with the
+ * same payload; datagrams to any other port are taken and dropped. The payload waits in a FIFO
+ * while udp_complete builds the reply's header. The logic of fpga_core.v in verilog-ethernet's
+ * examples (example/KC705/fpga_rgmii/rtl), as a module of its own.
+ */
+module udp_echo_to_port #(
+    parameter PORT = 1234,
+    parameter FIFO_DEPTH = 8192
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    // our own address: the source of every reply
+    input  wire [31:0] local_ip,
+
+    // datagrams in, from udp_complete's m_udp_* outputs
+    input  wire        s_udp_hdr_valid,
+    output wire        s_udp_hdr_ready,
+    input  wire [31:0] s_udp_ip_source_ip,
+    input  wire [15:0] s_udp_source_port,
+    input  wire [15:0] s_udp_dest_port,
+    input  wire [15:0] s_udp_length,
+    input  wire [7:0]  s_udp_payload_axis_tdata,
+    input  wire        s_udp_payload_axis_tvalid,
+    output wire        s_udp_payload_axis_tready,
+    input  wire        s_udp_payload_axis_tlast,
+    input  wire        s_udp_payload_axis_tuser,
+
+    // replies out, to udp_complete's s_udp_* inputs
+    output wire        m_udp_hdr_valid,
+    input  wire        m_udp_hdr_ready,
+    output wire [5:0]  m_udp_ip_dscp,
+    output wire [1:0]  m_udp_ip_ecn,
+    output wire [7:0]  m_udp_ip_ttl,
+    output wire [31:0] m_udp_ip_source_ip,
+    output wire [31:0] m_udp_ip_dest_ip,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum,
+    output wire [7:0]  m_udp_payload_axis_tdata,
+    output wire        m_udp_payload_axis_tvalid,
+    input  wire        m_udp_payload_axis_tready,
+    output wire        m_udp_payload_axis_tlast,
+    output wire        m_udp_payload_axis_tuser
+);
+
+// the header decides, while it is up
+wire match_cond = s_udp_dest_port == PORT;
+wire no_match = !match_cond;
+
+// the payload keeps the choice made at its first byte until its last byte has gone
+reg match_cond_reg = 1'b0, match_cond_next;
+reg no_match_reg = 1'b0, no_match_next;
+
+wire fifo_tready;
+
+// the reply: back to the sender, ports swapped, same length; udp_complete fills in the checksum
+assign m_udp_hdr_valid = s_udp_hdr_valid && match_cond;
+assign s_udp_hdr_ready = (m_udp_hdr_ready && match_cond) || no_match;
+assign m_udp_ip_dscp = 6'd0;
+assign m_udp_ip_ecn = 2'd0;
+assign m_udp_ip_ttl = 8'd64;
+assign m_udp_ip_source_ip = local_ip;
+assign m_udp_ip_dest_ip = s_udp_ip_source_ip;
+assign m_udp_source_port = s_udp_dest_port;
+assign m_udp_dest_port = PORT;
+assign m_udp_length = s_udp_length;
+assign m_udp_checksum = 16'd0;
+
+// a matching payload goes into the FIFO; any other is taken and dropped
+assign s_udp_payload_axis_tready = (fifo_tready && match_cond_reg) || no_match_reg;
+
+always @* begin
+    match_cond_next = match_cond_reg;
+    no_match_next = no_match_reg;
+
+    if (s_udp_payload_axis_tvalid) begin
+        if ((!match_cond_reg && !no_match_reg) ||
+            (s_udp_payload_axis_tready && s_udp_payload_axis_tlast)) begin
+            match_cond_next = match_cond;
+            no_match_next = no_match;
+        end
+    end else begin
+        match_cond_next = 1'b0;
+        no_match_next = 1'b0;
+    end
+end
+
+always @(posedge clk) begin
+    match_cond_reg <= match_cond_next;
+    no_match_reg <= no_match_next;
+
+    if (rst) begin
+        match_cond_reg <= 1'b0;
+        no_match_reg <= 1'b0;
+    end
+end
+
+axis_fifo #(
+    .DEPTH(FIFO_DEPTH)
+)
+udp_payload_fifo (
+    .clk(clk),
+    .rst(rst),
+    .s_axis_tdata(s_udp_payload_axis_tdata),
+    .s_axis_tvalid(s_udp_payload_axis_tvalid && match_cond_reg),
+    .s_axis_tready(fifo_tready),
+    .s_axis_tlast(s_udp_payload_axis_tlast),
+    .s_axis_tuser(s_udp_payload_axis_tuser),
+    .m_axis_tdata(m_udp_payload_axis_tdata),
+    .m_axis_tvalid(m_udp_payload_axis_tvalid),
+    .m_axis_tready(m_udp_payload_axis_tready),
+    .m_axis_tlast(m_udp_payload_axis_tlast),
+    .m_axis_tuser(m_udp_payload_axis_tuser)
+);
+
+endmodule
+
+`resetall
+
+@@ hint
+The pool, the item and the agent are given. Look at how `frame_pool::make` builds an item, and at the driver and monitor of [[09-tb-uvm-mac]]: the shape is the same, the pins are those of [[02-fpga-core]].
+
+@@ hint
+In the scoreboard, `expected` is a queue of the items that have replies; `pop_front` gives the oldest. For the testbench as a whole, check the totals in `report_phase`: no errors, nothing left in `expected`, and more than ten replies matched.
+
+@@ hint
+The monitor's loop, on the edges of `vif.tx_clk`:
+```systemverilog
+@(posedge vif.tx_clk); lo = vif.txd; en = vif.tx_ctl;
+@(negedge vif.tx_clk);
+if (en) begin
+    if (!in_frame) begin in_frame = 1; got_sfd = 0; end
+    if (!got_sfd) got_sfd = ({vif.txd, lo} == 8'hD5);
+    else q.push_back({vif.txd, lo});
+end else if (in_frame) begin
+    in_frame = 0; f = frame_item::type_id::create("f"); f.data = q; ap.write(f); q.delete();
+end
+```

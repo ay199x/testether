@@ -1,0 +1,46 @@
+{
+ "name": "mixed",
+ "order": 4,
+ "title": "Mixed sizes",
+ "about": "Datagrams of 64, 594 and 1518 bytes in the ratio 7 to 4 to 1, in random order: at 50 percent load with exponential gaps, and at 100 percent with the shortest gap. The results are split by size.",
+ "pattern": "random",
+ "sizes": [
+  [
+   64,
+   7
+  ],
+  [
+   594,
+   4
+  ],
+  [
+   1518,
+   1
+  ]
+ ],
+ "clock": {
+  "rx_ppm": -5,
+  "rx_phase_ns": 1.37
+ },
+ "seed": 1,
+ "quick": 2000,
+ "full": 100000,
+ "variants": [
+  {
+   "key": "50",
+   "label": "50 percent",
+   "pattern": "random",
+   "load": 0.5
+  },
+  {
+   "key": "100",
+   "label": "100 percent",
+   "pattern": "load",
+   "load": 1.0
+  }
+ ],
+ "why": {
+  "baseline": "Small frames wait behind big ones. The receive FIFO lets a frame out only once it is whole and then one byte a clock, the checksum generator stores each payload and the transmit FIFO each frame again, so a datagram that follows a large one waits for it at each of them; and on the way down `udp_ip_tx` sends one datagram at a time. At 50 percent the median 64-byte datagram takes 21499.1 ns against its floor of 1850.0, most of it in the transmit FIFO (12976 ns against 520 alone); no packet takes longer than a 1518-byte datagram's own 36754.1 ns. At 100 percent the line never rests, so a queue that forms never drains (the sender is only 5 ppm slower than the core): every packet in a stretch takes the same time whatever its size, and that time steps up whenever the sizes line up worse than before, from 1856.6 ns for the first datagram to 46443.3 ns near the end (median 43142.9 ns).",
+  "fast": "506.0 ns for every packet at both loads: request and reply have the same length and the core runs on the sender's clock, so each echo has left before the next one needs the transmitter. A tail would come from a reply longer than its request, or from a transmitter shared with other traffic, which Other traffic shows."
+ }
+}

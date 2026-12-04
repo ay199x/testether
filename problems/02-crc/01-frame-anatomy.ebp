@@ -1,0 +1,607 @@
+@@ meta
+title: Anatomy of an Ethernet frame
+top: frame_field
+clock: none
+source: rtl/axis_gmii_tx.v sends ETH_PRE (8'h55) seven times and ETH_SFD (8'hD5) once, pads a short frame up to MIN_FRAME_LENGTH = 64, sends the FCS low byte first (~crc_state[7:0] first), then waits cfg_ifg byte times; rtl/axis_gmii_rx.v starts a frame at ETH_SFD.
+
+@@ lesson
+## What goes on the wire
+
+Every frame your core sends is the same sequence of fields, and at 1 Gb/s a byte goes by every 8 ns. Nothing on the wire says "this is the source address": a receiver knows what each byte is only by counting from the start. So the first thing to learn about Ethernet is where each field begins and ends.
+
+| Field | Bytes | Contents |
+|---|---|---|
+| Preamble | 7 | `55` seven times |
+| Start frame delimiter (SFD) | 1 | `D5` |
+| Destination address | 6 | who the frame is for |
+| Source address | 6 | who sent it |
+| EtherType | 2 | what the payload is: `0800` IPv4, `0806` ARP |
+| Payload | 46 to 1500 | the data, padded to 46 bytes if shorter |
+| FCS | 4 | CRC-32 of destination to payload |
+| Interframe gap | 12 or more | idle, nothing sent |
+
+verilog-ethernet names the two marker bytes:
+
+```verilog
+localparam [7:0]
+    ETH_PRE = 8'h55,    // 01010101: something for the receiver to settle on
+    ETH_SFD = 8'hD5;    // 11010101: the pattern breaks, the frame starts now
+```
+
+The **preamble** is a run of alternating bits, a relic of 10 Mb/s Ethernet that let the receiver lock its clock to the signal. The **start frame delimiter** breaks the pattern in its last two bits. Everything that counts as "the frame", the 64-byte minimum and the FCS included, starts after it.
+
+## Addresses and EtherType
+
+The destination comes first, so that a receiver can decide early that a frame is not for it. Then the source, then the **EtherType**, which tells the next layer up what it is looking at. Fields of more than one byte go most significant byte first, so IPv4's `0800` is sent as `08`, then `00`.
+
+## The 64-byte minimum
+
+From destination to FCS a frame must be at least 64 bytes long: 6 + 6 + 2 + 46 + 4. A shorter payload is followed by **padding**, zero bytes up to 46. The padding is part of the frame as far as Ethernet is concerned, and the FCS covers it. The receiver cannot tell padding from data; in stage 8 the IPv4 header's length field says where the real data ends.
+
+```verilog
+// payload plus padding: never less than 46 bytes
+wire [10:0] data_len = (payload_len < 46) ? 11'd46 : payload_len;
+```
+
+The minimum comes from the original shared-cable Ethernet: a frame had to last long enough for a collision at the far end of the longest cable to come back before the sender finished.
+
+## The FCS and the gap
+
+The **frame check sequence** is a CRC-32 over destination, source, EtherType and payload with its padding. The rest of this stage builds it. Unlike every other field, it is sent least significant byte first:
+
+```verilog
+case (fcs_byte)          // which of the four FCS bytes goes out now
+    2'd0: txd = fcs[7:0];
+    2'd1: txd = fcs[15:8];
+    2'd2: txd = fcs[23:16];
+    2'd3: txd = fcs[31:24];
+endcase
+```
+
+After it the line stays idle for at least 12 byte times, the **interframe gap**.
+
+Now the arithmetic that matters for a fast design. A minimum frame occupies 7 + 1 + 64 + 12 = 84 byte times on the wire, 672 ns, so a link carries at most 1,488,095 such frames per second. A maximum frame occupies 8 + 1518 + 12 = 1538 byte times, of which 1500 are payload.
+
+## Naming the byte at index N
+
+Count bytes from the first preamble byte. The field of byte `index` follows from comparing it with the field boundaries, in order:
+
+```verilog
+always @* begin
+    if      (index < 7)  field = FIELD_PREAMBLE;
+    else if (index < 8)  field = FIELD_SFD;
+    else if (index < 14) field = FIELD_DEST;
+    else if (index < 20) field = FIELD_SRC;
+    // ... the rest depend on payload_len
+end
+```
+
+The first boundaries are constants; the later ones move with the payload length. The payload starts at byte 22.
+
+## Where it stops working: the padding
+
+Leave out the padding and use `payload_len` everywhere. For a 46-byte payload nothing changes, which is exactly why the mistake survives a quick test. Take a 10-byte payload instead. The payload is bytes 22 to 31; the padding is 32 to 67; the FCS is 68 to 71; the gap runs to 83. Without the padding the FCS would land on bytes 32 to 35, in the middle of what the receiver expects to be padding, and the frame would be 36 bytes short.
+
+> **Warning:** the minimum is 46 bytes of payload, not 64. The 64 counts everything from destination to FCS.
+
+## Why count from the preamble?
+
+Because that is when a transmitter starts sending, and the gap after the frame is measured on the same clock. A receiver usually counts from the byte after the SFD instead, since that is the first byte it keeps. Both are the same frame seen from two sides; the next problems use both.
+
+## Testing a function of the index
+
+The design has no clock and no state, so a testbench can try every index of a frame. Work out the expected field in a different way from the design, by walking through a list of field lengths:
+
+```verilog
+// expected field of byte n: walk the lengths until n falls inside one
+lens[0] = 7; lens[1] = 1; lens[2] = 6; lens[3] = 6; lens[4] = 2;
+lens[5] = len; lens[6] = (len < 46) ? 46 - len : 0; lens[7] = 4; lens[8] = 12;
+edge = 0;
+f = 0;
+while (f < 9 && n >= edge + lens[f]) begin
+    edge = edge + lens[f];
+    f = f + 1;
+end
+```
+
+Run it for the lengths at the edges: 0, 45, 46 and 47, and the largest, 1500.
+
+**The plan for your testbench.** From the shell: `index` and `payload_len`, the instance, and no clock. A task takes a length and an index, waits `#1`, and compares `field` with the walk above. Check the markers at bytes 0 to 7, the end of a 46-byte payload, the padding and FCS of a 10-byte payload and the FCS of a 1500-byte one, each worked out by hand, then every index of the lengths 0, 45, 46, 47 and 1500.
+
+## Summary
+
+- On the wire: 7 preamble bytes, the SFD, destination, source, EtherType, payload, FCS, then at least 12 idle bytes.
+- Destination to FCS is at least 64 bytes, so payloads shorter than 46 bytes are padded.
+- Multi-byte fields go most significant byte first; the FCS goes least significant byte first.
+- A minimum frame takes 84 byte times, 672 ns, on a gigabit link.
+- Test the boundary lengths 45, 46 and 47, where padding starts and stops.
+
+:::quiz
+The payload is 20 bytes. At which index does the FCS start?
+:::answer
+68: the payload starts at 22, and with padding it fills 46 bytes, 22 to 67.
+:::
+
+:::quiz
+How long does a 1518-byte frame occupy a gigabit link, preamble and gap included?
+:::answer
+1538 byte times: 8 + 1518 + 12. At 8 ns per byte that is 12.304 us.
+:::
+
+@@ task
+Build `frame_field`, which names the field that byte `index` of a frame belongs to. It is pure logic: no clock.
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `index` | input | 11 | byte number on the wire; 0 is the first preamble byte |
+| `payload_len` | input | 11 | payload bytes before padding, 0 to 1500 |
+| `field` | output | 4 | the field of byte `index` |
+
+| `field` | Name | Bytes |
+|---|---|---|
+| 0 | preamble | 7 |
+| 1 | SFD | 1 |
+| 2 | destination | 6 |
+| 3 | source | 6 |
+| 4 | EtherType | 2 |
+| 5 | payload | `payload_len` |
+| 6 | padding | `46 - payload_len` when the payload is shorter than 46, otherwise none |
+| 7 | FCS | 4 |
+| 8 | interframe gap | 12 |
+| 9 | after the gap | every index beyond it |
+
+1. The fields follow each other in the order of the table, starting at index 0, each with the length shown.
+2. `field` depends only on `index` and `payload_len`.
+
+Why this module: every block in the next three stages counts bytes this way, and this is the map they count against.
+
+## The testbench
+
+Your part of the design is only eleven lines, so the weight of this problem is on the testbench. Module `tb`. Work out the expected field a different way, from a list of field lengths, and try every index of frames whose payloads are 0, 45, 46, 47 and 1500 bytes long. The planted bugs are:
+
+- a frame with an eighth preamble byte where the SFD should be
+- a frame without padding
+- a payload one byte longer than `payload_len`
+- a frame that pads the payload to 64 bytes instead of 46
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module frame_field (
+    input  wire [10:0] index,
+    input  wire [10:0] payload_len,
+    output reg  [3:0]  field
+);
+
+localparam [3:0]
+    FIELD_PREAMBLE = 4'd0,
+    FIELD_SFD      = 4'd1,
+    FIELD_DEST     = 4'd2,
+    FIELD_SRC      = 4'd3,
+    FIELD_TYPE     = 4'd4,
+    FIELD_PAYLOAD  = 4'd5,
+    FIELD_PAD      = 4'd6,
+    FIELD_FCS      = 4'd7,
+    FIELD_GAP      = 4'd8,
+    FIELD_IDLE     = 4'd9;
+
+// Your code here: the payload length with its padding, and a chain of comparisons in an
+// always @* block.
+
+always @* begin
+    field = FIELD_IDLE;
+end
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module frame_field (
+    input  wire [10:0] index,
+    input  wire [10:0] payload_len,
+    output reg  [3:0]  field
+);
+
+localparam [3:0]
+    FIELD_PREAMBLE = 4'd0,
+    FIELD_SFD      = 4'd1,
+    FIELD_DEST     = 4'd2,
+    FIELD_SRC      = 4'd3,
+    FIELD_TYPE     = 4'd4,
+    FIELD_PAYLOAD  = 4'd5,
+    FIELD_PAD      = 4'd6,
+    FIELD_FCS      = 4'd7,
+    FIELD_GAP      = 4'd8,
+    FIELD_IDLE     = 4'd9;
+
+// payload plus padding: never less than 46 bytes
+wire [10:0] data_len = (payload_len < 46) ? 11'd46 : payload_len;
+
+always @* begin
+    if      (index < 7)                  field = FIELD_PREAMBLE;
+    else if (index < 8)                  field = FIELD_SFD;
+    else if (index < 14)                 field = FIELD_DEST;
+    else if (index < 20)                 field = FIELD_SRC;
+    else if (index < 22)                 field = FIELD_TYPE;
+    else if (index < 22 + payload_len)   field = FIELD_PAYLOAD;
+    else if (index < 22 + data_len)      field = FIELD_PAD;
+    else if (index < 26 + data_len)      field = FIELD_FCS;
+    else if (index < 38 + data_len)      field = FIELD_GAP;
+    else                                 field = FIELD_IDLE;
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg  [10:0] index = 11'd0;
+reg  [10:0] payload_len = 11'd46;
+wire [3:0]  field;
+
+integer errors = 0;
+integer i;
+
+frame_field dut (.index(index), .payload_len(payload_len), .field(field));
+
+// look up byte n of a frame with a payload of len bytes and compare
+task check;
+    input integer len;
+    input integer n;
+    input [3:0]   want;
+    begin
+        payload_len = len;
+        index = n;
+        #1;
+        if (field !== want) begin
+            $display("t=%0d ns: payload %0d bytes, byte %0d is field %0d, expected %0d", $time, len, n, field, want);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    // Story 1: the marker bytes. Bytes 0 to 6 are preamble and byte 7 is the SFD (a frame
+    // with eight preamble bytes has no SFD).
+    for (i = 0; i < 7; i = i + 1) check(46, i, 4'd0);
+    check(46, 7, 4'd1);
+    check(46, 8, 4'd2);
+
+    // Story 2: a 46-byte payload needs no padding. It ends at byte 67 and the FCS follows at
+    // once (a payload one byte too long still covers byte 68).
+    check(46, 67, 4'd5);
+    check(46, 68, 4'd7);
+    check(46, 71, 4'd7);
+    check(46, 72, 4'd8);
+    check(46, 83, 4'd8);
+    check(46, 84, 4'd9);
+
+    // Story 3: a 10-byte payload is padded to 46. Padding runs from 32 to 67 and the FCS is
+    // 68 to 71 (without padding the FCS moves to 32; padding to 64 moves it to 86).
+    check(10, 31, 4'd5);
+    check(10, 32, 4'd6);
+    check(10, 67, 4'd6);
+    check(10, 68, 4'd7);
+    check(10, 72, 4'd8);
+
+    // Story 4: the largest payload, 1500 bytes: no padding, FCS at 1522 to 1525.
+    check(1500, 1521, 4'd5);
+    check(1500, 1522, 4'd7);
+    check(1500, 1526, 4'd8);
+    check(1500, 1538, 4'd9);
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+Compute the payload length with its padding once, then compare `index` with each boundary in turn. The first five boundaries are constants: 7, 8, 14, 20 and 22. The rest are 22 plus the payload length (end of the payload), 22 plus the padded length (end of the padding), and then 4 and 12 more for the FCS and the gap. Because each `if` is only reached when the ones before it failed, each comparison only needs the upper edge of its field.
+
+`22 + payload_len` is worked out at 32 bits, the width of the constant, so it cannot overflow 11 bits.
+
+The model testbench checks the bytes on both sides of each boundary:
+
+- **Story 1, the marker bytes,** catches a frame with eight preamble bytes: byte 7 is not the SFD.
+- **Story 2, a 46-byte payload,** catches a payload one byte too long: byte 68 is still payload.
+- **Story 3, a 10-byte payload,** catches a frame without padding (the FCS starts at 32) and a frame padded to 64 bytes (the padding runs on past 67).
+- **Story 4, the largest payload,** checks the far end of the counting.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg  [10:0] index = 11'd0;
+reg  [10:0] payload_len = 11'd0;
+wire [3:0]  field;
+
+frame_field dut (.index(index), .payload_len(payload_len), .field(field));
+
+integer errors = 0;
+integer checks = 0;
+integer i, k, len, last;
+integer seed = 201;
+integer lens [0:8];
+integer edge_at, f;
+reg [3:0] expected;
+
+// model: walk a list of field lengths until byte n falls inside one
+task expect_field;
+    input integer plen;
+    input integer n;
+    begin
+        lens[0] = 7; lens[1] = 1; lens[2] = 6; lens[3] = 6; lens[4] = 2;
+        lens[5] = plen;
+        lens[6] = (plen < 46) ? 46 - plen : 0;
+        lens[7] = 4;
+        lens[8] = 12;
+        edge_at = 0;
+        f = 0;
+        while (f < 9 && n >= edge_at + lens[f]) begin
+            edge_at = edge_at + lens[f];
+            f = f + 1;
+        end
+        expected = f;
+    end
+endtask
+
+task check;
+    input integer plen;
+    input integer n;
+    begin
+        payload_len = plen;
+        index = n;
+        expect_field(plen, n);
+        #1;
+        checks = checks + 1;
+        if (field !== expected) begin
+            if (errors < 6)
+                $display("t=%0d ns: payload %0d bytes, byte %0d is field %0d, expected %0d",
+                         $time, plen, n, field, expected);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    // directed: every index of frames at the interesting lengths, and a little beyond
+    for (k = 0; k < 10; k = k + 1) begin
+        case (k)
+            0: len = 0;
+            1: len = 1;
+            2: len = 10;
+            3: len = 45;
+            4: len = 46;
+            5: len = 47;
+            6: len = 63;
+            7: len = 64;
+            8: len = 1499;
+            default: len = 1500;
+        endcase
+        last = 8 + 14 + ((len < 46) ? 46 : len) + 4 + 12 + 3;
+        for (i = 0; i <= last; i = i + 1) check(len, i);
+    end
+
+    // the largest index the port can hold, with the largest payload
+    check(1500, 2047);
+
+    // random lengths and indices
+    for (k = 0; k < 4000; k = k + 1) begin
+        len = $unsigned($random(seed)) % 1501;
+        check(len, $unsigned($random(seed)) % (len + 64));
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches in %0d checks", errors, checks);
+    $finish;
+end
+
+endmodule
+
+@@ mutant An eighth preamble byte where the SFD should be
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module frame_field (
+    input  wire [10:0] index,
+    input  wire [10:0] payload_len,
+    output reg  [3:0]  field
+);
+
+localparam [3:0]
+    FIELD_PREAMBLE = 4'd0,
+    FIELD_SFD      = 4'd1,
+    FIELD_DEST     = 4'd2,
+    FIELD_SRC      = 4'd3,
+    FIELD_TYPE     = 4'd4,
+    FIELD_PAYLOAD  = 4'd5,
+    FIELD_PAD      = 4'd6,
+    FIELD_FCS      = 4'd7,
+    FIELD_GAP      = 4'd8,
+    FIELD_IDLE     = 4'd9;
+
+wire [10:0] data_len = (payload_len < 46) ? 11'd46 : payload_len;
+
+always @* begin
+    if      (index < 8)                  field = FIELD_PREAMBLE;
+    else if (index < 8)                  field = FIELD_SFD;
+    else if (index < 14)                 field = FIELD_DEST;
+    else if (index < 20)                 field = FIELD_SRC;
+    else if (index < 22)                 field = FIELD_TYPE;
+    else if (index < 22 + payload_len)   field = FIELD_PAYLOAD;
+    else if (index < 22 + data_len)      field = FIELD_PAD;
+    else if (index < 26 + data_len)      field = FIELD_FCS;
+    else if (index < 38 + data_len)      field = FIELD_GAP;
+    else                                 field = FIELD_IDLE;
+end
+
+endmodule
+
+`resetall
+
+@@ mutant No padding: the FCS follows a short payload at once
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module frame_field (
+    input  wire [10:0] index,
+    input  wire [10:0] payload_len,
+    output reg  [3:0]  field
+);
+
+localparam [3:0]
+    FIELD_PREAMBLE = 4'd0,
+    FIELD_SFD      = 4'd1,
+    FIELD_DEST     = 4'd2,
+    FIELD_SRC      = 4'd3,
+    FIELD_TYPE     = 4'd4,
+    FIELD_PAYLOAD  = 4'd5,
+    FIELD_PAD      = 4'd6,
+    FIELD_FCS      = 4'd7,
+    FIELD_GAP      = 4'd8,
+    FIELD_IDLE     = 4'd9;
+
+wire [10:0] data_len = payload_len;
+
+always @* begin
+    if      (index < 7)                  field = FIELD_PREAMBLE;
+    else if (index < 8)                  field = FIELD_SFD;
+    else if (index < 14)                 field = FIELD_DEST;
+    else if (index < 20)                 field = FIELD_SRC;
+    else if (index < 22)                 field = FIELD_TYPE;
+    else if (index < 22 + payload_len)   field = FIELD_PAYLOAD;
+    else if (index < 22 + data_len)      field = FIELD_PAD;
+    else if (index < 26 + data_len)      field = FIELD_FCS;
+    else if (index < 38 + data_len)      field = FIELD_GAP;
+    else                                 field = FIELD_IDLE;
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The payload is one byte longer than payload_len
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module frame_field (
+    input  wire [10:0] index,
+    input  wire [10:0] payload_len,
+    output reg  [3:0]  field
+);
+
+localparam [3:0]
+    FIELD_PREAMBLE = 4'd0,
+    FIELD_SFD      = 4'd1,
+    FIELD_DEST     = 4'd2,
+    FIELD_SRC      = 4'd3,
+    FIELD_TYPE     = 4'd4,
+    FIELD_PAYLOAD  = 4'd5,
+    FIELD_PAD      = 4'd6,
+    FIELD_FCS      = 4'd7,
+    FIELD_GAP      = 4'd8,
+    FIELD_IDLE     = 4'd9;
+
+wire [10:0] data_len = (payload_len < 46) ? 11'd46 : payload_len;
+
+always @* begin
+    if      (index < 7)                  field = FIELD_PREAMBLE;
+    else if (index < 8)                  field = FIELD_SFD;
+    else if (index < 14)                 field = FIELD_DEST;
+    else if (index < 20)                 field = FIELD_SRC;
+    else if (index < 22)                 field = FIELD_TYPE;
+    else if (index <= 22 + payload_len)  field = FIELD_PAYLOAD;
+    else if (index < 22 + data_len)      field = FIELD_PAD;
+    else if (index < 26 + data_len)      field = FIELD_FCS;
+    else if (index < 38 + data_len)      field = FIELD_GAP;
+    else                                 field = FIELD_IDLE;
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Pads the payload to 64 bytes instead of 46
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module frame_field (
+    input  wire [10:0] index,
+    input  wire [10:0] payload_len,
+    output reg  [3:0]  field
+);
+
+localparam [3:0]
+    FIELD_PREAMBLE = 4'd0,
+    FIELD_SFD      = 4'd1,
+    FIELD_DEST     = 4'd2,
+    FIELD_SRC      = 4'd3,
+    FIELD_TYPE     = 4'd4,
+    FIELD_PAYLOAD  = 4'd5,
+    FIELD_PAD      = 4'd6,
+    FIELD_FCS      = 4'd7,
+    FIELD_GAP      = 4'd8,
+    FIELD_IDLE     = 4'd9;
+
+wire [10:0] data_len = (payload_len < 64) ? 11'd64 : payload_len;
+
+always @* begin
+    if      (index < 7)                  field = FIELD_PREAMBLE;
+    else if (index < 8)                  field = FIELD_SFD;
+    else if (index < 14)                 field = FIELD_DEST;
+    else if (index < 20)                 field = FIELD_SRC;
+    else if (index < 22)                 field = FIELD_TYPE;
+    else if (index < 22 + payload_len)   field = FIELD_PAYLOAD;
+    else if (index < 22 + data_len)      field = FIELD_PAD;
+    else if (index < 26 + data_len)      field = FIELD_FCS;
+    else if (index < 38 + data_len)      field = FIELD_GAP;
+    else                                 field = FIELD_IDLE;
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+Work out the payload length with its padding first. Then one `if ... else if` chain, comparing `index` with the end of each field in turn.
+
+@@ hint
+The payload starts at 22. It ends at `22 + payload_len`, the padding at `22 + data_len`, the FCS 4 bytes later and the gap 12 after that. For the testbench: build the expected field from a list of field lengths rather than from the same comparisons, and test every index for payloads of 0, 45, 46, 47 and 1500 bytes.
+
+@@ hint
+```verilog
+wire [10:0] data_len = (payload_len < 46) ? 11'd46 : payload_len;
+
+else if (index < 22 + payload_len) field = FIELD_PAYLOAD;
+else if (index < 22 + data_len)    field = FIELD_PAD;
+else if (index < 26 + data_len)    field = FIELD_FCS;
+```

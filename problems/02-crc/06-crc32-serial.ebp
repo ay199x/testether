@@ -1,0 +1,577 @@
+@@ meta
+title: Ethernet's CRC-32, one bit at a time
+top: crc32_serial
+clock: clk
+source: rtl/lfsr.v lists Ethernet's CRC as "CRC32, Galois, bit-reverse, 32, 32'h04c11db7, 32'hffffffff, Ethernet FCS; invert final output"; rtl/axis_gmii_tx.v starts crc_state at 32'hFFFFFFFF for every frame and sends ~crc_state.
+
+@@ lesson
+## The Ethernet generator
+
+The FCS is the 3-bit register of the last problem grown to 32 bits, with Ethernet's generator:
+
+```verilog
+// x^32 + x^26 + x^23 + x^22 + x^16 + x^12 + x^11 + x^10 + x^8 + x^7 + x^5 + x^4 + x^2 + x + 1
+localparam [31:0] POLY     = 32'h04C11DB7;   // the terms below x^32, as written
+localparam [31:0] POLY_REV = 32'hEDB88320;   // the same bits in reverse order
+```
+
+As with `1011`, the top term is left out: it is the bit shifting out of the register. Three twists turn the plain division into Ethernet's CRC, and each one is there for a reason.
+
+## Twist one: start from all ones
+
+A register that starts at zero stays at zero while zero bits go in. A frame that gained or lost leading zero bytes on the way would keep the same remainder, and the receiver would not notice. So the register starts at `FFFFFFFF` for every frame, and leading zeros change it like any other bit.
+
+## Twist two: the bits in the order of the cable
+
+Ethernet sends each byte least significant bit first, and the CRC is worked out in the same order the bits travel. You could reverse every byte before the register, but there is a neater way: mirror the register itself. Shift right instead of left, so that the bit leaving is bit 0, and reverse the polynomial's bits to match. Then the bits can go in exactly as they come off the cable:
+
+```verilog
+feedback = state_reg[0] ^ data_in;
+state_next = {1'b0, state_reg[31:1]} ^ (feedback ? POLY_REV : 32'h0);
+```
+
+This is still the Galois register, seen in a mirror. `lfsr.v` calls it `REVERSE`.
+
+## Twist three: invert at the end
+
+The FCS sent is the register inverted, `~state_reg`. It guards the end of the frame the way the all-ones start guards the beginning. Without it, the receiver's register would end every correct frame at zero, and extra zero bytes after the FCS would leave it there unnoticed. With it, a correct frame ends at a fixed value that is not zero, which the last problem of this stage uses, and anything appended changes it. It also means the CRC of no bits at all comes out as `00000000`: all ones, inverted.
+
+## The check value
+
+Every published CRC comes with a **check value**: the CRC of the nine ASCII bytes `"123456789"`. For Ethernet's CRC-32 it is `CBF43926`. It is the first thing to test, because a mistake in any of the three twists, or in the polynomial, changes it:
+
+```verilog
+for (b = 0; b < 9; b = b + 1)
+    for (k = 0; k < 8; k = k + 1)
+        send_bit(msg[b][k]);        // bit 0 of each byte first, as on the cable
+```
+
+## Where it stops working: half a mirror
+
+Converting the left-shifting register to the mirrored one means changing three things together: the shift, the bit that feeds back, and the polynomial. Change only two and the register still runs, giving a confident wrong answer:
+
+```verilog
+feedback = state_reg[31] ^ data_in;      // still the top bit of the unmirrored register
+state_next = {1'b0, state_reg[31:1]} ^ (feedback ? POLY_REV : 32'h0);
+```
+
+For `"123456789"` this does not give `CBF43926`, and the check value catches it at once. Shifting right with `04C11DB7` as written fails the same way.
+
+> **Rule:** check every CRC against its published check value before anything else. One known answer catches nearly every mistake in the polynomial, the bit order, the start value and the final inversion.
+
+## The reset that starts each frame
+
+Each frame's FCS covers only that frame, so the register must go back to `FFFFFFFF` before the next frame starts:
+
+```verilog
+always @(posedge clk) begin
+    state_reg <= state_next;
+    if (rst) state_reg <= 32'hFFFFFFFF;
+end
+```
+
+A testbench that checks a single frame after power-up cannot see a reset that does nothing. Send two frames with a reset between them, and compare the second with its CRC computed alone.
+
+## Why mirror the register instead of reversing the bytes?
+
+In hardware, reversing a byte costs nothing: it is only wiring. But the bits of a serial link arrive one at a time, in cable order, and the mirrored register takes them as they come. The byte-wide version in the next problem keeps the mirror, and so does verilog-ethernet: one convention, used everywhere, is easier to get right than two.
+
+## Testing: known answers and a second model
+
+Test the check value, the empty message and a few short ones you can find in published tables. For random messages, compute the expected CRC in the testbench in a different way from the design: a byte at a time, with a 256-entry table worked out at the start of the simulation. Check one more property for free: the CRC of a message followed by its own FCS, low byte first, is always `2144DF1C`.
+
+**The plan for your testbench.** From the shell: the clock, `rst`, the data inputs, the register, and a task that resets it and sends `n` bytes of a message, bit 0 of each byte first. Check `"123456789"` against `CBF43926`, then reset and check `"1"` against its published CRC, `83DCEFB7`. The table-driven model and the residue are for the random messages that come after.
+
+## Summary
+
+- Ethernet's generator is `04C11DB7`; the mirrored register uses it reversed, `EDB88320`.
+- The register starts at `FFFFFFFF` for every frame, takes each byte's bits least significant first, and the FCS is its inverse.
+- The check value: the CRC-32 of `"123456789"` is `CBF43926`.
+- Mirroring means changing the shift, the feedback bit and the polynomial together.
+- Reset between frames, and test two frames in a row.
+
+:::quiz
+What is the CRC-32 of an empty message, and why?
+:::answer
+`00000000`: the register starts at `FFFFFFFF`, no bit changes it, and the output is its inverse.
+:::
+
+:::quiz
+Bit 0 of `EDB88320` is 0, but bit 31 is 1. Which term of the generator is bit 31?
+:::answer
+The x^0 term, the `+ 1`. The polynomial is reversed, so bit 31 of `EDB88320` is bit 0 of `04C11DB7`.
+:::
+
+@@ task
+Build `crc32_serial`, Ethernet's CRC-32 one bit per clock.
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk`, `rst` | input | 1 | clock, synchronous reset |
+| `data_in` | input | 1 | the next bit, in cable order: bit 0 of each byte first |
+| `data_valid` | input | 1 | `data_in` holds a bit on this edge |
+| `crc` | output | 32 | the CRC of the bits so far: the register, inverted |
+
+1. The 32-bit register is `FFFFFFFF` at power-up, and `rst` sets it to `FFFFFFFF` again.
+2. On an edge with `data_valid` high: the feedback is bit 0 XOR `data_in`; the register shifts right with a 0 entering at bit 31, and `32'hEDB88320` is XORed in when the feedback is 1.
+3. On an edge with `data_valid` low the register holds.
+4. `crc` is the register inverted. After the bits of `"123456789"`, `crc` is `32'hCBF43926`.
+
+Why this module: it is the FCS, one bit per clock; the next problem does a byte per clock.
+
+## The testbench
+
+Your part of the design is only thirteen lines, so the weight of this problem is on the testbench. Module `tb`. Test the check value, the empty message, two messages with a reset between them, and random messages with gaps against a table-driven model. The planted bugs are:
+
+- a register that starts from zero instead of all ones
+- a register that `rst` does not restart
+- a register that shifts right with the polynomial as written, `04C11DB7`
+- a register that shifts right but takes its feedback from bit 31
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module crc32_serial (
+    input  wire        clk,
+    input  wire        rst,
+    input  wire        data_in,
+    input  wire        data_valid,
+    output wire [31:0] crc
+);
+
+localparam [31:0] POLY_REV = 32'hEDB88320;
+
+reg [31:0] state_reg = 32'hFFFFFFFF, state_next;
+
+// Your code here: the FCS output, an always @* block that shifts the mirrored register when
+// data_valid is high, and a clocked block with the reset at the end.
+
+assign crc = 32'd0;
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module crc32_serial (
+    input  wire        clk,
+    input  wire        rst,
+    input  wire        data_in,
+    input  wire        data_valid,
+    output wire [31:0] crc
+);
+
+localparam [31:0] POLY_REV = 32'hEDB88320;
+
+reg [31:0] state_reg = 32'hFFFFFFFF, state_next;
+
+// the FCS is the register, inverted
+assign crc = ~state_reg;
+
+always @* begin
+    state_next = state_reg;
+    if (data_valid) begin
+        // the mirrored register: the bit leaving is bit 0, the polynomial is reversed
+        state_next = {1'b0, state_reg[31:1]} ^ ((state_reg[0] ^ data_in) ? POLY_REV : 32'h0);
+    end
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+
+    if (rst) begin
+        state_reg <= 32'hFFFFFFFF;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+reg         data_in = 1'b0;
+reg         data_valid = 1'b0;
+wire [31:0] crc;
+
+integer errors = 0;
+integer b, k;
+reg [7:0] msg [0:8];
+
+crc32_serial dut (.clk(clk), .rst(rst), .data_in(data_in), .data_valid(data_valid), .crc(crc));
+
+always #4 clk = ~clk;
+
+// reset, then send n bytes of msg, bit 0 of each byte first
+task send;
+    input integer n;
+    begin
+        @(negedge clk);
+        rst = 1'b1;
+        @(negedge clk);
+        rst = 1'b0;
+        for (b = 0; b < n; b = b + 1) begin
+            for (k = 0; k < 8; k = k + 1) begin
+                data_in = msg[b][k];
+                data_valid = 1'b1;
+                @(negedge clk);
+            end
+        end
+        data_valid = 1'b0;
+    end
+endtask
+
+task expect_crc;
+    input [31:0] want;
+    begin
+        if (crc !== want) begin
+            $display("t=%0d ns: crc is %h, expected %h", $time, crc, want);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    msg[0] = "1"; msg[1] = "2"; msg[2] = "3"; msg[3] = "4"; msg[4] = "5";
+    msg[5] = "6"; msg[6] = "7"; msg[7] = "8"; msg[8] = "9";
+
+    // Story 1: the check value. "123456789" gives CBF43926. A register that starts from zero,
+    // one that shifts right with 04C11DB7, and one that feeds back from bit 31 all differ.
+    send(9);
+    expect_crc(32'hCBF43926);
+
+    // Story 2: a reset between two messages. The second, "1" alone, must give the CRC of
+    // "1" (published: 83DCEFB7), not the CRC of everything since power-up.
+    send(1);
+    expect_crc(32'h83DCEFB7);
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The register is the 3-bit divider of the last problem at 32 bits, mirrored: it shifts right, the bit leaving is bit 0, and the polynomial is `04C11DB7` with its bits reversed, `EDB88320`. The all-ones start value is both the initial value of `state_reg` and its reset value, and the output is the register inverted.
+
+The model testbench uses two published answers:
+
+- **Story 1, the check value,** `CBF43926` for `"123456789"`, catches a register that starts from zero, one that shifts right with the polynomial as written, and one that takes its feedback from bit 31.
+- **Story 2, `"1"` after a reset,** catches a register that `rst` does not restart: without the reset it continues from the end of story 1.
+
+The reference testbench adds the empty message, random messages with gaps in `data_valid` against a table-driven model, and the residue property: a message followed by its own FCS, low byte first, always gives `2144DF1C`.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+reg         data_in = 1'b0;
+reg         data_valid = 1'b0;
+wire [31:0] crc;
+
+crc32_serial dut (.clk(clk), .rst(rst), .data_in(data_in), .data_valid(data_valid), .crc(crc));
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer checks = 0;
+integer seed = 206;
+integer n, b, k, len, gaps;
+reg [7:0]  msg [0:99];
+reg [31:0] want;
+reg [31:0] held;
+reg [31:0] fcs;
+
+// model: a byte at a time with a 256-entry table, filled at the start of the simulation
+reg [31:0] table_rom [0:255];
+reg [31:0] t;
+initial begin
+    for (n = 0; n < 256; n = n + 1) begin
+        t = n;
+        for (k = 0; k < 8; k = k + 1) t = t[0] ? ((t >> 1) ^ 32'hEDB88320) : (t >> 1);
+        table_rom[n] = t;
+    end
+end
+
+function [31:0] crc_by_table;
+    input integer count;
+    integer i;
+    reg [31:0] c;
+    begin
+        c = 32'hFFFFFFFF;
+        for (i = 0; i < count; i = i + 1) c = (c >> 8) ^ table_rom[(c ^ msg[i]) & 8'hFF];
+        crc_by_table = ~c;
+    end
+endfunction
+
+// reset, then send count bytes, bit 0 first, with random gaps when with_gaps is set; during
+// a gap data_in is random and crc must hold
+task send;
+    input integer count;
+    input         with_gaps;
+    begin
+        @(negedge clk);
+        rst = 1'b1;
+        data_valid = 1'b0;
+        @(negedge clk);
+        rst = 1'b0;
+        for (b = 0; b < count; b = b + 1) begin
+            for (k = 0; k < 8; k = k + 1) begin
+                data_in = msg[b][k];
+                data_valid = 1'b1;
+                @(negedge clk);
+                while (with_gaps && ($unsigned($random(seed)) % 4) == 0) begin
+                    held = crc;
+                    data_valid = 1'b0;
+                    data_in = $random(seed);
+                    @(negedge clk);
+                    if (crc !== held) begin
+                        if (errors < 6) $display("t=%0d ns: crc changed with data_valid low", $time);
+                        errors = errors + 1;
+                    end
+                end
+            end
+        end
+        data_valid = 1'b0;
+    end
+endtask
+
+task check;
+    input integer count;
+    input [31:0]  expected;
+    begin
+        checks = checks + 1;
+        if (crc !== expected) begin
+            if (errors < 6) $display("t=%0d ns: crc of %0d bytes is %h, expected %h", $time, count, crc, expected);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (2) @(negedge clk);
+
+    // the check value and published short answers
+    msg[0] = "1"; msg[1] = "2"; msg[2] = "3"; msg[3] = "4"; msg[4] = "5";
+    msg[5] = "6"; msg[6] = "7"; msg[7] = "8"; msg[8] = "9";
+    send(9, 1'b0);
+    check(9, 32'hCBF43926);
+    send(0, 1'b0);
+    check(0, 32'h00000000);
+    msg[0] = 8'h00;
+    send(1, 1'b0);
+    check(1, 32'hD202EF8D);
+    msg[0] = 8'h00; msg[1] = 8'h00; msg[2] = 8'h00; msg[3] = 8'h00;
+    send(4, 1'b0);
+    check(4, 32'h2144DF1C);
+
+    // random messages, with and without gaps, against the table
+    for (n = 0; n < 60; n = n + 1) begin
+        len = $unsigned($random(seed)) % 65;
+        for (b = 0; b < len; b = b + 1) msg[b] = $random(seed);
+        want = crc_by_table(len);
+        send(len, n % 2);
+        check(len, want);
+
+        // the residue: the message followed by its FCS, low byte first, gives 2144DF1C
+        fcs = crc;
+        msg[len] = fcs[7:0]; msg[len + 1] = fcs[15:8]; msg[len + 2] = fcs[23:16]; msg[len + 3] = fcs[31:24];
+        send(len + 4, 1'b0);
+        check(len + 4, 32'h2144DF1C);
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches in %0d checks", errors, checks);
+    $finish;
+end
+
+endmodule
+
+@@ mutant Starts from zero instead of all ones
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module crc32_serial (
+    input  wire        clk,
+    input  wire        rst,
+    input  wire        data_in,
+    input  wire        data_valid,
+    output wire [31:0] crc
+);
+
+localparam [31:0] POLY_REV = 32'hEDB88320;
+
+reg [31:0] state_reg = 32'h00000000, state_next;
+
+assign crc = ~state_reg;
+
+always @* begin
+    state_next = state_reg;
+    if (data_valid) begin
+        state_next = {1'b0, state_reg[31:1]} ^ ((state_reg[0] ^ data_in) ? POLY_REV : 32'h0);
+    end
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+
+    if (rst) begin
+        state_reg <= 32'h00000000;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant rst does not restart the register
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module crc32_serial (
+    input  wire        clk,
+    input  wire        rst,
+    input  wire        data_in,
+    input  wire        data_valid,
+    output wire [31:0] crc
+);
+
+localparam [31:0] POLY_REV = 32'hEDB88320;
+
+reg [31:0] state_reg = 32'hFFFFFFFF, state_next;
+
+assign crc = ~state_reg;
+
+always @* begin
+    state_next = state_reg;
+    if (data_valid) begin
+        state_next = {1'b0, state_reg[31:1]} ^ ((state_reg[0] ^ data_in) ? POLY_REV : 32'h0);
+    end
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Shifts right with the polynomial as written, 04C11DB7
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module crc32_serial (
+    input  wire        clk,
+    input  wire        rst,
+    input  wire        data_in,
+    input  wire        data_valid,
+    output wire [31:0] crc
+);
+
+localparam [31:0] POLY_REV = 32'h04C11DB7;
+
+reg [31:0] state_reg = 32'hFFFFFFFF, state_next;
+
+assign crc = ~state_reg;
+
+always @* begin
+    state_next = state_reg;
+    if (data_valid) begin
+        state_next = {1'b0, state_reg[31:1]} ^ ((state_reg[0] ^ data_in) ? POLY_REV : 32'h0);
+    end
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+
+    if (rst) begin
+        state_reg <= 32'hFFFFFFFF;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Shifts right but takes its feedback from bit 31
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module crc32_serial (
+    input  wire        clk,
+    input  wire        rst,
+    input  wire        data_in,
+    input  wire        data_valid,
+    output wire [31:0] crc
+);
+
+localparam [31:0] POLY_REV = 32'hEDB88320;
+
+reg [31:0] state_reg = 32'hFFFFFFFF, state_next;
+
+assign crc = ~state_reg;
+
+always @* begin
+    state_next = state_reg;
+    if (data_valid) begin
+        state_next = {1'b0, state_reg[31:1]} ^ ((state_reg[31] ^ data_in) ? POLY_REV : 32'h0);
+    end
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+
+    if (rst) begin
+        state_reg <= 32'hFFFFFFFF;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+It is the shift register of the last problem with 32 bits, mirrored: shift right, feed back from bit 0, and use the reversed polynomial. Start at all ones and invert the output.
+
+@@ hint
+`state_next = {1'b0, state_reg[31:1]} ^ ((state_reg[0] ^ data_in) ? POLY_REV : 32'h0)` on edges with `data_valid`; `crc = ~state_reg`; reset to `32'hFFFFFFFF`. For the testbench: send the ASCII bytes of `"123456789"`, bit 0 of each byte first, and expect `CBF43926`; then reset and send `"1"` alone, which must give `83DCEFB7`.
+
+@@ hint
+```verilog
+assign crc = ~state_reg;
+
+always @* begin
+    state_next = state_reg;
+    if (data_valid)
+        state_next = {1'b0, state_reg[31:1]} ^ ((state_reg[0] ^ data_in) ? POLY_REV : 32'h0);
+end
+```

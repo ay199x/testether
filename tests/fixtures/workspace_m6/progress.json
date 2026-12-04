@@ -1,0 +1,65 @@
+{
+ "01-first-testbench": {
+  "design_solved": true,
+  "tb_caught": 3,
+  "tb_ok": true,
+  "hints": 0,
+  "solution_viewed": false,
+  "attempts": 1,
+  "tb_total": 3
+ },
+ "02-parameters": {
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "hints": 0,
+  "solution_viewed": false,
+  "attempts": 1,
+  "tb_total": 4
+ },
+ "03-generate-loops": {
+  "design_solved": true,
+  "tb_caught": 4,
+  "tb_ok": true,
+  "hints": 0,
+  "solution_viewed": false,
+  "attempts": 1,
+  "tb_total": 4
+ },
+ "04-loops-in-always": {
+  "design_solved": true,
+  "tb_caught": 1,
+  "tb_ok": false,
+  "hints": 0,
+  "solution_viewed": false,
+  "attempts": 1,
+  "tb_total": 4
+ },
+ "10-priority-encoder": {
+  "design_solved": true,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "hints": 0,
+  "solution_viewed": false,
+  "attempts": 1,
+  "tb_total": 4
+ },
+ "11-arbiter": {
+  "design_solved": true,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "hints": 0,
+  "solution_viewed": false,
+  "attempts": 1,
+  "tb_total": 4
+ },
+ "12-arbiter-block": {
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "hints": 2,
+  "solution_viewed": true,
+  "attempts": 0,
+  "tb_total": 4
+ }
+}

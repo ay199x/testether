@@ -1,0 +1,785 @@
+@@ meta
+title: Data on both clock edges
+top: iddr
+clock: clk
+source: rtl/iddr.v and rtl/oddr.v: these are their bodies for TARGET = "GENERIC"; the real oddr also keeps a d_reg_1 that the generic body never uses.
+
+@@ lesson
+## Twelve wires instead of twenty-two
+
+GMII, which your MAC speaks, needs eight data wires, a valid and an error wire, and a clock, for each direction: twenty-two signals between the FPGA and the PHY. The KR260's two PL Ethernet ports have TI DP83867 PHYs, and they talk **RGMII** (reduced GMII) instead: four data wires, one control wire and a clock per direction, twelve signals in all. The byte rate is the same, one byte every 8 ns. So each data wire has to carry two bits per clock cycle, one while the clock is high and one while it is low. Data on both edges of a clock is called **double data rate**, DDR. This problem builds the two pieces that turn it into ordinary single-rate signals and back.
+
+The obvious attempt to receive it uses a flip-flop on each edge:
+
+```verilog
+always @(posedge clk) rise <= d;
+always @(negedge clk) fall <= d;
+```
+
+`rise` gets what was on the wire at the rising edge, `fall` what was there at the falling edge. Both are right, but they change at different times: `fall` changes in the middle of the cycle. The logic after it runs on the rising edge, so it would see `fall` change half a cycle before it samples it, and half a cycle of timing is all it has.
+
+## Receiving: `iddr`
+
+verilog-ethernet's `iddr` adds one more rising-edge register to each path, so that both halves of a cycle come out together, on the same edge:
+
+```verilog
+always @(posedge clk) d_reg_1 <= d;     // the bit at the rising edge
+always @(negedge clk) d_reg_2 <= d;     // the bit at the falling edge after it
+
+always @(posedge clk) begin
+    q_reg_1 <= d_reg_1;
+    q_reg_2 <= d_reg_2;
+end
+```
+
+`q1` is the bit that was on the wire at a rising edge and `q2` the bit at the falling edge that followed, both a cycle later and both changing only on rising edges. `d` and the outputs are `WIDTH` bits wide, so one `iddr` serves the four data wires and the control wire of RGMII at once.
+
+The diagram uses one column for each half of the clock cycle, so the clock is drawn high and low rather than as edges. Here `d` carries the nibbles of three bytes, `12`, `34` and `56`, low nibble at the rising edge as RGMII sends them:
+
+```wave
+clk  101010101
+d    =======.. 2 1 4 3 6 5 0
+q1   =.=.=.=.= 0 2 4 6 0
+q2   =.=.=.=.= 0 1 3 5 0
+```
+
+`2` is on the wire at the rising edge in column 0 and `1` at the falling edge in column 1. Both come out together in column 2, a cycle later: `q1` is `2`, `q2` is `1`, and `{q2, q1}` is the byte `12`.
+
+## Sending: `oddr`
+
+The output side does the opposite. Two inputs, `d1` and `d2`, are taken on a rising edge; `q` carries `d1` while the clock is high and `d2` while it is low:
+
+```verilog
+always @(posedge clk) d_reg_2 <= d2;
+always @(posedge clk) q_reg <= d1;          // the first half: d1 at once
+always @(negedge clk) q_reg <= d_reg_2;     // the second half: d2, held since the rising edge
+```
+
+`d2` must be kept in `d_reg_2`, because the logic that feeds `oddr` may change `d2` right after the rising edge, and the falling edge needs the value of that rising edge. Both inputs come from logic on the rising edge, as usual:
+
+```wave
+clk  101010101
+d1   =.=.=.=.. 2 4 6 0
+d2   =.=.=.=.. 1 3 5 0
+q    =.======= 0 2 1 4 3 6 5 0
+```
+
+`d1` and `d2` change once a cycle; `q` changes at every edge, `2` then `1`, then `4` then `3`.
+
+> **Key insight:** The trick on both sides is to keep everything that the rest of the design sees on one edge. Only the registers next to the pins work on both.
+
+## Where it stops working
+
+Vivado builds these bodies without a word: Synthesize shows four ordinary flip-flops for one wire of `iddr`. But it places them wherever it likes in the fabric, so the path from the pin to the first register is long, and it changes from one build to the next. For a bit that is valid for barely 4 ns, that is too much left to chance. Every FPGA has dedicated DDR flip-flops in its I/O tiles, right at the pins, and [[04-vendor-primitives]] uses them. There is a second problem: the bit must be steady around each edge, so the clock and the data cannot change at the same moment. [[03-rgmii-tx]] shifts the transmit clock by a quarter of a cycle for that.
+
+> **In the real code:** `rtl/iddr.v` and `rtl/oddr.v` have these bodies under `TARGET = "GENERIC"`, and bodies with Xilinx and Altera primitives for the others. The real `oddr` also registers `d1` into a `d_reg_1` that its generic body never reads; ours leaves it out.
+
+## Testing DDR
+
+A DDR testbench breaks the course's rule of driving on the falling edge, because the falling edge is now an edge that samples. Drive the wire a quarter of a cycle before each edge instead, as a PHY with the right delays would, so that every value is steady when it is sampled. Fixed delays from one edge keep the pairs back to back:
+
+```verilog
+@(negedge clk);
+#2;                                  // 2 ns before a rising edge
+for (i = 0; i < 12; i = i + 1) begin
+    d = i;                           // the low half, 2 ns before the rising edge
+    #4 d = 15 - i;                   // the high half, 2 ns before the falling edge
+    #4;                              // 2 ns after the falling edge: the last pair is out
+    if (i >= 1 && (q1 !== i - 1 || q2 !== 16 - i)) errors = errors + 1;
+end
+```
+
+The check comes 2 ns after the falling edge, not just after the rising edge, on purpose: a `q2` taken straight from `d_reg_2` has the right value after the rising edge and the next pair's after the falling one. For `oddr`, drive `d1` and `d2` 1 ns after a rising edge, as logic on the rising edge would change them; on the falling edge they would race with `oddr`'s own falling-edge register. Check `q` in the middle of each half of the next cycle, with fixed delays from one edge:
+
+```verilog
+@(posedge clk);
+#1;
+for (i = 0; i < 12; i = i + 1) begin
+    d1 = i;
+    d2 = 15 - i;
+    #1;                              // 2 ns after the rising edge: the last pair's d1
+    if (i >= 1 && q !== i - 1) errors = errors + 1;
+    #4;                              // 2 ns after the falling edge: the last pair's d2
+    if (i >= 1 && q !== 16 - i) errors = errors + 1;
+    #3;                              // 1 ns after the next rising edge
+end
+```
+
+**The plan for your testbench.** An `iddr` and an `oddr`, both `WIDTH` 4, on an 8 ns clock. For `iddr`: send a dozen pairs of nibbles back to back, all different and with high and low different, and check each pair on `q1` and `q2` 2 ns after the falling edge of the next cycle. For `oddr`: give ten pairs on `d1` and `d2`, and check `q` in the middle of both halves of the next cycle. The planted bugs swap halves, take the second half on the wrong edge, or forget a register; distinct values in every half catch all of them.
+
+## Summary
+
+- RGMII carries a GMII byte on four wires by sending a bit on each edge of the clock: double data rate.
+- `iddr` samples on both edges and gives both bits together on the next rising edge, `q1` from the rising edge and `q2` from the falling edge.
+- `oddr` takes `d1` and `d2` on a rising edge and puts `d1` on `q` while the clock is high, then `d2` while it is low.
+- In a real FPGA these are dedicated flip-flops at the pins; [[04-vendor-primitives]] uses them.
+
+:::quiz
+Why does `oddr` keep `d2` in `d_reg_2` instead of putting `d2` straight on `q` at the falling edge?
+:::answer
+`d2` comes from logic on the rising edge, which may already be changing it for the next cycle when the falling edge arrives. `d_reg_2` holds the value of the rising edge, so `q` gets the `d2` that belongs with that cycle's `d1`.
+:::
+
+@@ task
+Build the generic bodies of verilog-ethernet's two DDR modules, `iddr` and `oddr`, in one file.
+
+## The design
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `WIDTH` | 1 | wires handled side by side |
+
+Module `iddr`:
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk` | input | 1 | the clock that comes with the data |
+| `d` | input | `WIDTH` | the wires, a value at each edge |
+| `q1` | output | `WIDTH` | the value at a rising edge, one cycle later |
+| `q2` | output | `WIDTH` | the value at the falling edge after it, at the same time |
+
+Module `oddr`:
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk` | input | 1 | the clock |
+| `d1`, `d2` | input | `WIDTH` | taken together on a rising edge |
+| `q` | output | `WIDTH` | `d1` while `clk` is high, then `d2` while it is low |
+
+1. `iddr`: `d_reg_1` takes `d` on the rising edge and `d_reg_2` on the falling edge. On the rising edge, `q_reg_1` takes `d_reg_1` and `q_reg_2` takes `d_reg_2`. `q1` is `q_reg_1` and `q2` is `q_reg_2`.
+2. `oddr`: `d_reg_2` takes `d2` on the rising edge. `q_reg` takes `d1` on the rising edge and `d_reg_2` on the falling edge. `q` is `q_reg`.
+3. Every register starts at zero. Neither module has a reset.
+
+Both modules are a few lines each; the weight of this problem is on the testbench, which has to drive and check values twice a cycle.
+
+Why this module: the RGMII interface of [[02-rgmii-rx]], [[03-rgmii-tx]] and [[05-rgmii-phy-if]] is built from these two, four data wires and a control wire at a time.
+
+## The testbench
+
+Module `tb`. Drive `iddr` a quarter of a cycle before each edge and check its outputs; drive `oddr` just after each rising edge and check `q` in the middle of each half. Use values whose two halves always differ. The planted bugs are:
+
+- an `iddr` that takes its second value on the rising edge too
+- an `iddr` whose `q2` comes straight from `d_reg_2`, half a cycle early
+- an `oddr` that puts `d2` itself on `q` at the falling edge, instead of the value held since the rising edge
+- an `iddr` with `q1` and `q2` swapped
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// input DDR: d is sampled on both edges of clk; q1 and q2 give, a cycle later and together,
+// what was on d at a rising edge and at the falling edge after it
+module iddr #(
+    parameter WIDTH = 1
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] d,
+    output wire [WIDTH-1:0] q1,
+    output wire [WIDTH-1:0] q2
+);
+
+// Your code here: d_reg_1 on the rising edge, d_reg_2 on the falling edge, then q_reg_1 and
+// q_reg_2 on the rising edge, driving q1 and q2.
+
+endmodule
+
+// output DDR: q carries d1 while clk is high and d2 while it is low, both taken at the
+// rising edge
+module oddr #(
+    parameter WIDTH = 1
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] d1,
+    input  wire [WIDTH-1:0] d2,
+    output wire [WIDTH-1:0] q
+);
+
+// Your code here: d_reg_2 and q_reg; q carries d1 while clk is high and d2 while it is low.
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// input DDR: d is sampled on both edges of clk; q1 and q2 give, a cycle later and together,
+// what was on d at a rising edge and at the falling edge after it
+module iddr #(
+    parameter WIDTH = 1
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] d,
+    output wire [WIDTH-1:0] q1,
+    output wire [WIDTH-1:0] q2
+);
+
+reg [WIDTH-1:0] d_reg_1 = {WIDTH{1'b0}};
+reg [WIDTH-1:0] d_reg_2 = {WIDTH{1'b0}};
+reg [WIDTH-1:0] q_reg_1 = {WIDTH{1'b0}};
+reg [WIDTH-1:0] q_reg_2 = {WIDTH{1'b0}};
+
+always @(posedge clk) begin
+    d_reg_1 <= d;
+end
+
+always @(negedge clk) begin
+    d_reg_2 <= d;
+end
+
+always @(posedge clk) begin
+    q_reg_1 <= d_reg_1;
+    q_reg_2 <= d_reg_2;
+end
+
+assign q1 = q_reg_1;
+assign q2 = q_reg_2;
+
+endmodule
+
+// output DDR: q carries d1 while clk is high and d2 while it is low, both taken at the
+// rising edge
+module oddr #(
+    parameter WIDTH = 1
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] d1,
+    input  wire [WIDTH-1:0] d2,
+    output wire [WIDTH-1:0] q
+);
+
+reg [WIDTH-1:0] d_reg_2 = {WIDTH{1'b0}};
+reg [WIDTH-1:0] q_reg = {WIDTH{1'b0}};
+
+always @(posedge clk) begin
+    d_reg_2 <= d2;
+end
+
+always @(posedge clk) begin
+    q_reg <= d1;
+end
+
+always @(negedge clk) begin
+    q_reg <= d_reg_2;
+end
+
+assign q = q_reg;
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk = 1'b0;
+always #4 clk = ~clk;
+
+reg  [3:0] d = 4'd0;
+wire [3:0] q1, q2;
+reg  [3:0] d1 = 4'd0;
+reg  [3:0] d2 = 4'd0;
+wire [3:0] q;
+
+iddr #(.WIDTH(4)) dut_in (.clk(clk), .d(d), .q1(q1), .q2(q2));
+oddr #(.WIDTH(4)) dut_out (.clk(clk), .d1(d1), .d2(d2), .q(q));
+
+integer errors = 0;
+integer i;
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    // iddr: pair i is (i, 15 - i), low nibble at the rising edge, high nibble at the falling
+    // edge, each driven 2 ns before its edge. Pair i comes out on q1 and q2 after the next
+    // rising edge; it is checked 2 ns after the falling edge, when a q2 without its last
+    // register would already show the next pair, and a q2 taken on the rising edge shows a
+    // low nibble.
+    @(negedge clk);
+    #2;
+    for (i = 0; i < 12; i = i + 1) begin
+        d = i;                       // 2 ns before a rising edge
+        #4 d = 15 - i;               // 2 ns before the falling edge
+        #4;                          // 2 ns after the falling edge
+        if (i >= 1 && (q1 !== i - 1 || q2 !== 16 - i)) begin
+            $display("t=%0d ns: iddr gives q1 %h q2 %h, expected %h %h", $time, q1, q2, i - 1, 16 - i);
+            errors = errors + 1;
+        end
+    end
+
+    // oddr: pair i is (i, 15 - i), driven 1 ns after a rising edge as logic on that edge would
+    // change it. It goes out in the next cycle: d1 while clk is high, d2 while it is low,
+    // checked in the middle of each half. A q that takes d2 itself at the falling edge sees
+    // the next pair, which has already arrived.
+    @(posedge clk);
+    #1;
+    for (i = 0; i < 12; i = i + 1) begin
+        d1 = i;
+        d2 = 15 - i;
+        #1;                          // 2 ns after the rising edge: the last pair's d1
+        if (i >= 1 && q !== i - 1) begin
+            $display("t=%0d ns: oddr gives %h in the high half, expected %h", $time, q, i - 1);
+            errors = errors + 1;
+        end
+        #4;                          // 2 ns after the falling edge: the last pair's d2
+        if (i >= 1 && q !== 16 - i) begin
+            $display("t=%0d ns: oddr gives %h in the low half, expected %h", $time, q, 16 - i);
+            errors = errors + 1;
+        end
+        #3;                          // 1 ns after the next rising edge
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+Each module keeps the rest of the design on one edge. `iddr` samples on both edges and then lines both samples up on the rising edge; `oddr` takes both inputs on the rising edge and lets only its last register work on the falling edge, with `d2` held so that a change after the rising edge cannot reach the wire.
+
+The model testbench works with fixed delays after one edge, so that it can act a quarter of a cycle before or after each edge, and uses pairs `(i, 15 - i)`, whose halves always differ.
+
+- **Checking `iddr` 2 ns after the falling edge** catches the `q2` taken straight from `d_reg_2`: by then it already holds the next pair's second value. Checking after the rising edge alone would miss it.
+- **Halves that differ** catch the second value taken on the rising edge (`q2` shows a low nibble) and the swapped outputs.
+- **Changing `d1` and `d2` 1 ns after the rising edge** catches the `oddr` that takes `d2` at the falling edge: the new pair is already there. Driving on the falling edge would race with that register instead.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg clk = 1'b0;
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer seed = 51;
+
+// the smallest width and the width RGMII uses, for each module
+reg  [0:0] d_1 = 1'b0;
+wire [0:0] q1_1, q2_1;
+reg  [4:0] d_5 = 5'd0;
+wire [4:0] q1_5, q2_5;
+iddr #(.WIDTH(1)) iddr_1 (.clk(clk), .d(d_1), .q1(q1_1), .q2(q2_1));
+iddr #(.WIDTH(5)) iddr_5 (.clk(clk), .d(d_5), .q1(q1_5), .q2(q2_5));
+
+reg  [0:0] a_1 = 1'b0, b_1 = 1'b0;
+wire [0:0] q_1;
+reg  [4:0] a_5 = 5'd0, b_5 = 5'd0;
+wire [4:0] q_5;
+oddr #(.WIDTH(1)) oddr_1 (.clk(clk), .d1(a_1), .d2(b_1), .q(q_1));
+oddr #(.WIDTH(5)) oddr_5 (.clk(clk), .d1(a_5), .d2(b_5), .q(q_5));
+
+// what was sent in each cycle, kept for the check one cycle later
+reg [4:0] lo_5 [0:1023];
+reg [4:0] hi_5 [0:1023];
+reg [0:0] lo_1 [0:1023];
+reg [0:0] hi_1 [0:1023];
+integer n;
+
+task check_in;
+    input integer k;          // the cycle whose pair must be on the outputs
+    begin
+        if (q1_5 !== lo_5[k] || q2_5 !== hi_5[k] || q1_1 !== lo_1[k] || q2_1 !== hi_1[k]) begin
+            if (errors < 6) $display("t=%0d ns: iddr q1 %h q2 %h (width 5), %b %b (width 1); expected %h %h, %b %b", $time,
+                                     q1_5, q2_5, q1_1, q2_1, lo_5[k], hi_5[k], lo_1[k], hi_1[k]);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    // iddr: a pair per cycle, back to back, each half driven 2 ns before its edge. Directed
+    // pairs first (halves always different), then random ones. Pair n is checked after the
+    // next rising edge, both 2 ns after it and 2 ns after the falling edge.
+    @(negedge clk);
+    #2;
+    for (n = 0; n < 200; n = n + 1) begin
+        if (n < 32) begin
+            lo_5[n] = n;
+            hi_5[n] = ~n;
+            lo_1[n] = n;
+            hi_1[n] = ~n;
+        end else begin
+            lo_5[n] = $random(seed);
+            hi_5[n] = $random(seed);
+            lo_1[n] = $random(seed);
+            hi_1[n] = $random(seed);
+        end
+        d_5 = lo_5[n];
+        d_1 = lo_1[n];
+        #4;                              // 2 ns after the rising edge
+        if (n >= 1) check_in(n - 1);
+        d_5 = hi_5[n];
+        d_1 = hi_1[n];
+        #4;                              // 2 ns after the falling edge
+        if (n >= 1) check_in(n - 1);
+        if (n == 40) $dumpoff;
+    end
+    $dumpon;
+
+    // oddr: a pair per cycle, driven 1 ns after each rising edge; it goes out in the next
+    // cycle, d1 in the high half and d2 in the low half, checked in the middle of each
+    @(posedge clk);
+    #1;
+    for (n = 0; n < 200; n = n + 1) begin
+        if (n < 32) begin
+            lo_5[n] = n;
+            hi_5[n] = ~n;
+            lo_1[n] = n;
+            hi_1[n] = ~n;
+        end else begin
+            lo_5[n] = $random(seed);
+            hi_5[n] = $random(seed);
+            lo_1[n] = $random(seed);
+            hi_1[n] = $random(seed);
+        end
+        a_5 = lo_5[n];
+        b_5 = hi_5[n];
+        a_1 = lo_1[n];
+        b_1 = hi_1[n];
+        #1;
+        if (n >= 1 && (q_5 !== lo_5[n - 1] || q_1 !== lo_1[n - 1])) begin
+            if (errors < 6) $display("t=%0d ns: oddr high half %h, %b; expected %h, %b", $time, q_5, q_1,
+                                     lo_5[n - 1], lo_1[n - 1]);
+            errors = errors + 1;
+        end
+        #4;
+        if (n >= 1 && (q_5 !== hi_5[n - 1] || q_1 !== hi_1[n - 1])) begin
+            if (errors < 6) $display("t=%0d ns: oddr low half %h, %b; expected %h, %b", $time, q_5, q_1,
+                                     hi_5[n - 1], hi_1[n - 1]);
+            errors = errors + 1;
+        end
+        #3;
+        if (n == 40) $dumpoff;
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches", errors);
+    $finish;
+end
+
+endmodule
+
+@@ mutant iddr takes its second value on the rising edge too
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// input DDR: d is sampled on both edges of clk; q1 and q2 give, a cycle later and together,
+// what was on d at a rising edge and at the falling edge after it
+module iddr #(
+    parameter WIDTH = 1
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] d,
+    output wire [WIDTH-1:0] q1,
+    output wire [WIDTH-1:0] q2
+);
+
+reg [WIDTH-1:0] d_reg_1 = {WIDTH{1'b0}};
+reg [WIDTH-1:0] d_reg_2 = {WIDTH{1'b0}};
+reg [WIDTH-1:0] q_reg_1 = {WIDTH{1'b0}};
+reg [WIDTH-1:0] q_reg_2 = {WIDTH{1'b0}};
+
+always @(posedge clk) begin
+    d_reg_1 <= d;
+end
+
+always @(posedge clk) begin
+    d_reg_2 <= d;
+end
+
+always @(posedge clk) begin
+    q_reg_1 <= d_reg_1;
+    q_reg_2 <= d_reg_2;
+end
+
+assign q1 = q_reg_1;
+assign q2 = q_reg_2;
+
+endmodule
+
+// output DDR: q carries d1 while clk is high and d2 while it is low, both taken at the
+// rising edge
+module oddr #(
+    parameter WIDTH = 1
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] d1,
+    input  wire [WIDTH-1:0] d2,
+    output wire [WIDTH-1:0] q
+);
+
+reg [WIDTH-1:0] d_reg_2 = {WIDTH{1'b0}};
+reg [WIDTH-1:0] q_reg = {WIDTH{1'b0}};
+
+always @(posedge clk) begin
+    d_reg_2 <= d2;
+end
+
+always @(posedge clk) begin
+    q_reg <= d1;
+end
+
+always @(negedge clk) begin
+    q_reg <= d_reg_2;
+end
+
+assign q = q_reg;
+
+endmodule
+
+`resetall
+
+@@ mutant iddr's q2 comes straight from d_reg_2, half a cycle early
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// input DDR: d is sampled on both edges of clk; q1 and q2 give, a cycle later and together,
+// what was on d at a rising edge and at the falling edge after it
+module iddr #(
+    parameter WIDTH = 1
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] d,
+    output wire [WIDTH-1:0] q1,
+    output wire [WIDTH-1:0] q2
+);
+
+reg [WIDTH-1:0] d_reg_1 = {WIDTH{1'b0}};
+reg [WIDTH-1:0] d_reg_2 = {WIDTH{1'b0}};
+reg [WIDTH-1:0] q_reg_1 = {WIDTH{1'b0}};
+reg [WIDTH-1:0] q_reg_2 = {WIDTH{1'b0}};
+
+always @(posedge clk) begin
+    d_reg_1 <= d;
+end
+
+always @(negedge clk) begin
+    d_reg_2 <= d;
+end
+
+always @(posedge clk) begin
+    q_reg_1 <= d_reg_1;
+    q_reg_2 <= d_reg_2;
+end
+
+assign q1 = q_reg_1;
+assign q2 = d_reg_2;
+
+endmodule
+
+// output DDR: q carries d1 while clk is high and d2 while it is low, both taken at the
+// rising edge
+module oddr #(
+    parameter WIDTH = 1
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] d1,
+    input  wire [WIDTH-1:0] d2,
+    output wire [WIDTH-1:0] q
+);
+
+reg [WIDTH-1:0] d_reg_2 = {WIDTH{1'b0}};
+reg [WIDTH-1:0] q_reg = {WIDTH{1'b0}};
+
+always @(posedge clk) begin
+    d_reg_2 <= d2;
+end
+
+always @(posedge clk) begin
+    q_reg <= d1;
+end
+
+always @(negedge clk) begin
+    q_reg <= d_reg_2;
+end
+
+assign q = q_reg;
+
+endmodule
+
+`resetall
+
+@@ mutant oddr puts d2 itself on q at the falling edge, not the value held since the rising edge
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// input DDR: d is sampled on both edges of clk; q1 and q2 give, a cycle later and together,
+// what was on d at a rising edge and at the falling edge after it
+module iddr #(
+    parameter WIDTH = 1
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] d,
+    output wire [WIDTH-1:0] q1,
+    output wire [WIDTH-1:0] q2
+);
+
+reg [WIDTH-1:0] d_reg_1 = {WIDTH{1'b0}};
+reg [WIDTH-1:0] d_reg_2 = {WIDTH{1'b0}};
+reg [WIDTH-1:0] q_reg_1 = {WIDTH{1'b0}};
+reg [WIDTH-1:0] q_reg_2 = {WIDTH{1'b0}};
+
+always @(posedge clk) begin
+    d_reg_1 <= d;
+end
+
+always @(negedge clk) begin
+    d_reg_2 <= d;
+end
+
+always @(posedge clk) begin
+    q_reg_1 <= d_reg_1;
+    q_reg_2 <= d_reg_2;
+end
+
+assign q1 = q_reg_1;
+assign q2 = q_reg_2;
+
+endmodule
+
+// output DDR: q carries d1 while clk is high and d2 while it is low, both taken at the
+// rising edge
+module oddr #(
+    parameter WIDTH = 1
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] d1,
+    input  wire [WIDTH-1:0] d2,
+    output wire [WIDTH-1:0] q
+);
+
+reg [WIDTH-1:0] d_reg_2 = {WIDTH{1'b0}};
+reg [WIDTH-1:0] q_reg = {WIDTH{1'b0}};
+
+always @(posedge clk) begin
+    d_reg_2 <= d2;
+end
+
+always @(posedge clk) begin
+    q_reg <= d1;
+end
+
+always @(negedge clk) begin
+    q_reg <= d2;
+end
+
+assign q = q_reg;
+
+endmodule
+
+`resetall
+
+@@ mutant iddr has q1 and q2 swapped
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// input DDR: d is sampled on both edges of clk; q1 and q2 give, a cycle later and together,
+// what was on d at a rising edge and at the falling edge after it
+module iddr #(
+    parameter WIDTH = 1
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] d,
+    output wire [WIDTH-1:0] q1,
+    output wire [WIDTH-1:0] q2
+);
+
+reg [WIDTH-1:0] d_reg_1 = {WIDTH{1'b0}};
+reg [WIDTH-1:0] d_reg_2 = {WIDTH{1'b0}};
+reg [WIDTH-1:0] q_reg_1 = {WIDTH{1'b0}};
+reg [WIDTH-1:0] q_reg_2 = {WIDTH{1'b0}};
+
+always @(posedge clk) begin
+    d_reg_1 <= d;
+end
+
+always @(negedge clk) begin
+    d_reg_2 <= d;
+end
+
+always @(posedge clk) begin
+    q_reg_1 <= d_reg_1;
+    q_reg_2 <= d_reg_2;
+end
+
+assign q1 = q_reg_2;
+assign q2 = q_reg_1;
+
+endmodule
+
+// output DDR: q carries d1 while clk is high and d2 while it is low, both taken at the
+// rising edge
+module oddr #(
+    parameter WIDTH = 1
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] d1,
+    input  wire [WIDTH-1:0] d2,
+    output wire [WIDTH-1:0] q
+);
+
+reg [WIDTH-1:0] d_reg_2 = {WIDTH{1'b0}};
+reg [WIDTH-1:0] q_reg = {WIDTH{1'b0}};
+
+always @(posedge clk) begin
+    d_reg_2 <= d2;
+end
+
+always @(posedge clk) begin
+    q_reg <= d1;
+end
+
+always @(negedge clk) begin
+    q_reg <= d_reg_2;
+end
+
+assign q = q_reg;
+
+endmodule
+
+`resetall
+
+@@ hint
+`iddr` has four registers, two of them on the falling edge's side of the story; `oddr` has two. Write each `always` block for one edge.
+
+@@ hint
+`iddr`: `always @(posedge clk) d_reg_1 <= d;`, `always @(negedge clk) d_reg_2 <= d;`, and a rising-edge block that copies both into `q_reg_1` and `q_reg_2`. `oddr`: on the rising edge `d_reg_2 <= d2` and `q_reg <= d1`; on the falling edge `q_reg <= d_reg_2`.
+
+For the testbench: act with delays after one edge, a quarter of a cycle before or after each edge, and check `iddr` in the low half as well as the high half.
+
+@@ hint
+```verilog
+always @(posedge clk) begin
+    d_reg_1 <= d;
+end
+
+always @(negedge clk) begin
+    d_reg_2 <= d;
+end
+
+always @(posedge clk) begin
+    q_reg_1 <= d_reg_1;
+    q_reg_2 <= d_reg_2;
+end
+```

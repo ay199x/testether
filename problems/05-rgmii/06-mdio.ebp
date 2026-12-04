@@ -1,0 +1,1627 @@
+@@ meta
+title: MDIO: reading a PHY register
+top: mdio_master
+clock: clk
+time_limit: 2ms
+source: example/VCU118/fpga_1g/rtl/mdio_master.v, with its counters sized for an 8-bit prescale and 32 bits.
+
+@@ lesson
+## A side door into the PHY
+
+Everything so far went through the PHY: bytes in, bytes out. But the PHY itself has settings and a state. Is the link up? At what speed? Should it add the RGMII clock delay itself? Those live in the PHY's **registers**, sixteen bits each, and RGMII has no wires to reach them. A separate two-wire bus does: **MDIO**, defined in clause 22 of IEEE 802.3. The FPGA drives a clock, **MDC**, and the data goes both ways on one wire, **MDIO**, one bit per MDC cycle. MDC may run at up to 2.5 MHz, which makes a register access take about 25 µs. That is slow, and it does not matter: software reads a PHY register a few times a second.
+
+## One frame per register
+
+Every access is one frame of 64 bits on MDIO, sent most significant bit first:
+
+| Bits | Field | Value |
+|---|---|---|
+| 32 | preamble | all ones |
+| 2 | start | `01` |
+| 2 | operation | `01` write, `10` read |
+| 5 | PHY address | which PHY on the bus |
+| 5 | register address | which register |
+| 2 | turnaround | write: `10`; read: the master lets go, the PHY drives `0` |
+| 16 | data | from the master for a write, from the PHY for a read |
+
+The master changes MDIO while MDC is low, and the PHY samples it on the rising edge of MDC. For a read, the line changes hands in the turnaround: the master stops driving at its first bit, and the PHY drives the second and then the sixteen data bits. A line that two parties drive in turn needs a third state, not driving at all. In an FPGA the pin gets an I/O buffer with three signals: `mdio_o`, the value to drive; `mdio_t`, high to let go; and `mdio_i`, what is on the wire. A pull-up resistor holds the wire at 1 when nobody drives it.
+
+## The master's two counters
+
+verilog-ethernet's `mdio_master` (in its VCU118 example) takes a command, with an operation, two addresses and data, and runs one frame. Two counters set its pace. `count_reg` counts system clocks for each half of an MDC cycle, `prescale + 1` of them; `cycle_reg` says which half comes next. Only at the start of a low half, when both have run out, does the state machine act:
+
+```verilog
+if (count_reg > 8'd0) begin
+    count_next = count_reg - 8'd1;          // wait out this half
+    state_next = state_reg;
+end else if (cycle_reg) begin
+    cycle_next = 1'b0;                      // second half: MDC high, the PHY samples
+    mdc_o_next = 1'b1;
+    count_next = prescale;
+    state_next = state_reg;
+end else begin
+    mdc_o_next = 1'b0;                      // first half of the next bit: act here
+    case (state_reg)
+```
+
+With a 125 MHz clock and `prescale` at 24, each half lasts 25 cycles, 200 ns, and MDC runs at 2.5 MHz.
+
+## Preamble, then a shift register
+
+IDLE, given in the starter, loads `data_reg` with the 32 bits after the preamble, `{2'b01, cmd_opcode, cmd_phy_addr, cmd_reg_addr, 2'b10, cmd_data}`, drives MDIO high, and goes to PREAMBLE with `bit_count_reg` at 32. PREAMBLE spends 32 bits with MDIO at 1. On its last bit it puts the first bit of `data_reg` on the line, by shifting the whole register:
+
+```verilog
+{mdio_o_next, data_next} = {data_reg, mdio_i_reg};
+```
+
+That one line does two jobs. The top bit of `data_reg` goes out on `mdio_o`, and the bit the master saw on the wire, `mdio_i_reg`, comes in at the bottom. TRANSFER repeats it for the rest of the frame. For a write, what comes in is the master's own bits and nobody cares. For a read, the last sixteen bits that come in are the PHY's data, so when the frame ends, `data_reg[15:0]` is the register's value:
+
+```verilog
+if ((op_reg == 2'b10 || op_reg == 2'b11) && bit_count_reg == 6'd19) begin
+    mdio_t_next = 1'b1;                     // a read: let go for the turnaround
+end
+```
+
+At `bit_count_reg` 19 the frame has reached its first turnaround bit, fourteen bits after the start. A read lets go of the line there, and keeps it released to the end.
+
+> **In the real code:** `example/VCU118/fpga_1g/rtl/mdio_master.v` is this module; its counters are declared wider than they need to be, ours are sized for `prescale` and for 32 bits. The DP83867 keeps its RGMII delay settings in extended registers, reached through two clause 22 registers in a sequence of four accesses, which this module can do one by one.
+
+## Testing with a PHY
+
+The testbench plays the PHY. It models the wire with the pull-up, `assign mdio_i = mdio_t ? (phy_drive ? phy_bit : 1'b1) : mdio_o;`, and on every rising edge of MDC it takes one bit. It counts the ones of the preamble, which must be at least 32 (the master runs MDC one cycle past the end of each frame, so the next preamble shows 33); at the first 0 the frame starts, and from then on `frame_bit`, the number of the next bit, tells it which field the bit belongs to. For a read it answers from a small register array, changing `phy_bit` just after each rising edge of MDC, so that the master finds it steady at the end of the high half:
+
+```verilog
+always @(posedge mdc) begin
+    #10;                                      // just after the edge, as a PHY would
+    if (op == 2'b10 && phy_addr == 5'd1 && frame_bit >= 15) begin
+        phy_drive = 1'b1;
+        phy_bit = (frame_bit == 15) ? 1'b0 : regs[reg_addr][31 - frame_bit];
+    end else begin
+        phy_drive = 1'b0;
+    end
+end
+```
+
+Bit 15 is the second turnaround bit, a 0; bits 16 to 31 are the register, most significant first. The same `frame_bit` sorts the master's bits into fields as they arrive:
+
+```verilog
+if (frame_bit == 2 || frame_bit == 3) op = {op[0], mdio_i};
+if (frame_bit >= 4 && frame_bit <= 8) phy_addr = {phy_addr[3:0], mdio_i};
+if (frame_bit >= 9 && frame_bit <= 13) reg_addr = {reg_addr[3:0], mdio_i};
+if (frame_bit == 14 && op == 2'b10 && mdio_t !== 1'b1)
+    errors = errors + 1;                 // a read must let go of the line here
+if (frame_bit >= 16) wdata = {wdata[14:0], mdio_i};
+```
+
+**The plan for your testbench.** A clock, `prescale` at 3 to keep the simulation short, the wire model, and the PHY model: preamble count, fields, a register array, and a check that `mdio_t` is high at the first turnaround bit of every read. Then write two registers of a PHY at address 1, read both back, and read a register the testbench filled in before the start. A preamble of at least 32 ones, the right addresses in the right order, and the data in `data_out` are the checks.
+
+## Summary
+
+- A PHY's registers are reached over MDIO: a clock from the FPGA and one shared data wire, a 64-bit frame per access.
+- A frame is 32 ones, start `01`, the operation, the PHY and register addresses, a turnaround and 16 data bits.
+- `mdio_master` paces itself with `count_reg` and `cycle_reg` and acts once per bit, at the start of MDC's low half.
+- One shift of `{mdio_o, data_reg}` sends a bit and receives one; a read lets go of the line at the turnaround.
+
+:::quiz
+Why does the master release MDIO at the first turnaround bit, and not at the start of the data?
+:::answer
+The PHY drives the second turnaround bit, a `0`, as well as the data. The first bit is the gap between the two drivers: nobody drives it, the pull-up holds it high, and neither side ever drives against the other.
+:::
+
+@@ task
+Finish `mdio_master`: the starter has its ports, registers, the pacing of MDC, the state IDLE and the clocked block. Write the states PREAMBLE and TRANSFER.
+
+## The design
+
+Module `mdio_master`:
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk`, `rst` | input | 1, 1 | system clock and synchronous reset |
+| `cmd_phy_addr`, `cmd_reg_addr` | input | 5, 5 | the PHY and the register |
+| `cmd_data` | input | 16 | the data of a write |
+| `cmd_opcode` | input | 2 | `01` write, `10` read |
+| `cmd_valid`, `cmd_ready` | input, output | 1, 1 | the command handshake |
+| `data_out`, `data_out_valid`, `data_out_ready` | output, output, input | 16, 1, 1 | the result of a read |
+| `mdc_o` | output | 1 | MDC |
+| `mdio_i`, `mdio_o`, `mdio_t` | input, output, output | 1, 1, 1 | the MDIO wire: what is on it, what to drive, 1 to let go |
+| `busy` | output | 1 | a frame is under way |
+| `prescale` | input | 8 | each half of MDC lasts `prescale + 1` cycles |
+
+1. The state machine acts once per bit, in the branch where `count_reg` is 0 and `cycle_reg` is 0. Every state you write sets `cycle_next` to 1 and `count_next` to `prescale`.
+2. PREAMBLE: while `bit_count_reg` is above 1, count it down and stay. Otherwise set it to 32, do `{mdio_o_next, data_next} = {data_reg, mdio_i_reg}` and go to TRANSFER. IDLE has already driven the first one, so the line carries 32 ones.
+3. TRANSFER: for a read (`op_reg` `10` or `11`), set `mdio_t_next` when `bit_count_reg` is 19. While `bit_count_reg` is above 1, count it down, shift as in PREAMBLE, and stay. Otherwise, for a read, set `data_out_next` to `data_reg[15:0]` and `data_out_valid_next`; release the line (`mdio_t_next`) and go to IDLE.
+
+4. Reads need `prescale` of 1 or more. With 0, each half of MDC is one clock long, and the master samples the line on the very edge on which the PHY starts to answer; the tests never use 0 for a read.
+
+Why this module: the board bring-up uses it to read the PHY's link status and to set its RGMII delays.
+
+## The testbench
+
+Module `tb`. Play the PHY at address 1: decode each frame on the rising edge of MDC, keep a register array, answer reads just after the rising edge. Write registers, read them back, and check the preamble, the addresses and the turnaround. The planted bugs are:
+
+- a master that sends a preamble of 31 ones
+- a master that lets go of the line one bit late in a read
+- a master that takes the read data from the wrong bits of `data_reg`
+- a master that sends the register address where the PHY address belongs, and the other way round
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// MDIO master (IEEE 802.3 clause 22): reads and writes one PHY register per command
+module mdio_master (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [4:0]  cmd_phy_addr,
+    input  wire [4:0]  cmd_reg_addr,
+    input  wire [15:0] cmd_data,
+    input  wire [1:0]  cmd_opcode,
+    input  wire        cmd_valid,
+    output wire        cmd_ready,
+
+    output wire [15:0] data_out,
+    output wire        data_out_valid,
+    input  wire        data_out_ready,
+
+    output wire        mdc_o,
+    input  wire        mdio_i,
+    output wire        mdio_o,
+    output wire        mdio_t,
+
+    output wire        busy,
+
+    input  wire [7:0]  prescale
+);
+
+localparam [1:0]
+    STATE_IDLE = 2'd0,
+    STATE_PREAMBLE = 2'd1,
+    STATE_TRANSFER = 2'd2;
+
+reg [1:0] state_reg = STATE_IDLE, state_next;
+
+reg [7:0] count_reg = 8'd0, count_next;
+reg [5:0] bit_count_reg = 6'd0, bit_count_next;
+reg cycle_reg = 1'b0, cycle_next;
+
+reg [31:0] data_reg = 32'd0, data_next;
+reg [1:0] op_reg = 2'b00, op_next;
+
+reg cmd_ready_reg = 1'b0, cmd_ready_next;
+reg [15:0] data_out_reg = 16'd0, data_out_next;
+reg data_out_valid_reg = 1'b0, data_out_valid_next;
+
+reg mdio_i_reg = 1'b1;
+reg mdc_o_reg = 1'b0, mdc_o_next;
+reg mdio_o_reg = 1'b0, mdio_o_next;
+reg mdio_t_reg = 1'b1, mdio_t_next;
+reg busy_reg = 1'b0;
+
+assign cmd_ready = cmd_ready_reg;
+assign data_out = data_out_reg;
+assign data_out_valid = data_out_valid_reg;
+assign mdc_o = mdc_o_reg;
+assign mdio_o = mdio_o_reg;
+assign mdio_t = mdio_t_reg;
+assign busy = busy_reg;
+
+always @* begin
+    state_next = STATE_IDLE;
+    count_next = count_reg;
+    bit_count_next = bit_count_reg;
+    cycle_next = cycle_reg;
+    data_next = data_reg;
+    op_next = op_reg;
+    cmd_ready_next = 1'b0;
+    data_out_next = data_out_reg;
+    data_out_valid_next = data_out_valid_reg & ~data_out_ready;
+    mdc_o_next = mdc_o_reg;
+    mdio_o_next = mdio_o_reg;
+    mdio_t_next = mdio_t_reg;
+
+    if (count_reg > 8'd0) begin
+        // wait out the current half of an MDC cycle
+        count_next = count_reg - 8'd1;
+        state_next = state_reg;
+    end else if (cycle_reg) begin
+        // second half of a bit: MDC high, the PHY samples
+        cycle_next = 1'b0;
+        mdc_o_next = 1'b1;
+        count_next = prescale;
+        state_next = state_reg;
+    end else begin
+        // first half of the next bit: MDC low, the next bit goes out
+        mdc_o_next = 1'b0;
+        case (state_reg)
+            STATE_IDLE: begin
+                cmd_ready_next = ~data_out_valid;
+                if (cmd_ready & cmd_valid) begin
+                    cmd_ready_next = 1'b0;
+                    data_next = {2'b01, cmd_opcode, cmd_phy_addr, cmd_reg_addr, 2'b10, cmd_data};
+                    op_next = cmd_opcode;
+                    mdio_t_next = 1'b0;
+                    mdio_o_next = 1'b1;
+                    bit_count_next = 6'd32;
+                    cycle_next = 1'b1;
+                    count_next = prescale;
+                    state_next = STATE_PREAMBLE;
+                end else begin
+                    state_next = STATE_IDLE;
+                end
+            end
+            // Your code here: STATE_PREAMBLE (32 ones, then the first bit of data_reg) and
+            // STATE_TRANSFER (the rest of data_reg, letting go of the line at the turnaround of a read,
+            // and data_out at the end of a read).
+            default: begin
+                state_next = STATE_IDLE;
+            end
+        endcase
+    end
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    count_reg <= count_next;
+    bit_count_reg <= bit_count_next;
+    cycle_reg <= cycle_next;
+    cmd_ready_reg <= cmd_ready_next;
+    data_out_valid_reg <= data_out_valid_next;
+    mdc_o_reg <= mdc_o_next;
+    mdio_o_reg <= mdio_o_next;
+    mdio_t_reg <= mdio_t_next;
+    busy_reg <= (state_next != STATE_IDLE || count_reg != 0 || cycle_reg || mdc_o);
+
+    data_reg <= data_next;
+    op_reg <= op_next;
+    data_out_reg <= data_out_next;
+    mdio_i_reg <= mdio_i;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        count_reg <= 8'd0;
+        bit_count_reg <= 6'd0;
+        cycle_reg <= 1'b0;
+        cmd_ready_reg <= 1'b0;
+        data_out_valid_reg <= 1'b0;
+        mdc_o_reg <= 1'b0;
+        mdio_o_reg <= 1'b0;
+        mdio_t_reg <= 1'b1;
+        busy_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// MDIO master (IEEE 802.3 clause 22): reads and writes one PHY register per command
+module mdio_master (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [4:0]  cmd_phy_addr,
+    input  wire [4:0]  cmd_reg_addr,
+    input  wire [15:0] cmd_data,
+    input  wire [1:0]  cmd_opcode,
+    input  wire        cmd_valid,
+    output wire        cmd_ready,
+
+    output wire [15:0] data_out,
+    output wire        data_out_valid,
+    input  wire        data_out_ready,
+
+    output wire        mdc_o,
+    input  wire        mdio_i,
+    output wire        mdio_o,
+    output wire        mdio_t,
+
+    output wire        busy,
+
+    input  wire [7:0]  prescale
+);
+
+localparam [1:0]
+    STATE_IDLE = 2'd0,
+    STATE_PREAMBLE = 2'd1,
+    STATE_TRANSFER = 2'd2;
+
+reg [1:0] state_reg = STATE_IDLE, state_next;
+
+reg [7:0] count_reg = 8'd0, count_next;
+reg [5:0] bit_count_reg = 6'd0, bit_count_next;
+reg cycle_reg = 1'b0, cycle_next;
+
+reg [31:0] data_reg = 32'd0, data_next;
+reg [1:0] op_reg = 2'b00, op_next;
+
+reg cmd_ready_reg = 1'b0, cmd_ready_next;
+reg [15:0] data_out_reg = 16'd0, data_out_next;
+reg data_out_valid_reg = 1'b0, data_out_valid_next;
+
+reg mdio_i_reg = 1'b1;
+reg mdc_o_reg = 1'b0, mdc_o_next;
+reg mdio_o_reg = 1'b0, mdio_o_next;
+reg mdio_t_reg = 1'b1, mdio_t_next;
+reg busy_reg = 1'b0;
+
+assign cmd_ready = cmd_ready_reg;
+assign data_out = data_out_reg;
+assign data_out_valid = data_out_valid_reg;
+assign mdc_o = mdc_o_reg;
+assign mdio_o = mdio_o_reg;
+assign mdio_t = mdio_t_reg;
+assign busy = busy_reg;
+
+always @* begin
+    state_next = STATE_IDLE;
+    count_next = count_reg;
+    bit_count_next = bit_count_reg;
+    cycle_next = cycle_reg;
+    data_next = data_reg;
+    op_next = op_reg;
+    cmd_ready_next = 1'b0;
+    data_out_next = data_out_reg;
+    data_out_valid_next = data_out_valid_reg & ~data_out_ready;
+    mdc_o_next = mdc_o_reg;
+    mdio_o_next = mdio_o_reg;
+    mdio_t_next = mdio_t_reg;
+
+    if (count_reg > 8'd0) begin
+        // wait out the current half of an MDC cycle
+        count_next = count_reg - 8'd1;
+        state_next = state_reg;
+    end else if (cycle_reg) begin
+        // second half of a bit: MDC high, the PHY samples
+        cycle_next = 1'b0;
+        mdc_o_next = 1'b1;
+        count_next = prescale;
+        state_next = state_reg;
+    end else begin
+        // first half of the next bit: MDC low, the next bit goes out
+        mdc_o_next = 1'b0;
+        case (state_reg)
+            STATE_IDLE: begin
+                cmd_ready_next = ~data_out_valid;
+                if (cmd_ready & cmd_valid) begin
+                    cmd_ready_next = 1'b0;
+                    data_next = {2'b01, cmd_opcode, cmd_phy_addr, cmd_reg_addr, 2'b10, cmd_data};
+                    op_next = cmd_opcode;
+                    mdio_t_next = 1'b0;
+                    mdio_o_next = 1'b1;
+                    bit_count_next = 6'd32;
+                    cycle_next = 1'b1;
+                    count_next = prescale;
+                    state_next = STATE_PREAMBLE;
+                end else begin
+                    state_next = STATE_IDLE;
+                end
+            end
+            STATE_PREAMBLE: begin
+                // 32 ones, then the first bit of the frame
+                cycle_next = 1'b1;
+                count_next = prescale;
+                if (bit_count_reg > 6'd1) begin
+                    bit_count_next = bit_count_reg - 6'd1;
+                    state_next = STATE_PREAMBLE;
+                end else begin
+                    bit_count_next = 6'd32;
+                    {mdio_o_next, data_next} = {data_reg, mdio_i_reg};
+                    state_next = STATE_TRANSFER;
+                end
+            end
+            STATE_TRANSFER: begin
+                // the frame, most significant bit first; what the PHY drives shifts in at the bottom
+                cycle_next = 1'b1;
+                count_next = prescale;
+                if ((op_reg == 2'b10 || op_reg == 2'b11) && bit_count_reg == 6'd19) begin
+                    mdio_t_next = 1'b1;             // a read: let go of the line for the turnaround
+                end
+                if (bit_count_reg > 6'd1) begin
+                    bit_count_next = bit_count_reg - 6'd1;
+                    {mdio_o_next, data_next} = {data_reg, mdio_i_reg};
+                    state_next = STATE_TRANSFER;
+                end else begin
+                    if (op_reg == 2'b10 || op_reg == 2'b11) begin
+                        data_out_next = data_reg[15:0];
+                        data_out_valid_next = 1'b1;
+                    end
+                    mdio_t_next = 1'b1;
+                    state_next = STATE_IDLE;
+                end
+            end
+            default: begin
+                state_next = STATE_IDLE;
+            end
+        endcase
+    end
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    count_reg <= count_next;
+    bit_count_reg <= bit_count_next;
+    cycle_reg <= cycle_next;
+    cmd_ready_reg <= cmd_ready_next;
+    data_out_valid_reg <= data_out_valid_next;
+    mdc_o_reg <= mdc_o_next;
+    mdio_o_reg <= mdio_o_next;
+    mdio_t_reg <= mdio_t_next;
+    busy_reg <= (state_next != STATE_IDLE || count_reg != 0 || cycle_reg || mdc_o);
+
+    data_reg <= data_next;
+    op_reg <= op_next;
+    data_out_reg <= data_out_next;
+    mdio_i_reg <= mdio_i;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        count_reg <= 8'd0;
+        bit_count_reg <= 6'd0;
+        cycle_reg <= 1'b0;
+        cmd_ready_reg <= 1'b0;
+        data_out_valid_reg <= 1'b0;
+        mdc_o_reg <= 1'b0;
+        mdio_o_reg <= 1'b0;
+        mdio_t_reg <= 1'b1;
+        busy_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk = 1'b0;
+reg        rst = 1'b1;
+always #4 clk = ~clk;
+
+reg  [4:0]  cmd_phy_addr = 5'd0;
+reg  [4:0]  cmd_reg_addr = 5'd0;
+reg  [15:0] cmd_data = 16'd0;
+reg  [1:0]  cmd_opcode = 2'd0;
+reg         cmd_valid = 1'b0;
+wire        cmd_ready;
+wire [15:0] data_out;
+wire        data_out_valid;
+wire        mdc, mdio_o, mdio_t, busy;
+wire        mdio_i;
+reg         phy_drive = 1'b0;
+reg         phy_bit = 1'b1;
+
+// the wire: the master drives unless it lets go; then the PHY, or the pull-up
+assign mdio_i = mdio_t ? (phy_drive ? phy_bit : 1'b1) : mdio_o;
+
+mdio_master dut (
+    .clk(clk), .rst(rst),
+    .cmd_phy_addr(cmd_phy_addr), .cmd_reg_addr(cmd_reg_addr), .cmd_data(cmd_data),
+    .cmd_opcode(cmd_opcode), .cmd_valid(cmd_valid), .cmd_ready(cmd_ready),
+    .data_out(data_out), .data_out_valid(data_out_valid), .data_out_ready(1'b1),
+    .mdc_o(mdc), .mdio_i(mdio_i), .mdio_o(mdio_o), .mdio_t(mdio_t),
+    .busy(busy), .prescale(8'd3)
+);
+
+integer errors = 0;
+
+// ---- the PHY, at address 1: one bit per rising edge of MDC
+reg [15:0] regs [0:31];
+integer    ones = 0;
+integer    frame_bit = -1;           // the number of the next bit of the frame, -1 in the preamble
+reg [1:0]  op = 2'b00;
+reg [4:0]  phy_addr = 5'd0, reg_addr = 5'd0;
+reg [15:0] wdata = 16'd0;
+
+always @(posedge mdc) begin
+    if (frame_bit < 0) begin
+        if (mdio_i == 1'b1) begin
+            ones = ones + 1;
+        end else begin
+            if (ones < 32) begin
+                $display("t=%0d ns: a preamble of only %0d ones", $time, ones);
+                errors = errors + 1;
+            end
+            frame_bit = 1;           // that 0 was bit 0, the first start bit
+        end
+    end else begin
+        if (frame_bit == 1 && mdio_i !== 1'b1) begin
+            $display("t=%0d ns: the start bits are not 01", $time);
+            errors = errors + 1;
+        end
+        if (frame_bit == 2 || frame_bit == 3) op = {op[0], mdio_i};
+        if (frame_bit >= 4 && frame_bit <= 8) phy_addr = {phy_addr[3:0], mdio_i};
+        if (frame_bit >= 9 && frame_bit <= 13) reg_addr = {reg_addr[3:0], mdio_i};
+        if (frame_bit == 14 && op == 2'b10 && mdio_t !== 1'b1) begin
+            $display("t=%0d ns: the master still drives at the first turnaround bit of a read", $time);
+            errors = errors + 1;
+        end
+        if (frame_bit >= 16) wdata = {wdata[14:0], mdio_i};
+        if (frame_bit == 31) begin
+            if (op == 2'b01 && phy_addr == 5'd1) regs[reg_addr] = wdata;
+            frame_bit = -1;
+            ones = 0;
+        end else begin
+            frame_bit = frame_bit + 1;
+        end
+    end
+end
+
+// answering a read: just after each rising edge, the next bit; the second turnaround bit is 0
+always @(posedge mdc) begin
+    #10;
+    if (op == 2'b10 && phy_addr == 5'd1 && frame_bit >= 15) begin
+        phy_drive = 1'b1;
+        phy_bit = (frame_bit == 15) ? 1'b0 : regs[reg_addr][31 - frame_bit];
+    end else begin
+        phy_drive = 1'b0;
+    end
+end
+
+// ---- the host side
+reg [15:0] last_read = 16'd0;
+always @(posedge clk) if (data_out_valid) last_read = data_out;
+
+task mdio_cmd;               // one command; returns when the frame is over
+    input [1:0]  opcode;
+    input [4:0]  pa;
+    input [4:0]  ra;
+    input [15:0] d;
+    begin
+        @(negedge clk);
+        cmd_opcode = opcode;
+        cmd_phy_addr = pa;
+        cmd_reg_addr = ra;
+        cmd_data = d;
+        cmd_valid = 1'b1;
+        @(posedge clk);
+        while (!cmd_ready) @(posedge clk);
+        @(negedge clk);
+        cmd_valid = 1'b0;
+        @(negedge clk);
+        while (busy) @(negedge clk);
+        repeat (4) @(negedge clk);
+    end
+endtask
+
+task expect_read;
+    input [4:0]  ra;
+    input [15:0] want;
+    begin
+        mdio_cmd(2'b10, 5'd1, ra, 16'd0);
+        if (last_read !== want) begin
+            $display("t=%0d ns: register %0d read as %h, expected %h", $time, ra, last_read, want);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    regs[2] = 16'h0F0F;
+    repeat (4) @(negedge clk);
+    rst = 1'b0;
+
+    // Story: two writes, then three reads, the last of a register the PHY already had. A
+    // preamble of 31 ones fails on the first frame; addresses swapped send every access to
+    // another PHY; a master that lets go a bit late fails the turnaround check; data taken
+    // from the wrong bits fails every read.
+    mdio_cmd(2'b01, 5'd1, 5'd3, 16'hA5C3);
+    mdio_cmd(2'b01, 5'd1, 5'd9, 16'h1234);
+    expect_read(5'd3, 16'hA5C3);
+    expect_read(5'd9, 16'h1234);
+    expect_read(5'd2, 16'h0F0F);
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+Two states and one shift. PREAMBLE only counts; its last step and every step of TRANSFER shift `{mdio_o, data_reg}` left by one, sending the top bit and taking in what is on the wire, so that after 32 steps a read's data is in the bottom half of `data_reg`. The read lets go of the line at the first turnaround bit, which is where `bit_count_reg` reaches 19.
+
+The model testbench's PHY numbers the bits of each frame as they come and checks each field where it belongs.
+
+- **Counting the preamble** catches the 31 ones on the first frame. Later frames show one more, because the master runs MDC one cycle past the end of a frame, so the check is "at least 32", as the standard asks.
+- **Checking `mdio_t` at bit 14 of a read** catches the master that lets go late; on the wire it would look the same, because it drives the 1 that the pull-up would give.
+- **Reading back what was written** catches the data taken from the wrong bits, and the swapped addresses, which send every access to PHY 3 or 9, where nobody answers.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg clk = 1'b0;
+always #4 clk = ~clk;
+reg go = 1'b0;
+integer errors = 0;
+
+// the fastest MDC a PHY can answer (prescale 1: with 0 the master samples a read at the very
+// edge on which the PHY starts to drive it) and a slower one; each with its own PHY model
+tb_mdio_side #(.PRESCALE(1), .PHY(5'd1), .SEED(71)) fast (.clk(clk), .go(go));
+tb_mdio_side #(.PRESCALE(5), .PHY(5'd17), .SEED(72)) slow (.clk(clk), .go(go));
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    #20 go = 1'b1;
+    wait (fast.dir_done && slow.dir_done);
+    $dumpoff;
+    wait (fast.done && slow.done);
+    errors = fast.errors + slow.errors;
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+// one mdio_master with a PHY model at address PHY: frames decoded on the rising edge of MDC,
+// reads answered just after it, and the length of each half of MDC measured
+module tb_mdio_side #(
+    parameter PRESCALE = 0,
+    parameter [4:0] PHY = 5'd1,
+    parameter SEED = 1
+) (
+    input wire clk,
+    input wire go
+);
+
+reg         rst = 1'b1;
+reg  [4:0]  cmd_phy_addr = 5'd0, cmd_reg_addr = 5'd0;
+reg  [15:0] cmd_data = 16'd0;
+reg  [1:0]  cmd_opcode = 2'd0;
+reg         cmd_valid = 1'b0;
+reg         data_out_ready = 1'b1;
+wire        cmd_ready, data_out_valid, mdc, mdio_o, mdio_t, busy, mdio_i;
+wire [15:0] data_out;
+reg         phy_drive = 1'b0, phy_bit = 1'b1;
+assign mdio_i = mdio_t ? (phy_drive ? phy_bit : 1'b1) : mdio_o;
+
+mdio_master dut (
+    .clk(clk), .rst(rst),
+    .cmd_phy_addr(cmd_phy_addr), .cmd_reg_addr(cmd_reg_addr), .cmd_data(cmd_data),
+    .cmd_opcode(cmd_opcode), .cmd_valid(cmd_valid), .cmd_ready(cmd_ready),
+    .data_out(data_out), .data_out_valid(data_out_valid), .data_out_ready(data_out_ready),
+    .mdc_o(mdc), .mdio_i(mdio_i), .mdio_o(mdio_o), .mdio_t(mdio_t),
+    .busy(busy), .prescale(PRESCALE[7:0])
+);
+
+integer errors = 0;
+reg     dir_done = 1'b0, done = 1'b0;
+integer seed = SEED;
+
+task automatic fail;
+    input [8*56-1:0] what;
+    begin
+        if (errors < 6) $display("t=%0d ns: [%m] %0s", $time, what);
+        errors = errors + 1;
+    end
+endtask
+
+// the PHY
+reg [15:0] regs [0:31];
+integer    ones = 0, frame_bit = -1, frames = 0;
+reg [1:0]  op = 2'b00;
+reg [4:0]  pa = 5'd0, ra = 5'd0;
+reg [15:0] wdata = 16'd0;
+always @(posedge mdc) begin
+    if (frame_bit < 0) begin
+        if (mdio_i === 1'b1) ones = ones + 1;
+        else begin
+            if (ones < 32) fail("a preamble of fewer than 32 ones");
+            frame_bit = 1;
+        end
+    end else begin
+        if (frame_bit == 1 && mdio_i !== 1'b1) fail("the start bits are not 01");
+        if (frame_bit == 2 || frame_bit == 3) op = {op[0], mdio_i};
+        if (frame_bit >= 4 && frame_bit <= 8) pa = {pa[3:0], mdio_i};
+        if (frame_bit >= 9 && frame_bit <= 13) ra = {ra[3:0], mdio_i};
+        if (frame_bit == 14 && op == 2'b10 && mdio_t !== 1'b1) fail("the master drives at the turnaround of a read");
+        if (frame_bit == 14 && op == 2'b01 && (mdio_t !== 1'b0 || mdio_i !== 1'b1)) fail("a write's turnaround is not 10");
+        if (frame_bit == 15 && op == 2'b01 && (mdio_t !== 1'b0 || mdio_i !== 1'b0)) fail("a write's turnaround is not 10");
+        if (frame_bit >= 16) wdata = {wdata[14:0], mdio_i};
+        if (frame_bit == 31) begin
+            if (op == 2'b01 && pa == PHY) regs[ra] = wdata;
+            frame_bit = -1;
+            ones = 0;
+            frames = frames + 1;
+        end else begin
+            frame_bit = frame_bit + 1;
+        end
+    end
+end
+always @(posedge mdc) begin
+    #4;
+    if (op == 2'b10 && pa == PHY && frame_bit >= 15) begin
+        phy_drive = 1'b1;
+        phy_bit = (frame_bit == 15) ? 1'b0 : regs[ra][31 - frame_bit];
+    end else begin
+        phy_drive = 1'b0;
+    end
+end
+
+// each half of MDC lasts PRESCALE + 1 cycles of clk, from the first rising edge of a frame on
+// (the low time before it is idle time)
+integer half = 0;
+reg     mdc_d = 1'b0;
+reg     checking = 1'b0;
+always @(posedge clk) begin
+    if (!rst) begin
+        if (mdc !== mdc_d) begin
+            if (checking && half != PRESCALE + 1) fail("half an MDC cycle of the wrong length");
+            half = 1;
+            if (mdc) checking = busy;
+        end else begin
+            half = half + 1;
+        end
+        if (!busy) checking = 1'b0;
+        mdc_d = mdc;
+    end
+end
+
+// the host
+reg [15:0] got = 16'd0;
+reg        got_new = 1'b0;
+always @(posedge clk) if (data_out_valid && data_out_ready) begin
+    got = data_out;
+    got_new = 1'b1;
+end
+
+task mdio_cmd;
+    input [1:0]  opc;
+    input [4:0]  p;
+    input [4:0]  r;
+    input [15:0] d;
+    integer t;
+    begin
+        @(negedge clk);
+        cmd_opcode = opc;
+        cmd_phy_addr = p;
+        cmd_reg_addr = r;
+        cmd_data = d;
+        cmd_valid = 1'b1;
+        got_new = 1'b0;
+        @(posedge clk);
+        t = 0;
+        while (!cmd_ready && t < 100) begin
+            @(posedge clk);
+            t = t + 1;
+        end
+        if (!cmd_ready) fail("cmd_ready never rose");
+        @(negedge clk);
+        cmd_valid = 1'b0;
+        t = 0;
+        @(negedge clk);
+        while (busy && t < 2000) begin
+            @(negedge clk);
+            t = t + 1;
+        end
+        if (busy) fail("busy never fell");
+        repeat (3) @(negedge clk);
+    end
+endtask
+
+reg [15:0] model [0:31];      // what the PHY's registers must hold
+integer i, n, r;
+reg [15:0] v;
+initial begin
+    for (i = 0; i < 32; i = i + 1) begin
+        regs[i] = $random(seed);
+        model[i] = regs[i];
+    end
+    wait (go);
+    repeat (4) @(negedge clk);
+    rst = 1'b0;
+
+    // directed: writes to two registers, read-backs, a register the PHY had, a read of another
+    // PHY (nobody answers: all ones), and a write to another PHY that must change nothing
+    mdio_cmd(2'b01, PHY, 5'd3, 16'hA5C3);
+    model[3] = 16'hA5C3;
+    mdio_cmd(2'b01, PHY, 5'd30, 16'h5A3C);
+    model[30] = 16'h5A3C;
+    for (r = 0; r < 4; r = r + 1) begin
+        i = (r == 0) ? 3 : (r == 1) ? 30 : (r == 2) ? 0 : 31;
+        mdio_cmd(2'b10, PHY, i, 16'd0);
+        if (!got_new || got !== model[i]) fail("a read returned the wrong value");
+    end
+    mdio_cmd(2'b10, PHY ^ 5'd2, 5'd3, 16'd0);
+    if (!got_new || got !== 16'hFFFF) fail("a read of an absent PHY did not return all ones");
+    mdio_cmd(2'b01, PHY ^ 5'd2, 5'd3, 16'h0000);
+    mdio_cmd(2'b10, PHY, 5'd3, 16'd0);
+    if (!got_new || got !== model[3]) fail("a write to another PHY changed this one");
+    // data_out waits while data_out_ready is low
+    data_out_ready = 1'b0;
+    mdio_cmd(2'b10, PHY, 5'd30, 16'd0);
+    repeat (5) @(negedge clk);
+    if (data_out_valid !== 1'b1 || data_out !== model[30]) fail("data_out did not wait for data_out_ready");
+    data_out_ready = 1'b1;
+    @(negedge clk);
+    dir_done = 1'b1;
+
+    // random accesses
+    for (n = 0; n < 40; n = n + 1) begin
+        r = $unsigned($random(seed)) % 32;
+        if ($unsigned($random(seed)) % 2) begin
+            v = $random(seed);
+            mdio_cmd(2'b01, PHY, r, v);
+            model[r] = v;
+        end else begin
+            mdio_cmd(2'b10, PHY, r, 16'd0);
+            if (!got_new || got !== model[r]) fail("a random read returned the wrong value");
+        end
+    end
+    done = 1'b1;
+end
+
+endmodule
+
+@@ mutant The preamble has 31 ones
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// MDIO master (IEEE 802.3 clause 22): reads and writes one PHY register per command
+module mdio_master (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [4:0]  cmd_phy_addr,
+    input  wire [4:0]  cmd_reg_addr,
+    input  wire [15:0] cmd_data,
+    input  wire [1:0]  cmd_opcode,
+    input  wire        cmd_valid,
+    output wire        cmd_ready,
+
+    output wire [15:0] data_out,
+    output wire        data_out_valid,
+    input  wire        data_out_ready,
+
+    output wire        mdc_o,
+    input  wire        mdio_i,
+    output wire        mdio_o,
+    output wire        mdio_t,
+
+    output wire        busy,
+
+    input  wire [7:0]  prescale
+);
+
+localparam [1:0]
+    STATE_IDLE = 2'd0,
+    STATE_PREAMBLE = 2'd1,
+    STATE_TRANSFER = 2'd2;
+
+reg [1:0] state_reg = STATE_IDLE, state_next;
+
+reg [7:0] count_reg = 8'd0, count_next;
+reg [5:0] bit_count_reg = 6'd0, bit_count_next;
+reg cycle_reg = 1'b0, cycle_next;
+
+reg [31:0] data_reg = 32'd0, data_next;
+reg [1:0] op_reg = 2'b00, op_next;
+
+reg cmd_ready_reg = 1'b0, cmd_ready_next;
+reg [15:0] data_out_reg = 16'd0, data_out_next;
+reg data_out_valid_reg = 1'b0, data_out_valid_next;
+
+reg mdio_i_reg = 1'b1;
+reg mdc_o_reg = 1'b0, mdc_o_next;
+reg mdio_o_reg = 1'b0, mdio_o_next;
+reg mdio_t_reg = 1'b1, mdio_t_next;
+reg busy_reg = 1'b0;
+
+assign cmd_ready = cmd_ready_reg;
+assign data_out = data_out_reg;
+assign data_out_valid = data_out_valid_reg;
+assign mdc_o = mdc_o_reg;
+assign mdio_o = mdio_o_reg;
+assign mdio_t = mdio_t_reg;
+assign busy = busy_reg;
+
+always @* begin
+    state_next = STATE_IDLE;
+    count_next = count_reg;
+    bit_count_next = bit_count_reg;
+    cycle_next = cycle_reg;
+    data_next = data_reg;
+    op_next = op_reg;
+    cmd_ready_next = 1'b0;
+    data_out_next = data_out_reg;
+    data_out_valid_next = data_out_valid_reg & ~data_out_ready;
+    mdc_o_next = mdc_o_reg;
+    mdio_o_next = mdio_o_reg;
+    mdio_t_next = mdio_t_reg;
+
+    if (count_reg > 8'd0) begin
+        // wait out the current half of an MDC cycle
+        count_next = count_reg - 8'd1;
+        state_next = state_reg;
+    end else if (cycle_reg) begin
+        // second half of a bit: MDC high, the PHY samples
+        cycle_next = 1'b0;
+        mdc_o_next = 1'b1;
+        count_next = prescale;
+        state_next = state_reg;
+    end else begin
+        // first half of the next bit: MDC low, the next bit goes out
+        mdc_o_next = 1'b0;
+        case (state_reg)
+            STATE_IDLE: begin
+                cmd_ready_next = ~data_out_valid;
+                if (cmd_ready & cmd_valid) begin
+                    cmd_ready_next = 1'b0;
+                    data_next = {2'b01, cmd_opcode, cmd_phy_addr, cmd_reg_addr, 2'b10, cmd_data};
+                    op_next = cmd_opcode;
+                    mdio_t_next = 1'b0;
+                    mdio_o_next = 1'b1;
+                    bit_count_next = 6'd31;
+                    cycle_next = 1'b1;
+                    count_next = prescale;
+                    state_next = STATE_PREAMBLE;
+                end else begin
+                    state_next = STATE_IDLE;
+                end
+            end
+            STATE_PREAMBLE: begin
+                // 32 ones, then the first bit of the frame
+                cycle_next = 1'b1;
+                count_next = prescale;
+                if (bit_count_reg > 6'd1) begin
+                    bit_count_next = bit_count_reg - 6'd1;
+                    state_next = STATE_PREAMBLE;
+                end else begin
+                    bit_count_next = 6'd32;
+                    {mdio_o_next, data_next} = {data_reg, mdio_i_reg};
+                    state_next = STATE_TRANSFER;
+                end
+            end
+            STATE_TRANSFER: begin
+                // the frame, most significant bit first; what the PHY drives shifts in at the bottom
+                cycle_next = 1'b1;
+                count_next = prescale;
+                if ((op_reg == 2'b10 || op_reg == 2'b11) && bit_count_reg == 6'd19) begin
+                    mdio_t_next = 1'b1;             // a read: let go of the line for the turnaround
+                end
+                if (bit_count_reg > 6'd1) begin
+                    bit_count_next = bit_count_reg - 6'd1;
+                    {mdio_o_next, data_next} = {data_reg, mdio_i_reg};
+                    state_next = STATE_TRANSFER;
+                end else begin
+                    if (op_reg == 2'b10 || op_reg == 2'b11) begin
+                        data_out_next = data_reg[15:0];
+                        data_out_valid_next = 1'b1;
+                    end
+                    mdio_t_next = 1'b1;
+                    state_next = STATE_IDLE;
+                end
+            end
+            default: begin
+                state_next = STATE_IDLE;
+            end
+        endcase
+    end
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    count_reg <= count_next;
+    bit_count_reg <= bit_count_next;
+    cycle_reg <= cycle_next;
+    cmd_ready_reg <= cmd_ready_next;
+    data_out_valid_reg <= data_out_valid_next;
+    mdc_o_reg <= mdc_o_next;
+    mdio_o_reg <= mdio_o_next;
+    mdio_t_reg <= mdio_t_next;
+    busy_reg <= (state_next != STATE_IDLE || count_reg != 0 || cycle_reg || mdc_o);
+
+    data_reg <= data_next;
+    op_reg <= op_next;
+    data_out_reg <= data_out_next;
+    mdio_i_reg <= mdio_i;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        count_reg <= 8'd0;
+        bit_count_reg <= 6'd0;
+        cycle_reg <= 1'b0;
+        cmd_ready_reg <= 1'b0;
+        data_out_valid_reg <= 1'b0;
+        mdc_o_reg <= 1'b0;
+        mdio_o_reg <= 1'b0;
+        mdio_t_reg <= 1'b1;
+        busy_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant A read lets go of the line one bit late
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// MDIO master (IEEE 802.3 clause 22): reads and writes one PHY register per command
+module mdio_master (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [4:0]  cmd_phy_addr,
+    input  wire [4:0]  cmd_reg_addr,
+    input  wire [15:0] cmd_data,
+    input  wire [1:0]  cmd_opcode,
+    input  wire        cmd_valid,
+    output wire        cmd_ready,
+
+    output wire [15:0] data_out,
+    output wire        data_out_valid,
+    input  wire        data_out_ready,
+
+    output wire        mdc_o,
+    input  wire        mdio_i,
+    output wire        mdio_o,
+    output wire        mdio_t,
+
+    output wire        busy,
+
+    input  wire [7:0]  prescale
+);
+
+localparam [1:0]
+    STATE_IDLE = 2'd0,
+    STATE_PREAMBLE = 2'd1,
+    STATE_TRANSFER = 2'd2;
+
+reg [1:0] state_reg = STATE_IDLE, state_next;
+
+reg [7:0] count_reg = 8'd0, count_next;
+reg [5:0] bit_count_reg = 6'd0, bit_count_next;
+reg cycle_reg = 1'b0, cycle_next;
+
+reg [31:0] data_reg = 32'd0, data_next;
+reg [1:0] op_reg = 2'b00, op_next;
+
+reg cmd_ready_reg = 1'b0, cmd_ready_next;
+reg [15:0] data_out_reg = 16'd0, data_out_next;
+reg data_out_valid_reg = 1'b0, data_out_valid_next;
+
+reg mdio_i_reg = 1'b1;
+reg mdc_o_reg = 1'b0, mdc_o_next;
+reg mdio_o_reg = 1'b0, mdio_o_next;
+reg mdio_t_reg = 1'b1, mdio_t_next;
+reg busy_reg = 1'b0;
+
+assign cmd_ready = cmd_ready_reg;
+assign data_out = data_out_reg;
+assign data_out_valid = data_out_valid_reg;
+assign mdc_o = mdc_o_reg;
+assign mdio_o = mdio_o_reg;
+assign mdio_t = mdio_t_reg;
+assign busy = busy_reg;
+
+always @* begin
+    state_next = STATE_IDLE;
+    count_next = count_reg;
+    bit_count_next = bit_count_reg;
+    cycle_next = cycle_reg;
+    data_next = data_reg;
+    op_next = op_reg;
+    cmd_ready_next = 1'b0;
+    data_out_next = data_out_reg;
+    data_out_valid_next = data_out_valid_reg & ~data_out_ready;
+    mdc_o_next = mdc_o_reg;
+    mdio_o_next = mdio_o_reg;
+    mdio_t_next = mdio_t_reg;
+
+    if (count_reg > 8'd0) begin
+        // wait out the current half of an MDC cycle
+        count_next = count_reg - 8'd1;
+        state_next = state_reg;
+    end else if (cycle_reg) begin
+        // second half of a bit: MDC high, the PHY samples
+        cycle_next = 1'b0;
+        mdc_o_next = 1'b1;
+        count_next = prescale;
+        state_next = state_reg;
+    end else begin
+        // first half of the next bit: MDC low, the next bit goes out
+        mdc_o_next = 1'b0;
+        case (state_reg)
+            STATE_IDLE: begin
+                cmd_ready_next = ~data_out_valid;
+                if (cmd_ready & cmd_valid) begin
+                    cmd_ready_next = 1'b0;
+                    data_next = {2'b01, cmd_opcode, cmd_phy_addr, cmd_reg_addr, 2'b10, cmd_data};
+                    op_next = cmd_opcode;
+                    mdio_t_next = 1'b0;
+                    mdio_o_next = 1'b1;
+                    bit_count_next = 6'd32;
+                    cycle_next = 1'b1;
+                    count_next = prescale;
+                    state_next = STATE_PREAMBLE;
+                end else begin
+                    state_next = STATE_IDLE;
+                end
+            end
+            STATE_PREAMBLE: begin
+                // 32 ones, then the first bit of the frame
+                cycle_next = 1'b1;
+                count_next = prescale;
+                if (bit_count_reg > 6'd1) begin
+                    bit_count_next = bit_count_reg - 6'd1;
+                    state_next = STATE_PREAMBLE;
+                end else begin
+                    bit_count_next = 6'd32;
+                    {mdio_o_next, data_next} = {data_reg, mdio_i_reg};
+                    state_next = STATE_TRANSFER;
+                end
+            end
+            STATE_TRANSFER: begin
+                // the frame, most significant bit first; what the PHY drives shifts in at the bottom
+                cycle_next = 1'b1;
+                count_next = prescale;
+                if ((op_reg == 2'b10 || op_reg == 2'b11) && bit_count_reg == 6'd18) begin
+                    mdio_t_next = 1'b1;             // a read: let go of the line for the turnaround
+                end
+                if (bit_count_reg > 6'd1) begin
+                    bit_count_next = bit_count_reg - 6'd1;
+                    {mdio_o_next, data_next} = {data_reg, mdio_i_reg};
+                    state_next = STATE_TRANSFER;
+                end else begin
+                    if (op_reg == 2'b10 || op_reg == 2'b11) begin
+                        data_out_next = data_reg[15:0];
+                        data_out_valid_next = 1'b1;
+                    end
+                    mdio_t_next = 1'b1;
+                    state_next = STATE_IDLE;
+                end
+            end
+            default: begin
+                state_next = STATE_IDLE;
+            end
+        endcase
+    end
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    count_reg <= count_next;
+    bit_count_reg <= bit_count_next;
+    cycle_reg <= cycle_next;
+    cmd_ready_reg <= cmd_ready_next;
+    data_out_valid_reg <= data_out_valid_next;
+    mdc_o_reg <= mdc_o_next;
+    mdio_o_reg <= mdio_o_next;
+    mdio_t_reg <= mdio_t_next;
+    busy_reg <= (state_next != STATE_IDLE || count_reg != 0 || cycle_reg || mdc_o);
+
+    data_reg <= data_next;
+    op_reg <= op_next;
+    data_out_reg <= data_out_next;
+    mdio_i_reg <= mdio_i;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        count_reg <= 8'd0;
+        bit_count_reg <= 6'd0;
+        cycle_reg <= 1'b0;
+        cmd_ready_reg <= 1'b0;
+        data_out_valid_reg <= 1'b0;
+        mdc_o_reg <= 1'b0;
+        mdio_o_reg <= 1'b0;
+        mdio_t_reg <= 1'b1;
+        busy_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The read data is taken from the wrong bits of data_reg
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// MDIO master (IEEE 802.3 clause 22): reads and writes one PHY register per command
+module mdio_master (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [4:0]  cmd_phy_addr,
+    input  wire [4:0]  cmd_reg_addr,
+    input  wire [15:0] cmd_data,
+    input  wire [1:0]  cmd_opcode,
+    input  wire        cmd_valid,
+    output wire        cmd_ready,
+
+    output wire [15:0] data_out,
+    output wire        data_out_valid,
+    input  wire        data_out_ready,
+
+    output wire        mdc_o,
+    input  wire        mdio_i,
+    output wire        mdio_o,
+    output wire        mdio_t,
+
+    output wire        busy,
+
+    input  wire [7:0]  prescale
+);
+
+localparam [1:0]
+    STATE_IDLE = 2'd0,
+    STATE_PREAMBLE = 2'd1,
+    STATE_TRANSFER = 2'd2;
+
+reg [1:0] state_reg = STATE_IDLE, state_next;
+
+reg [7:0] count_reg = 8'd0, count_next;
+reg [5:0] bit_count_reg = 6'd0, bit_count_next;
+reg cycle_reg = 1'b0, cycle_next;
+
+reg [31:0] data_reg = 32'd0, data_next;
+reg [1:0] op_reg = 2'b00, op_next;
+
+reg cmd_ready_reg = 1'b0, cmd_ready_next;
+reg [15:0] data_out_reg = 16'd0, data_out_next;
+reg data_out_valid_reg = 1'b0, data_out_valid_next;
+
+reg mdio_i_reg = 1'b1;
+reg mdc_o_reg = 1'b0, mdc_o_next;
+reg mdio_o_reg = 1'b0, mdio_o_next;
+reg mdio_t_reg = 1'b1, mdio_t_next;
+reg busy_reg = 1'b0;
+
+assign cmd_ready = cmd_ready_reg;
+assign data_out = data_out_reg;
+assign data_out_valid = data_out_valid_reg;
+assign mdc_o = mdc_o_reg;
+assign mdio_o = mdio_o_reg;
+assign mdio_t = mdio_t_reg;
+assign busy = busy_reg;
+
+always @* begin
+    state_next = STATE_IDLE;
+    count_next = count_reg;
+    bit_count_next = bit_count_reg;
+    cycle_next = cycle_reg;
+    data_next = data_reg;
+    op_next = op_reg;
+    cmd_ready_next = 1'b0;
+    data_out_next = data_out_reg;
+    data_out_valid_next = data_out_valid_reg & ~data_out_ready;
+    mdc_o_next = mdc_o_reg;
+    mdio_o_next = mdio_o_reg;
+    mdio_t_next = mdio_t_reg;
+
+    if (count_reg > 8'd0) begin
+        // wait out the current half of an MDC cycle
+        count_next = count_reg - 8'd1;
+        state_next = state_reg;
+    end else if (cycle_reg) begin
+        // second half of a bit: MDC high, the PHY samples
+        cycle_next = 1'b0;
+        mdc_o_next = 1'b1;
+        count_next = prescale;
+        state_next = state_reg;
+    end else begin
+        // first half of the next bit: MDC low, the next bit goes out
+        mdc_o_next = 1'b0;
+        case (state_reg)
+            STATE_IDLE: begin
+                cmd_ready_next = ~data_out_valid;
+                if (cmd_ready & cmd_valid) begin
+                    cmd_ready_next = 1'b0;
+                    data_next = {2'b01, cmd_opcode, cmd_phy_addr, cmd_reg_addr, 2'b10, cmd_data};
+                    op_next = cmd_opcode;
+                    mdio_t_next = 1'b0;
+                    mdio_o_next = 1'b1;
+                    bit_count_next = 6'd32;
+                    cycle_next = 1'b1;
+                    count_next = prescale;
+                    state_next = STATE_PREAMBLE;
+                end else begin
+                    state_next = STATE_IDLE;
+                end
+            end
+            STATE_PREAMBLE: begin
+                // 32 ones, then the first bit of the frame
+                cycle_next = 1'b1;
+                count_next = prescale;
+                if (bit_count_reg > 6'd1) begin
+                    bit_count_next = bit_count_reg - 6'd1;
+                    state_next = STATE_PREAMBLE;
+                end else begin
+                    bit_count_next = 6'd32;
+                    {mdio_o_next, data_next} = {data_reg, mdio_i_reg};
+                    state_next = STATE_TRANSFER;
+                end
+            end
+            STATE_TRANSFER: begin
+                // the frame, most significant bit first; what the PHY drives shifts in at the bottom
+                cycle_next = 1'b1;
+                count_next = prescale;
+                if ((op_reg == 2'b10 || op_reg == 2'b11) && bit_count_reg == 6'd19) begin
+                    mdio_t_next = 1'b1;             // a read: let go of the line for the turnaround
+                end
+                if (bit_count_reg > 6'd1) begin
+                    bit_count_next = bit_count_reg - 6'd1;
+                    {mdio_o_next, data_next} = {data_reg, mdio_i_reg};
+                    state_next = STATE_TRANSFER;
+                end else begin
+                    if (op_reg == 2'b10 || op_reg == 2'b11) begin
+                        data_out_next = data_reg[16:1];
+                        data_out_valid_next = 1'b1;
+                    end
+                    mdio_t_next = 1'b1;
+                    state_next = STATE_IDLE;
+                end
+            end
+            default: begin
+                state_next = STATE_IDLE;
+            end
+        endcase
+    end
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    count_reg <= count_next;
+    bit_count_reg <= bit_count_next;
+    cycle_reg <= cycle_next;
+    cmd_ready_reg <= cmd_ready_next;
+    data_out_valid_reg <= data_out_valid_next;
+    mdc_o_reg <= mdc_o_next;
+    mdio_o_reg <= mdio_o_next;
+    mdio_t_reg <= mdio_t_next;
+    busy_reg <= (state_next != STATE_IDLE || count_reg != 0 || cycle_reg || mdc_o);
+
+    data_reg <= data_next;
+    op_reg <= op_next;
+    data_out_reg <= data_out_next;
+    mdio_i_reg <= mdio_i;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        count_reg <= 8'd0;
+        bit_count_reg <= 6'd0;
+        cycle_reg <= 1'b0;
+        cmd_ready_reg <= 1'b0;
+        data_out_valid_reg <= 1'b0;
+        mdc_o_reg <= 1'b0;
+        mdio_o_reg <= 1'b0;
+        mdio_t_reg <= 1'b1;
+        busy_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The register address is sent where the PHY address belongs, and the other way round
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// MDIO master (IEEE 802.3 clause 22): reads and writes one PHY register per command
+module mdio_master (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [4:0]  cmd_phy_addr,
+    input  wire [4:0]  cmd_reg_addr,
+    input  wire [15:0] cmd_data,
+    input  wire [1:0]  cmd_opcode,
+    input  wire        cmd_valid,
+    output wire        cmd_ready,
+
+    output wire [15:0] data_out,
+    output wire        data_out_valid,
+    input  wire        data_out_ready,
+
+    output wire        mdc_o,
+    input  wire        mdio_i,
+    output wire        mdio_o,
+    output wire        mdio_t,
+
+    output wire        busy,
+
+    input  wire [7:0]  prescale
+);
+
+localparam [1:0]
+    STATE_IDLE = 2'd0,
+    STATE_PREAMBLE = 2'd1,
+    STATE_TRANSFER = 2'd2;
+
+reg [1:0] state_reg = STATE_IDLE, state_next;
+
+reg [7:0] count_reg = 8'd0, count_next;
+reg [5:0] bit_count_reg = 6'd0, bit_count_next;
+reg cycle_reg = 1'b0, cycle_next;
+
+reg [31:0] data_reg = 32'd0, data_next;
+reg [1:0] op_reg = 2'b00, op_next;
+
+reg cmd_ready_reg = 1'b0, cmd_ready_next;
+reg [15:0] data_out_reg = 16'd0, data_out_next;
+reg data_out_valid_reg = 1'b0, data_out_valid_next;
+
+reg mdio_i_reg = 1'b1;
+reg mdc_o_reg = 1'b0, mdc_o_next;
+reg mdio_o_reg = 1'b0, mdio_o_next;
+reg mdio_t_reg = 1'b1, mdio_t_next;
+reg busy_reg = 1'b0;
+
+assign cmd_ready = cmd_ready_reg;
+assign data_out = data_out_reg;
+assign data_out_valid = data_out_valid_reg;
+assign mdc_o = mdc_o_reg;
+assign mdio_o = mdio_o_reg;
+assign mdio_t = mdio_t_reg;
+assign busy = busy_reg;
+
+always @* begin
+    state_next = STATE_IDLE;
+    count_next = count_reg;
+    bit_count_next = bit_count_reg;
+    cycle_next = cycle_reg;
+    data_next = data_reg;
+    op_next = op_reg;
+    cmd_ready_next = 1'b0;
+    data_out_next = data_out_reg;
+    data_out_valid_next = data_out_valid_reg & ~data_out_ready;
+    mdc_o_next = mdc_o_reg;
+    mdio_o_next = mdio_o_reg;
+    mdio_t_next = mdio_t_reg;
+
+    if (count_reg > 8'd0) begin
+        // wait out the current half of an MDC cycle
+        count_next = count_reg - 8'd1;
+        state_next = state_reg;
+    end else if (cycle_reg) begin
+        // second half of a bit: MDC high, the PHY samples
+        cycle_next = 1'b0;
+        mdc_o_next = 1'b1;
+        count_next = prescale;
+        state_next = state_reg;
+    end else begin
+        // first half of the next bit: MDC low, the next bit goes out
+        mdc_o_next = 1'b0;
+        case (state_reg)
+            STATE_IDLE: begin
+                cmd_ready_next = ~data_out_valid;
+                if (cmd_ready & cmd_valid) begin
+                    cmd_ready_next = 1'b0;
+                    data_next = {2'b01, cmd_opcode, cmd_reg_addr, cmd_phy_addr, 2'b10, cmd_data};
+                    op_next = cmd_opcode;
+                    mdio_t_next = 1'b0;
+                    mdio_o_next = 1'b1;
+                    bit_count_next = 6'd32;
+                    cycle_next = 1'b1;
+                    count_next = prescale;
+                    state_next = STATE_PREAMBLE;
+                end else begin
+                    state_next = STATE_IDLE;
+                end
+            end
+            STATE_PREAMBLE: begin
+                // 32 ones, then the first bit of the frame
+                cycle_next = 1'b1;
+                count_next = prescale;
+                if (bit_count_reg > 6'd1) begin
+                    bit_count_next = bit_count_reg - 6'd1;
+                    state_next = STATE_PREAMBLE;
+                end else begin
+                    bit_count_next = 6'd32;
+                    {mdio_o_next, data_next} = {data_reg, mdio_i_reg};
+                    state_next = STATE_TRANSFER;
+                end
+            end
+            STATE_TRANSFER: begin
+                // the frame, most significant bit first; what the PHY drives shifts in at the bottom
+                cycle_next = 1'b1;
+                count_next = prescale;
+                if ((op_reg == 2'b10 || op_reg == 2'b11) && bit_count_reg == 6'd19) begin
+                    mdio_t_next = 1'b1;             // a read: let go of the line for the turnaround
+                end
+                if (bit_count_reg > 6'd1) begin
+                    bit_count_next = bit_count_reg - 6'd1;
+                    {mdio_o_next, data_next} = {data_reg, mdio_i_reg};
+                    state_next = STATE_TRANSFER;
+                end else begin
+                    if (op_reg == 2'b10 || op_reg == 2'b11) begin
+                        data_out_next = data_reg[15:0];
+                        data_out_valid_next = 1'b1;
+                    end
+                    mdio_t_next = 1'b1;
+                    state_next = STATE_IDLE;
+                end
+            end
+            default: begin
+                state_next = STATE_IDLE;
+            end
+        endcase
+    end
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    count_reg <= count_next;
+    bit_count_reg <= bit_count_next;
+    cycle_reg <= cycle_next;
+    cmd_ready_reg <= cmd_ready_next;
+    data_out_valid_reg <= data_out_valid_next;
+    mdc_o_reg <= mdc_o_next;
+    mdio_o_reg <= mdio_o_next;
+    mdio_t_reg <= mdio_t_next;
+    busy_reg <= (state_next != STATE_IDLE || count_reg != 0 || cycle_reg || mdc_o);
+
+    data_reg <= data_next;
+    op_reg <= op_next;
+    data_out_reg <= data_out_next;
+    mdio_i_reg <= mdio_i;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        count_reg <= 8'd0;
+        bit_count_reg <= 6'd0;
+        cycle_reg <= 1'b0;
+        cmd_ready_reg <= 1'b0;
+        data_out_valid_reg <= 1'b0;
+        mdc_o_reg <= 1'b0;
+        mdio_o_reg <= 1'b0;
+        mdio_t_reg <= 1'b1;
+        busy_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+PREAMBLE counts `bit_count_reg` down to 1 and then makes the first shift. TRANSFER makes the other shifts, and its last step ends a read by copying `data_reg[15:0]` into `data_out`.
+
+@@ hint
+Both states start with `cycle_next = 1'b1; count_next = prescale;`. The shift is `{mdio_o_next, data_next} = {data_reg, mdio_i_reg};`. In TRANSFER, `if ((op_reg == 2'b10 || op_reg == 2'b11) && bit_count_reg == 6'd19) mdio_t_next = 1'b1;` comes before the count.
+
+For the testbench: number the bits of each frame in the PHY model, starting at the first 0 after the preamble, and check `mdio_t` itself at the turnaround, not only the wire.
+
+@@ hint
+```verilog
+STATE_PREAMBLE: begin
+    cycle_next = 1'b1;
+    count_next = prescale;
+    if (bit_count_reg > 6'd1) begin
+        bit_count_next = bit_count_reg - 6'd1;
+        state_next = STATE_PREAMBLE;
+    end else begin
+        bit_count_next = 6'd32;
+        {mdio_o_next, data_next} = {data_reg, mdio_i_reg};
+        state_next = STATE_TRANSFER;
+    end
+end
+```

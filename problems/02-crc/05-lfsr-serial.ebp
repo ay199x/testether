@@ -1,0 +1,549 @@
+@@ meta
+title: The shift register that divides
+top: crc3_serial
+clock: clk
+source: rtl/lfsr.v calls this the Galois configuration and draws it in its header: a shift register with an XOR gate before each flip-flop whose power of x is in the polynomial, fed back from the top bit; CRC generators and checkers use it.
+
+@@ lesson
+## The same step, over and over
+
+Look again at the long division of the last problem. Every step does the same thing: look at the leading bit; if it is 1, XOR the generator under it; move one place to the right. A process that repeats the same small step on a few bits is exactly what a shift register with a little logic does. This one divides, one message bit per clock, and it is called a **linear feedback shift register**, an LFSR.
+
+## Three flip-flops and two XOR gates
+
+The register holds the running remainder, three bits for the generator `1011`. On each clock with a new bit:
+
+1. The **feedback** is the top bit of the register XOR the incoming message bit.
+2. The register shifts left by one, a 0 entering at the bottom.
+3. Wherever the generator has a 1 below its top term, here x^1 and x^0, the feedback is XORed in.
+
+```verilog
+// in the always @* block, on a clock with a message bit
+feedback = crc_reg[2] ^ data_in;
+crc_next = {crc_reg[1:0], 1'b0} ^ (feedback ? 3'b011 : 3'b000);
+```
+
+That is three flip-flops and two XOR gates, whatever the length of the message: a 1500-byte payload takes 12,000 clocks through the same five gates.
+
+## Trace it
+
+Here is the message `11010011` going through, starting from `000`:
+
+| Clock | Bit in | Feedback | Register after |
+|---|---|---|---|
+| 1 | 1 | 0 ^ 1 = 1 | `011` |
+| 2 | 1 | 0 ^ 1 = 1 | `101` |
+| 3 | 0 | 1 ^ 0 = 1 | `001` |
+| 4 | 1 | 0 ^ 1 = 1 | `001` |
+| 5 | 0 | 0 ^ 0 = 0 | `010` |
+| 6 | 0 | 0 ^ 0 = 0 | `100` |
+| 7 | 1 | 1 ^ 1 = 0 | `000` |
+| 8 | 1 | 0 ^ 1 = 1 | `011` |
+
+After eight clocks the register holds `011`, the remainder the long division found. Clock 3 shows the feedback at work: the bit in is 0, but the register's top bit is 1, so the generator is still subtracted.
+
+## Where did the three zeros go?
+
+The long division appended three zeros; this register never sees them. The message bit enters at the top, through the feedback, instead of at the bottom. A bit that entered at the bottom would need three more clocks to reach the top, and those three clocks are exactly the three zeros. Entering at the top skips the wait, so the remainder is ready the moment the last bit has gone in.
+
+The other way round shows where it stops working:
+
+```verilog
+// the bit enters at the bottom: the remainder of the message alone, without the zeros
+crc_next = {crc_reg[1:0], data_in} ^ (crc_reg[2] ? 3'b011 : 3'b000);
+```
+
+This is a correct divider too, but of the message by itself. For `11010011` it ends at `001`, the same wrong answer as dividing without the zeros. It would be right only after clocking three extra zero bits through.
+
+> **For advanced readers:** this form, with an XOR gate between flip-flops wherever the polynomial has a term, is the **Galois** form. The **Fibonacci** form collects all the taps into one XOR in front of the first flip-flop instead. Both produce the same sequences in different orders; CRCs use Galois, while scramblers and test-pattern generators often use Fibonacci. `lfsr.v` builds both.
+
+## Only when there is a bit
+
+A shift register that divides must move exactly once per message bit. Bits do not arrive on every clock, so the register shifts only when `data_valid` is high, and holds otherwise:
+
+```verilog
+crc_next = crc_reg;
+if (data_valid) begin
+    crc_next = {crc_reg[1:0], 1'b0} ^ ((crc_reg[2] ^ data_in) ? 3'b011 : 3'b000);
+end
+```
+
+The clocked block is the usual one, with the reset that starts each new message from `000`:
+
+```verilog
+always @(posedge clk) begin
+    crc_reg <= crc_next;
+    if (rst) crc_reg <= 3'b000;
+end
+```
+
+A register that shifts on every clock gives the right answer only when the bits come back to back, so test it with gaps, and with `data_in` set to 1 during the gaps so that a stray shift shows.
+
+## Why not use the long division?
+
+The long division is pure logic, but it needs all eight message bits at once. A message that arrives one bit at a time would have to be collected first, and an Ethernet frame is up to 12,144 bits long. The shift register needs only the running remainder. The next problems speed it up to a byte per clock without changing the idea.
+
+## Testing: the same remainders by two routes
+
+You now have two implementations of one function: the division of the last problem and this register. That is the best kind of testbench model. Send every message bit by bit, with gaps, and compare the register with the division:
+
+```verilog
+for (k = 7; k >= 0; k = k - 1) begin
+    @(negedge clk);
+    data_in = msg[k];
+    data_valid = 1'b1;
+    if (($unsigned($random(seed)) % 3) == 0) begin
+        @(negedge clk);
+        data_valid = 1'b0;            // a gap, with data_in = 1
+        data_in = 1'b1;
+    end
+end
+```
+
+Reset between messages, so that each starts from `000`.
+
+**The plan for your testbench.** From the shell: the clock, `rst`, `data_in` and `data_valid`, the register, and a task that resets it and sends a message bit by bit, with an optional one-clock gap during which `data_in` is 1. Three stories: the lesson's trace, `11010011` giving `011`; `00000001` with a gap after its fourth bit; and a second message after a reset. Random messages against the long division, as above, can follow.
+
+## Summary
+
+- A Galois LFSR divides one bit per clock: feedback = top bit XOR data bit; shift; XOR the feedback into the polynomial's taps.
+- Entering the data through the feedback builds in the appended zeros.
+- The register shifts only on clocks with a bit; test with gaps.
+- Two implementations of the same function make each other's testbench model.
+
+:::quiz
+The register holds `100` and the next bit is 1. What does it hold after the clock?
+:::answer
+`000`. The feedback is 1 ^ 1 = 0, so the register just shifts: `100` becomes `000`.
+:::
+
+@@ task
+Build `crc3_serial`, which works out the 3-bit CRC of a message one bit per clock.
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk`, `rst` | input | 1 | clock, synchronous reset |
+| `data_in` | input | 1 | the next message bit, most significant bit first |
+| `data_valid` | input | 1 | `data_in` holds a bit on this edge |
+| `crc` | output | 3 | the remainder so far |
+
+1. `rst` sets the register to `000`.
+2. On an edge with `data_valid` high: the feedback is `crc[2] ^ data_in`; the register shifts left with a 0 entering at the bottom, and the feedback is XORed into bits 1 and 0 (the generator `1011`).
+3. On an edge with `data_valid` low the register holds.
+4. After the eight bits of a message, starting from `000`, `crc` equals the result of `crc3_comb` for that message.
+
+Why this module: the Ethernet CRC is this register with 32 bits, and the receive and transmit MACs both run it.
+
+## The testbench
+
+Your part of the design is only twelve lines, so the weight of this problem is on the testbench. Module `tb`. Send messages bit by bit, with gaps in `data_valid` and `data_in` set to 1 during the gaps, reset between messages, and compare with the long division of the last problem, written into the testbench. The planted bugs are:
+
+- a register that XORs the feedback into bits 2 and 0, the generator `1101`
+- a register whose data bit enters at the bottom instead of through the feedback
+- a register that shifts right
+- a register that shifts on every clock, ignoring `data_valid`
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module crc3_serial (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire       data_in,
+    input  wire       data_valid,
+    output wire [2:0] crc
+);
+
+reg [2:0] crc_reg = 3'b000, crc_next;
+
+assign crc = crc_reg;
+
+// Your code here: an always @* block that shifts the register when data_valid is high, and a
+// clocked block with the reset at the end.
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module crc3_serial (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire       data_in,
+    input  wire       data_valid,
+    output wire [2:0] crc
+);
+
+reg [2:0] crc_reg = 3'b000, crc_next;
+
+assign crc = crc_reg;
+
+always @* begin
+    crc_next = crc_reg;
+    if (data_valid) begin
+        // feedback = top bit XOR data bit; shift; XOR the feedback into the taps of 1011
+        crc_next = {crc_reg[1:0], 1'b0} ^ ((crc_reg[2] ^ data_in) ? 3'b011 : 3'b000);
+    end
+end
+
+always @(posedge clk) begin
+    crc_reg <= crc_next;
+
+    if (rst) begin
+        crc_reg <= 3'b000;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk = 1'b0;
+reg        rst = 1'b1;
+reg        data_in = 1'b0;
+reg        data_valid = 1'b0;
+wire [2:0] crc;
+
+integer errors = 0;
+integer k;
+
+crc3_serial dut (.clk(clk), .rst(rst), .data_in(data_in), .data_valid(data_valid), .crc(crc));
+
+always #4 clk = ~clk;
+
+// reset, then send a message bit by bit; gap_after is a bit number after which data_valid
+// drops for one clock with data_in = 1 (-1: no gap)
+task send;
+    input [7:0]   msg;
+    input integer gap_after;
+    input [2:0]   want;
+    begin
+        @(negedge clk);
+        rst = 1'b1;
+        @(negedge clk);
+        rst = 1'b0;
+        for (k = 7; k >= 0; k = k - 1) begin
+            data_in = msg[k];
+            data_valid = 1'b1;
+            @(negedge clk);
+            if (7 - k == gap_after) begin
+                data_valid = 1'b0;
+                data_in = 1'b1;
+                @(negedge clk);
+            end
+        end
+        data_valid = 1'b0;
+        if (crc !== want) begin
+            $display("t=%0d ns: crc of %b is %b, expected %b", $time, msg, crc, want);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (2) @(negedge clk);
+    rst = 1'b0;
+
+    // Story 1: the lesson's trace, 11010011 gives 011. The generator 1101 gives 010, a data
+    // bit entering at the bottom gives 001, and a right shift gives 010.
+    send(8'b11010011, -1, 3'b011);
+
+    // Story 2: 00000001 with a gap after its fourth bit, data_in = 1 during the gap. A
+    // register that shifts on every clock takes the stray 1 and ends at 010.
+    send(8'b00000001, 3, 3'b011);
+
+    // Story 3: a second message after a reset starts from 000 again.
+    send(8'b10110000, -1, 3'b000);
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+One line does the work: the feedback is the top bit XOR the data bit, the register shifts left, and where the generator `1011` has its lower terms, x^1 and x^0, the feedback is XORed in. Written as a constant, those taps are `3'b011`: the generator without its top bit, which is the bit shifting out. `crc_next = crc_reg` as the default makes the register hold on edges without a bit.
+
+The model testbench resets before each message and sends it bit by bit:
+
+- **Story 1, the lesson's trace,** catches the wrong taps (`010`), the data bit entering at the bottom (`001`) and a right shift (`010`).
+- **Story 2, a gap with `data_in` = 1,** catches a register that shifts on every clock: it takes the 1 as a ninth bit.
+- **Story 3, a message after a reset,** checks that the reset clears the remainder.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk = 1'b0;
+reg        rst = 1'b1;
+reg        data_in = 1'b0;
+reg        data_valid = 1'b0;
+wire [2:0] crc;
+
+crc3_serial dut (.clk(clk), .rst(rst), .data_in(data_in), .data_valid(data_valid), .crc(crc));
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer checks = 0;
+integer seed = 205;
+integer m, k, i;
+reg [10:0] work;
+reg [18:0] work19;
+reg [2:0]  held;
+
+// model: the long division, the message and three zeros divided by 1011
+function [2:0] divide;
+    input [7:0] d;
+    begin
+        work = {d, 3'b000};
+        for (i = 10; i >= 3; i = i - 1) begin
+            if (work[i]) work = work ^ (11'b1011 << (i - 3));
+        end
+        divide = work[2:0];
+    end
+endfunction
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (2) @(negedge clk);
+
+    // every message, twice: once back to back, once with random gaps (data_in random during
+    // them, and the register checked for holding)
+    for (m = 0; m < 512; m = m + 1) begin
+        @(negedge clk);
+        rst = 1'b1;
+        data_valid = 1'b0;
+        @(negedge clk);
+        rst = 1'b0;
+        if (crc !== 3'b000) begin
+            if (errors < 6) $display("t=%0d ns: after reset crc = %b, expected 000", $time, crc);
+            errors = errors + 1;
+        end
+        for (k = 7; k >= 0; k = k - 1) begin
+            data_in = m[k];
+            data_valid = 1'b1;
+            @(negedge clk);
+            while (m >= 256 && ($unsigned($random(seed)) % 3) == 0) begin
+                held = crc;
+                data_valid = 1'b0;
+                data_in = $random(seed);
+                @(negedge clk);
+                if (crc !== held) begin
+                    if (errors < 6) $display("t=%0d ns: crc changed from %b to %b with data_valid low", $time, held, crc);
+                    errors = errors + 1;
+                end
+            end
+        end
+        data_valid = 1'b0;
+        checks = checks + 1;
+        if (crc !== divide(m[7:0])) begin
+            if (errors < 6)
+                $display("t=%0d ns: crc of %b is %b, expected %b (%s)", $time, m[7:0], crc, divide(m[7:0]),
+                         (m >= 256) ? "with gaps" : "back to back");
+            errors = errors + 1;
+        end
+    end
+
+    // a long run without reset: two messages back to back are one 16-bit message
+    @(negedge clk);
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+    for (k = 15; k >= 0; k = k - 1) begin
+        data_in = (16'b1101001100000001 >> k) & 1;
+        data_valid = 1'b1;
+        @(negedge clk);
+    end
+    data_valid = 1'b0;
+    // model: the 16-bit message and three zeros, divided by long division
+    work19 = {16'b1101001100000001, 3'b000};
+    for (i = 18; i >= 3; i = i - 1) begin
+        if (work19[i]) work19 = work19 ^ (19'b1011 << (i - 3));
+    end
+    if (crc !== work19[2:0]) begin
+        $display("t=%0d ns: crc of a 16-bit message is %b, expected %b", $time, crc, work19[2:0]);
+        errors = errors + 1;
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches in %0d checks", errors, checks);
+    $finish;
+end
+
+endmodule
+
+@@ mutant XORs the feedback into bits 2 and 0: the generator 1101
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module crc3_serial (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire       data_in,
+    input  wire       data_valid,
+    output wire [2:0] crc
+);
+
+reg [2:0] crc_reg = 3'b000, crc_next;
+
+assign crc = crc_reg;
+
+always @* begin
+    crc_next = crc_reg;
+    if (data_valid) begin
+        crc_next = {crc_reg[1:0], 1'b0} ^ ((crc_reg[2] ^ data_in) ? 3'b101 : 3'b000);
+    end
+end
+
+always @(posedge clk) begin
+    crc_reg <= crc_next;
+
+    if (rst) begin
+        crc_reg <= 3'b000;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The data bit enters at the bottom instead of through the feedback
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module crc3_serial (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire       data_in,
+    input  wire       data_valid,
+    output wire [2:0] crc
+);
+
+reg [2:0] crc_reg = 3'b000, crc_next;
+
+assign crc = crc_reg;
+
+always @* begin
+    crc_next = crc_reg;
+    if (data_valid) begin
+        crc_next = {crc_reg[1:0], data_in} ^ (crc_reg[2] ? 3'b011 : 3'b000);
+    end
+end
+
+always @(posedge clk) begin
+    crc_reg <= crc_next;
+
+    if (rst) begin
+        crc_reg <= 3'b000;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Shifts right
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module crc3_serial (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire       data_in,
+    input  wire       data_valid,
+    output wire [2:0] crc
+);
+
+reg [2:0] crc_reg = 3'b000, crc_next;
+
+assign crc = crc_reg;
+
+always @* begin
+    crc_next = crc_reg;
+    if (data_valid) begin
+        crc_next = {1'b0, crc_reg[2:1]} ^ ((crc_reg[0] ^ data_in) ? 3'b011 : 3'b000);
+    end
+end
+
+always @(posedge clk) begin
+    crc_reg <= crc_next;
+
+    if (rst) begin
+        crc_reg <= 3'b000;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Shifts on every clock, ignoring data_valid
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module crc3_serial (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire       data_in,
+    input  wire       data_valid,
+    output wire [2:0] crc
+);
+
+reg [2:0] crc_reg = 3'b000, crc_next;
+
+assign crc = crc_reg;
+
+always @* begin
+    crc_next = {crc_reg[1:0], 1'b0} ^ ((crc_reg[2] ^ data_in) ? 3'b011 : 3'b000);
+end
+
+always @(posedge clk) begin
+    crc_reg <= crc_next;
+
+    if (rst) begin
+        crc_reg <= 3'b000;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+One line, on clocks with `data_valid`: feedback = top bit XOR data bit; shift left; XOR the feedback into the generator's lower taps.
+
+@@ hint
+The lower taps of `1011` are `3'b011`. Default `crc_next = crc_reg`, so the register holds without a bit. For the testbench: reset before each message, send it most significant bit first, put gaps in `data_valid` with `data_in` = 1 during them, and compare with the long division written as a function in the testbench.
+
+@@ hint
+```verilog
+crc_next = crc_reg;
+if (data_valid)
+    crc_next = {crc_reg[1:0], 1'b0} ^ ((crc_reg[2] ^ data_in) ? 3'b011 : 3'b000);
+```

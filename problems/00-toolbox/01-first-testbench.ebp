@@ -1,0 +1,501 @@
+@@ meta
+title: A register, and your first testbench
+top: reg_en
+clock: clk
+source: Every register in verilog-ethernet is a clocked always block whose synchronous reset comes last, as in rtl/axis_gmii_tx.v.
+
+@@ lesson
+## The problem: how do you know it works?
+
+Here is a small piece of hardware. It is an 8-bit register. On each rising clock edge it stores `d`, but only when `en` is high, and `rst` clears it.
+
+```verilog
+module reg_en (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire       en,
+    input  wire [7:0] d,
+    output reg  [7:0] q
+);
+
+always @(posedge clk) begin
+    if (rst)
+        q <= 8'd0;
+    else if (en)
+        q <= d;
+end
+endmodule
+```
+
+You have probably written something like this before. Now the uncomfortable question: is it right? Reading it again does not count. Eight lines are easy to check by eye, but the Ethernet MAC you will build later is several hundred lines, and by then "I read it carefully" will not be good enough.
+
+Hardware engineers answer the question with a second piece of Verilog called a **testbench**. A testbench is not hardware. It is a script that plays the outside world: it makes a clock, pushes the reset, feeds in values, and looks at what comes out. Every problem on this site asks you for two files, the design and its testbench. This lesson builds your first testbench one piece at a time.
+
+## An empty shell
+
+```verilog
+`timescale 1ns / 1ps
+
+module tb;
+
+endmodule
+```
+
+A testbench is a module with no ports. Nothing connects to it from outside, because it *is* the outside. The first line tells the simulator that `#1` means one nanosecond.
+
+## A clock
+
+```verilog
+reg clk = 1'b0;
+
+always #4 clk = ~clk;
+```
+
+Every 4 ns the clock flips, so one full cycle takes 8 ns. That is 125 MHz, and it is not a random choice. It is the clock Gigabit Ethernet runs on: one byte every 8 ns. You will see the number 8 a lot in this course.
+
+Notice the `#4`. Delays like this exist only in simulation. Use them freely in a testbench and never in a design.
+
+## Plugging in the design
+
+```verilog
+reg        rst = 1'b0;
+reg        en  = 1'b0;
+reg  [7:0] d   = 8'd0;
+wire [7:0] q;
+
+reg_en dut (
+    .clk(clk),
+    .rst(rst),
+    .en(en),
+    .d(d),
+    .q(q)
+);
+```
+
+The testbench drives the design's inputs, so here they are `reg`s. It only watches the output, so that one is a `wire`. The instance is traditionally called `dut`, short for *design under test*.
+
+## Driving inputs without a race
+
+Now you want to load a value. The obvious way looks like this:
+
+```verilog
+initial begin
+    @(posedge clk);
+    en = 1'b1;
+    d  = 8'ha5;
+end
+```
+
+This has a problem. The design reads `en` and `d` at the rising edge, and you are changing them at the rising edge. Which happens first? The Verilog standard does not say. Two simulators can legally disagree, so your test can pass on one and fail on the other.
+
+The fix is to change inputs when the design is not looking. The design looks at the rising edge, so change things at the falling edge:
+
+```verilog
+initial begin
+    @(negedge clk);
+    en = 1'b1;
+    d  = 8'ha5;
+    @(negedge clk);
+    // one rising edge has gone by, so q must be a5 now
+end
+```
+
+> **Rule:** in a testbench, change inputs on the falling edge and check outputs on the falling edge. Between the two, exactly one rising edge has passed.
+
+## Checking instead of staring
+
+You could print `q` and read the numbers yourself. Don't. A test that needs a human to read it stops being run. Make the testbench decide:
+
+```verilog
+if (q != 8'ha5) begin
+    $display("q is %h, expected a5", q);
+    errors = errors + 1;
+end
+```
+
+This looks right and has a trap in it. Suppose the design is broken and never drives `q` at all. In simulation `q` is then `x`, which means unknown. Comparing `x` with `!=` gives `x`, not true, and `if` treats `x` as false. The check quietly does nothing, and your testbench passes a design that does not work.
+
+Verilog has a second pair of operators for exactly this. `===` and `!==` compare every bit literally, `x` included, and always answer 0 or 1:
+
+```verilog
+if (q !== 8'ha5) begin
+```
+
+> **Warning:** in a testbench, compare with `!==` and `===`. With `!=`, an output stuck at `x` passes every check you write.
+
+## Say it once: a task
+
+You will check `q` many times. Instead of pasting that `if` block ten times, wrap it in a task:
+
+```verilog
+integer errors = 0;
+
+task check;
+    input [7:0] expected;
+    begin
+        if (q !== expected) begin
+            $display("t=%0d ns: q = %h, expected %h", $time, q, expected);
+            errors = errors + 1;
+        end
+    end
+endtask
+```
+
+Now a check is one line: `check(8'ha5);`. The message says when it happened and what was expected, which is what you will want to know at the moment it fails.
+
+## The verdict, and the waveform
+
+This site decides whether a run passed by reading what your testbench prints. The contract is short:
+
+```verilog
+if (errors == 0) $display("TEST PASSED");
+else             $display("TEST FAILED: %0d errors", errors);
+$finish;
+```
+
+Print `TEST PASSED` only when every check passed, print `TEST FAILED` otherwise, and then call `$finish`. Without `$finish` the clock keeps the simulation alive forever.
+
+Two more lines, at the start of the `initial` block, record every signal in `dump.vcd`, from which the site draws the timing diagram under each result:
+
+```verilog
+$dumpfile("dump.vcd");
+$dumpvars(0, tb);
+```
+
+## Putting it together
+
+Your testbench for this problem starts as the bare shell: `module tb;`, one comment line, `endmodule`. Fill it in the order of this lesson: the clock, the `reg`s and the `wire`, the `dut`, the `errors` counter and the `check` task, then one `initial` block. In that block, dump the waveform, hold `rst` high over one rising edge and check that `q` is 0. Give `d` a value that is not 0, raise `en` while `rst` is still high, and check that `q` stays 0: with `d` at 0 a register that lets `en` win would look right. Then lower `rst`, load a value and check it. Lower `en`, change `d`, and check that `q` kept the old value. Finish with the verdict. The task lists four checks, and each one is there because one planted bug breaks it.
+
+## Summary
+
+- A testbench is a module with no ports that plays the outside world.
+- `always #4 clk = ~clk;` makes the 125 MHz clock used all through this course.
+- Change inputs on the falling edge and check on the next falling edge.
+- Compare with `!==`, never with `!=`.
+- Finish by printing `TEST PASSED` or `TEST FAILED`, then call `$finish`.
+
+:::quiz
+A testbench prints `TEST PASSED` for a design whose body is completely empty. Name the two most likely mistakes in the testbench.
+:::answer
+Either it never checks anything before printing the verdict, or it checks with `!=`, so the unknown `x` on the output slips through every comparison.
+:::
+
+@@ task
+Write the register, then write a testbench that would catch someone else's broken register.
+
+## The design
+
+Module `reg_en`:
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk` | input | 1 | clock, rising edge |
+| `rst` | input | 1 | synchronous reset, active high |
+| `en` | input | 1 | load enable |
+| `d` | input | 8 | data in |
+| `q` | output | 8 | stored value |
+
+On each rising edge of `clk`:
+
+1. If `rst` is high, `q` becomes 0. Reset wins over everything else.
+2. Otherwise, if `en` is high, `q` becomes `d`.
+3. Otherwise `q` keeps its value.
+
+## The testbench
+
+Your part of the design is only six lines, so the weight of this problem is on the testbench. Module `tb`, no ports. Check at least these four things, because the planted bugs break exactly these:
+
+- reset clears `q`
+- reset wins when `rst` and `en` are high together
+- `q` loads `d` when `en` is high
+- `q` holds when `en` is low, even while `d` changes
+
+## The three buttons
+
+- **Submit design** runs the site's own testbench on your `reg_en`.
+- **Synthesize** hands your `reg_en` to Vivado, which reports what it is made of.
+- **Run my testbench** runs your `tb` on your `reg_en` and shows what it printed. Then it grades your `tb`: it runs it on a correct register, which it has to pass, and on three broken ones, which it has to fail.
+
+@@ starter design
+`timescale 1ns / 1ps
+
+module reg_en (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire       en,
+    input  wire [7:0] d,
+    output reg  [7:0] q
+);
+
+// Your code here: one always block.
+
+endmodule
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`timescale 1ns / 1ps
+
+module reg_en (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire       en,
+    input  wire [7:0] d,
+    output reg  [7:0] q
+);
+
+always @(posedge clk) begin
+    if (rst)
+        q <= 8'd0;
+    else if (en)
+        q <= d;
+end
+
+endmodule
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk = 1'b0;
+reg        rst = 1'b0;
+reg        en  = 1'b0;
+reg  [7:0] d   = 8'd0;
+wire [7:0] q;
+
+integer errors = 0;
+
+reg_en dut (
+    .clk(clk),
+    .rst(rst),
+    .en(en),
+    .d(d),
+    .q(q)
+);
+
+always #4 clk = ~clk;
+
+task check;
+    input [7:0] expected;
+    begin
+        if (q !== expected) begin
+            $display("t=%0d ns: q = %h, expected %h", $time, q, expected);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    // reset and enable together: reset must win
+    @(negedge clk);
+    rst = 1'b1;
+    en  = 1'b1;
+    d   = 8'hff;
+    @(negedge clk);
+    check(8'h00);
+
+    // enable low: q holds 0 although d is a5
+    rst = 1'b0;
+    en  = 1'b0;
+    d   = 8'ha5;
+    @(negedge clk);
+    check(8'h00);
+
+    // enable high: q loads a5
+    en = 1'b1;
+    @(negedge clk);
+    check(8'ha5);
+
+    // a second value
+    d = 8'h3c;
+    @(negedge clk);
+    check(8'h3c);
+
+    // enable low again: q holds 3c while d moves on
+    en = 1'b0;
+    d  = 8'h77;
+    @(negedge clk);
+    check(8'h3c);
+    @(negedge clk);
+    check(8'h3c);
+
+    // reset with enable low
+    rst = 1'b1;
+    @(negedge clk);
+    check(8'h00);
+    rst = 1'b0;
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The design is the `if / else if` chain from the lesson. The order of the two tests is the whole point: `rst` is tested first, so it wins when both are high.
+
+The model testbench has one step for each way the register can be wrong:
+
+- It starts with `rst`, `en` and a non-zero `d` all together. A register that lets `en` beat `rst` loads `ff` here and is caught on the first check.
+- It lowers `en` and *changes* `d` before checking that `q` held. If `d` stayed the same, a register that always loads would look identical to one that holds.
+- It resets a second time with `en` low, in case reset only works while the register is enabled.
+
+> **For advanced readers:** Forencich's modules put the `if (rst)` block at the *end* of the clocked `always` block instead of the start. The last assignment to a signal wins, so the reset still overrides everything above it. You will write registers that way from the FSM lesson onward.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk = 1'b0;
+reg        rst = 1'b0;
+reg        en  = 1'b0;
+reg  [7:0] d   = 8'd0;
+wire [7:0] q;
+
+reg  [7:0] model;
+integer    errors = 0;
+integer    i;
+
+reg_en dut (
+    .clk(clk),
+    .rst(rst),
+    .en(en),
+    .d(d),
+    .q(q)
+);
+
+always #4 clk = ~clk;
+
+task check;
+    begin
+        if (q !== model) begin
+            if (errors < 5)
+                $display("t=%0d ns: q = %h, expected %h (rst=%b en=%b d=%h)",
+                         $time, q, model, rst, en, d);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+// applies one set of inputs for one clock, then compares q with the model
+task step;
+    input       t_rst;
+    input       t_en;
+    input [7:0] t_d;
+    begin
+        rst = t_rst;
+        en  = t_en;
+        d   = t_d;
+        if (t_rst)
+            model = 8'd0;
+        else if (t_en)
+            model = t_d;
+        @(negedge clk);
+        check;
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    @(negedge clk);
+    step(1'b1, 1'b1, 8'hff);
+    step(1'b0, 1'b0, 8'ha5);
+    step(1'b0, 1'b1, 8'ha5);
+    step(1'b0, 1'b0, 8'h3c);
+    step(1'b0, 1'b1, 8'h3c);
+    step(1'b1, 1'b0, 8'h77);
+
+    for (i = 0; i < 300; i = i + 1)
+        step(($random & 7) == 0, $random & 1, $random & 255);
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches", errors);
+    $finish;
+end
+
+endmodule
+
+@@ mutant Enable is ignored: q loads d on every clock
+`timescale 1ns / 1ps
+
+module reg_en (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire       en,
+    input  wire [7:0] d,
+    output reg  [7:0] q
+);
+
+always @(posedge clk) begin
+    if (rst)
+        q <= 8'd0;
+    else
+        q <= d;
+end
+
+endmodule
+
+@@ mutant Reset does not win: while en is high, rst is ignored
+`timescale 1ns / 1ps
+
+module reg_en (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire       en,
+    input  wire [7:0] d,
+    output reg  [7:0] q
+);
+
+always @(posedge clk) begin
+    if (en)
+        q <= d;
+    else if (rst)
+        q <= 8'd0;
+end
+
+endmodule
+
+@@ mutant There is no reset at all
+`timescale 1ns / 1ps
+
+module reg_en (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire       en,
+    input  wire [7:0] d,
+    output reg  [7:0] q
+);
+
+always @(posedge clk) begin
+    if (en)
+        q <= d;
+end
+
+endmodule
+
+@@ hint
+The design needs one `always @(posedge clk)` block with an `if / else if` chain inside. Which test goes first decides who wins when `rst` and `en` are both high.
+
+@@ hint
+For the testbench, think about what "holds when `en` is low" really means. If `d` has the same value before and after, a register that loads on every clock gives the same `q` as one that holds. Change `d` while `en` is low, wait one clock, and check that `q` kept the *old* value.
+
+@@ hint
+The design, in words: if `rst` then `q <= 0`, else if `en` then `q <= d`, and no final `else`.
+
+A testbench sequence that catches all three planted bugs, with one `@(negedge clk); check(...);` after each line:
+
+1. `rst = 1`, `en = 1`, `d = ff` and expect `00`
+2. `rst = 0`, `en = 0`, `d = a5` and expect `00`
+3. `en = 1` and expect `a5`
+4. `en = 0`, `d = 77` and expect `a5`

@@ -1,0 +1,995 @@
+@@ meta
+title: Frame FIFOs: commit or roll back
+top: axis_frame_fifo
+clock: clk
+uses: 07-memories
+source: lib/axis/rtl/axis_fifo.v with FRAME_FIFO and DROP_BAD_FRAME; it writes at wr_ptr_reg, moves wr_ptr_commit_reg on a good tlast, and sends wr_ptr_reg back to wr_ptr_commit_reg on a bad one.
+
+@@ lesson
+## Frames that turn out to be bad
+
+The MAC receiver passes bytes on as they arrive from the wire, and only knows at the very end whether the frame was any good: the checksum is the last four bytes. If the frame was bad, it raises `tuser` with `tlast`. By then every earlier byte has gone downstream, and the blocks behind the MAC have started work on a frame that should never have existed.
+
+The fix is a FIFO that holds each frame back until it is complete, and then either releases it or throws it away. This is a **store-and-forward** or **frame** FIFO. Nothing of a frame comes out until its last byte has gone in, and a bad frame never comes out at all.
+
+## Two write pointers
+
+The trick is a second write pointer. Bytes are written at `wr_ptr_reg` as usual, but the reader is not allowed to go past `wr_ptr_commit_reg`, which marks the end of the last complete good frame:
+
+```verilog
+// the reader sees only committed frames
+wire empty = (wr_ptr_commit_reg == rd_ptr_reg);
+// the writer may not overrun what the reader has not read yet
+wire full  = (wr_ptr_reg[ADDR_WIDTH] != rd_ptr_reg[ADDR_WIDTH]) &&
+             (wr_ptr_reg[ADDR_WIDTH-1:0] == rd_ptr_reg[ADDR_WIDTH-1:0]);
+```
+
+Between the two write pointers sits the frame in progress: written, but invisible.
+
+## Commit or roll back
+
+At the last byte of a frame the FIFO decides. A good frame is **committed**: the commit pointer jumps forward past it, and the reader can now see all of it at once. A bad frame is **rolled back**: the write pointer jumps back to the commit pointer, and the next frame simply overwrites it:
+
+```verilog
+if (write) begin
+    if (s_axis_tlast && s_axis_tuser) begin
+        wr_ptr_reg <= wr_ptr_commit_reg;          // bad: forget the whole frame
+    end else begin
+        wr_ptr_reg <= wr_ptr_reg + 1;
+        if (s_axis_tlast)
+            wr_ptr_commit_reg <= wr_ptr_reg + 1;  // good: release it, last byte included
+    end
+end
+```
+
+The `+ 1` matters: the commit pointer must point *past* the last byte, just like the write pointer would. Nothing else in the FIFO changes. The memory still holds the bad frame's bytes, but no pointer leads there any more.
+
+Here a three-byte frame goes in, and the reader is ready the whole time:
+
+```wave
+clk     ppppppppp
+s_val   011100000
+s_last  000100000
+commit  =...=.... 0 3
+m_val   000001110
+m_data  x....===x A B C
+```
+
+The commit pointer moves on the edge that takes the last byte. One cycle later the first read can happen, and the frame comes out in one piece, after it has arrived in one piece.
+
+## The output stays the same
+
+The read side is exactly the one from the stream FIFO: read when there is a committed word and the output will be free, and raise `m_axis_tvalid` on that edge. Here the memory sits directly in the module, so the read pointer moves in the same clocked block:
+
+```verilog
+wire read = !empty && (!m_axis_tvalid_reg || m_axis_tready);
+
+if (read) begin
+    rd_ptr_reg <= rd_ptr_reg + 1;
+    m_axis_tvalid_reg <= 1'b1;
+end else if (m_axis_tready) begin
+    m_axis_tvalid_reg <= 1'b0;
+end
+```
+
+Bad frames never reach the output, so `m_axis_tuser` is always 0.
+
+## Where it stops working
+
+Roll back to the wrong place and the FIFO quietly destroys good frames:
+
+```verilog
+if (s_axis_tlast && s_axis_tuser)
+    wr_ptr_reg <= rd_ptr_reg;         // back to the reader: committed frames are lost too
+```
+
+If the reader has emptied the FIFO, `rd_ptr_reg` and `wr_ptr_commit_reg` are equal and this looks right. If a good frame is still waiting to be read, it is thrown away with the bad one.
+
+> **Key insight:** the commit pointer is the boundary between "promised to the reader" and "still undecided". Rolling back may never cross it.
+
+## Frames bigger than the FIFO
+
+A frame that does not fit cannot be committed, and a reader can only free space by reading committed frames. A frame larger than the whole FIFO would therefore wait forever. This problem's FIFO simply requires frames of at most `DEPTH` bytes. In the real core the receive FIFO is several frames deep, and the real module can also drop such a frame instead.
+
+## Testing a frame FIFO
+
+The model is a list of *committed* bytes. Bytes of the frame in progress go into a holding list; on the last byte, a good frame is appended to the committed list and a bad frame is discarded:
+
+```verilog
+if (s_valid && s_ready) begin
+    pending[np] = {s_last, s_data};  np = np + 1;
+    if (s_last && !s_user) begin
+        for (j = 0; j < np; j = j + 1) begin q[qw] = pending[j]; qw = qw + 1; end
+    end
+    if (s_last) np = 0;
+end
+```
+
+Every byte that comes out must be the next committed one. A byte that comes out before its frame was committed has no entry yet, which catches a FIFO that forwards too early. Then aim at the corners: a bad frame right after a good one that is still waiting to be read, frames that fill the FIFO while the reader is stopped, and one-byte frames.
+
+**The plan for your testbench.** From the shell, or from your stream FIFO testbench: the clock, `rst`, both streams, a `frame` task that sends `n` bytes with `tuser` on the last when the frame is bad, and the model above, checked on every byte out. Then: a good frame sent slowly, a bad frame on its own, a good frame left waiting with the reader stopped and a bad one straight after it, an eight-byte frame that has to wait for room, and last the reader running until all three good frames are out.
+
+## Summary
+
+- A frame FIFO releases a frame only when its last byte has arrived.
+- The reader stops at the commit pointer; the writer stops at the read pointer.
+- A good `tlast` commits: the commit pointer moves past the frame.
+- A bad `tlast` rolls back: the write pointer returns to the commit pointer.
+- Test with a model of committed frames, bad frames after waiting good ones, and a full FIFO.
+
+:::quiz
+The reader is stopped. A good frame of 3 bytes is committed, then a bad frame of 2 bytes arrives. Where is each pointer afterwards, counting from 0?
+:::answer
+`rd_ptr_reg` is 0, `wr_ptr_commit_reg` is 3, and `wr_ptr_reg` is back at 3. The bad frame was written at 3 and 4, but the roll-back returned the write pointer to the commit pointer.
+:::
+
+@@ task
+Build `axis_frame_fifo`, a store-and-forward FIFO for an 8-bit stream that drops bad frames. `ram_sdp` is compiled with your design.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `DEPTH` | 16 | bytes of storage; a power of two, 2 or more |
+
+The ports are those of `axis_fifo`.
+
+1. Keep `wr_ptr_reg`, `wr_ptr_commit_reg` and `rd_ptr_reg`, each `ADDR_WIDTH + 1` bits, with `localparam ADDR_WIDTH = $clog2(DEPTH)`. Store `{tlast, tdata}` in a `ram_sdp`.
+2. `s_axis_tready` is high when the FIFO is not full, judged between `wr_ptr_reg` and `rd_ptr_reg`. An input handshake writes the byte at `wr_ptr_reg`.
+3. On a handshake whose byte has `tlast` and `tuser` high, the frame is bad: `wr_ptr_reg` returns to `wr_ptr_commit_reg`.
+4. On any other handshake `wr_ptr_reg` moves on by one, and if the byte has `tlast`, `wr_ptr_commit_reg` moves to the new `wr_ptr_reg`.
+5. The output is empty when `rd_ptr_reg` equals `wr_ptr_commit_reg`. It reads, and raises `m_axis_tvalid`, exactly as `axis_fifo` does. `m_axis_tuser` is always 0.
+6. Frames are at most `DEPTH` bytes long.
+7. `rst` empties the FIFO.
+
+Why this module: the MAC's receive path puts one in front of the rest of the core, so that frames with a bad checksum never get further.
+
+## The testbench
+
+Module `tb`. Keep a model of committed bytes. Send bad frames, including one right after a good frame that is still waiting, and stop the reader long enough to fill the FIFO. The planted bugs are:
+
+- a FIFO that lets the reader see bytes before their frame is committed
+- a FIFO that does not drop bad frames
+- a FIFO whose roll-back goes back to the read pointer, losing committed frames
+- a FIFO that judges full from the commit pointer, so the frame in progress can overwrite unread bytes
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_frame_fifo #(
+    parameter DEPTH = 16
+) (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+localparam ADDR_WIDTH = $clog2(DEPTH);
+
+reg [ADDR_WIDTH:0] wr_ptr_reg = 0;
+reg [ADDR_WIDTH:0] wr_ptr_commit_reg = 0;
+reg [ADDR_WIDTH:0] rd_ptr_reg = 0;
+
+reg m_axis_tvalid_reg = 1'b0;
+
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tuser = 1'b0;
+
+// Your code here: full and empty, write and read, s_axis_tready, a ram_sdp for {tlast, tdata},
+// and a clocked block that commits or rolls back on tlast.
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_frame_fifo #(
+    parameter DEPTH = 16
+) (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+localparam ADDR_WIDTH = $clog2(DEPTH);
+
+reg [ADDR_WIDTH:0] wr_ptr_reg = 0;
+reg [ADDR_WIDTH:0] wr_ptr_commit_reg = 0;
+reg [ADDR_WIDTH:0] rd_ptr_reg = 0;
+
+reg m_axis_tvalid_reg = 1'b0;
+
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tuser = 1'b0;
+
+// the writer may not overrun unread bytes; the reader sees only committed frames
+wire full  = (wr_ptr_reg[ADDR_WIDTH] != rd_ptr_reg[ADDR_WIDTH]) &&
+             (wr_ptr_reg[ADDR_WIDTH-1:0] == rd_ptr_reg[ADDR_WIDTH-1:0]);
+wire empty = (wr_ptr_commit_reg == rd_ptr_reg);
+
+assign s_axis_tready = !full;
+
+wire write = s_axis_tvalid && s_axis_tready;
+wire read  = !empty && (!m_axis_tvalid_reg || m_axis_tready);
+
+ram_sdp #(
+    .DATA_WIDTH(9),
+    .ADDR_WIDTH(ADDR_WIDTH)
+)
+ram_inst (
+    .clk(clk),
+    .wr_en(write),
+    .wr_addr(wr_ptr_reg[ADDR_WIDTH-1:0]),
+    .wr_data({s_axis_tlast, s_axis_tdata}),
+    .rd_en(read),
+    .rd_addr(rd_ptr_reg[ADDR_WIDTH-1:0]),
+    .rd_data({m_axis_tlast, m_axis_tdata})
+);
+
+always @(posedge clk) begin
+    if (write) begin
+        if (s_axis_tlast && s_axis_tuser) begin
+            // bad frame: forget all of it
+            wr_ptr_reg <= wr_ptr_commit_reg;
+        end else begin
+            wr_ptr_reg <= wr_ptr_reg + 1;
+            if (s_axis_tlast) begin
+                // good frame: release it to the reader, last byte included
+                wr_ptr_commit_reg <= wr_ptr_reg + 1;
+            end
+        end
+    end
+
+    if (read) begin
+        rd_ptr_reg <= rd_ptr_reg + 1;
+        m_axis_tvalid_reg <= 1'b1;
+    end else if (m_axis_tready) begin
+        m_axis_tvalid_reg <= 1'b0;
+    end
+
+    if (rst) begin
+        wr_ptr_reg <= 0;
+        wr_ptr_commit_reg <= 0;
+        rd_ptr_reg <= 0;
+        m_axis_tvalid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk     = 1'b0;
+reg        rst     = 1'b0;
+reg  [7:0] s_data  = 8'd0;
+reg        s_valid = 1'b0;
+reg        s_last  = 1'b0;
+reg        s_user  = 1'b0;
+wire       s_ready;
+wire [7:0] m_data;
+wire       m_valid;
+reg        m_ready = 1'b1;
+wire       m_last;
+wire       m_user;
+
+integer errors = 0;
+
+axis_frame_fifo #(.DEPTH(8)) dut (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_data), .s_axis_tvalid(s_valid), .s_axis_tready(s_ready),
+    .s_axis_tlast(s_last), .s_axis_tuser(s_user),
+    .m_axis_tdata(m_data), .m_axis_tvalid(m_valid), .m_axis_tready(m_ready),
+    .m_axis_tlast(m_last), .m_axis_tuser(m_user)
+);
+
+always #4 clk = ~clk;
+
+// model: committed bytes in order; the frame in progress waits in pending
+reg [8:0] q [0:255];
+reg [8:0] pending [0:15];
+integer qw = 0, qr = 0, np = 0, j;
+
+always @(posedge clk) begin
+    if (s_valid && s_ready) begin
+        pending[np] = {s_last, s_data};
+        np = np + 1;
+        if (s_last && !s_user) begin
+            for (j = 0; j < np; j = j + 1) begin q[qw] = pending[j]; qw = qw + 1; end
+        end
+        if (s_last) np = 0;
+    end
+    if (m_valid && m_ready) begin
+        if (qr >= qw) begin
+            $display("t=%0d ns: byte %h came out before any committed frame held it", $time, m_data);
+            errors = errors + 1;
+        end else if ({m_last, m_data} !== q[qr]) begin
+            $display("t=%0d ns: out %h last=%b, expected %h last=%b", $time, m_data, m_last, q[qr][7:0], q[qr][8]);
+            errors = errors + 1;
+        end
+        qr = qr + 1;
+    end
+end
+
+// send one frame; bad sets tuser on the last byte
+task frame;
+    input [7:0]   first;
+    input integer length;
+    input         bad;
+    integer k;
+    begin
+        for (k = 0; k < length; k = k + 1) begin
+            s_valid = 1'b1; s_data = first + k;
+            s_last = (k == length - 1); s_user = bad && (k == length - 1);
+            @(posedge clk);
+            while (!s_ready) @(posedge clk);
+            @(negedge clk);
+        end
+        s_valid = 1'b0; s_last = 1'b0; s_user = 1'b0;
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    @(negedge clk);
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+
+    // a good frame sent slowly: nothing may come out before its last byte (store and forward)
+    frame(8'h10, 3, 0);
+    repeat (4) @(negedge clk);
+    // a bad frame on its own: nothing of it may come out
+    frame(8'h20, 2, 1);
+    repeat (4) @(negedge clk);
+
+    // the reader stops: a good frame waits, then a bad frame arrives and is rolled back.
+    // A roll-back to the read pointer would lose the waiting good frame.
+    m_ready = 1'b0;
+    frame(8'h30, 3, 0);
+    frame(8'h40, 2, 1);
+    // still stopped: a frame of eight bytes fills the FIFO behind the three waiting ones,
+    // so it has to wait for room; a FIFO that judges full from the commit pointer overwrites
+    fork
+        frame(8'h50, 8, 0);
+        begin
+            repeat (12) @(negedge clk);
+            m_ready = 1'b1;
+        end
+    join
+    repeat (20) @(negedge clk);
+
+    // three good frames committed: 3 + 3 + 8 bytes out
+    if (qr != 14 || qw != 14) begin
+        $display("%0d bytes committed and %0d came out, expected 14", qw, qr);
+        errors = errors + 1;
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+A FIFO with one more pointer. The writer works at `wr_ptr_reg` and must not overrun `rd_ptr_reg`; the reader works at `rd_ptr_reg` and must not pass `wr_ptr_commit_reg`. On the last byte of a frame, a good frame moves the commit pointer past itself and a bad frame sends the write pointer back to it. The read side is the stream FIFO's, unchanged.
+
+The model testbench keeps the bytes of the frame in progress apart and adds them to the committed list only for a good `tlast`:
+
+- **A good frame sent slowly** catches the FIFO that forwards before the commit: its first byte comes out with nothing committed to match it.
+- **A bad frame on its own** catches the FIFO that does not drop bad frames.
+- **A bad frame after a good one that is still waiting** catches the roll-back to the read pointer: the waiting frame never comes out.
+- **An eight-byte frame behind three waiting bytes in an eight-byte FIFO** has to wait for room. The FIFO that judges full from the commit pointer keeps writing and overwrites the waiting frame.
+
+> **For advanced readers:** `lib/axis/rtl/axis_fifo.v` also handles a frame that cannot fit (`DROP_OVERSIZE_FRAME`) and a full FIFO (`DROP_WHEN_FULL`) by dropping the frame instead of waiting, and it keeps registered copies of the pointers so that full and empty come from flip-flops.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk     = 1'b0;
+reg        rst     = 1'b0;
+reg  [7:0] s_data  = 8'd0;
+reg        s_valid = 1'b0;
+reg        s_last  = 1'b0;
+reg        s_user  = 1'b0;
+reg        m_ready = 1'b0;
+wire       s_ready;
+wire [7:0] m_data;
+wire       m_valid, m_last, m_user;
+
+// one FIFO at a time: the smallest legal one first, then a 16-byte one, each with its own run
+reg        sel = 1'b0;          // 0: DEPTH 2, 1: DEPTH 16
+wire       s_ready_a, s_ready_b;
+wire [7:0] m_data_a, m_data_b;
+wire       m_valid_a, m_valid_b, m_last_a, m_last_b, m_user_a, m_user_b;
+
+axis_frame_fifo #(.DEPTH(2)) dut_a (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_data), .s_axis_tvalid(s_valid && !sel), .s_axis_tready(s_ready_a),
+    .s_axis_tlast(s_last), .s_axis_tuser(s_user),
+    .m_axis_tdata(m_data_a), .m_axis_tvalid(m_valid_a), .m_axis_tready(m_ready && !sel),
+    .m_axis_tlast(m_last_a), .m_axis_tuser(m_user_a));
+axis_frame_fifo #(.DEPTH(16)) dut_b (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_data), .s_axis_tvalid(s_valid && sel), .s_axis_tready(s_ready_b),
+    .s_axis_tlast(s_last), .s_axis_tuser(s_user),
+    .m_axis_tdata(m_data_b), .m_axis_tvalid(m_valid_b), .m_axis_tready(m_ready && sel),
+    .m_axis_tlast(m_last_b), .m_axis_tuser(m_user_b));
+
+assign s_ready = sel ? s_ready_b : s_ready_a;
+assign m_data  = sel ? m_data_b  : m_data_a;
+assign m_valid = sel ? m_valid_b : m_valid_a;
+assign m_last  = sel ? m_last_b  : m_last_a;
+assign m_user  = sel ? m_user_b  : m_user_a;
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer checks = 0;
+integer n, len, i, j;
+integer seed = 108;
+integer bp = 0;
+integer maxlen = 2;
+
+// model: committed bytes in order; the frame in progress is held apart until its last byte
+reg [8:0] q [0:65535];
+reg [8:0] pending [0:31];
+integer qw = 0, qr = 0, np = 0;
+integer total_out = 0;
+
+reg       stalled = 1'b0;
+reg [8:0] held;
+
+task fail;
+    input [8*56-1:0] what;
+    begin
+        if (errors < 6)
+            $display("t=%0d ns: DEPTH=%0d: %0s (out %h last=%b user=%b)", $time, sel ? 16 : 2, what, m_data, m_last, m_user);
+        errors = errors + 1;
+    end
+endtask
+
+always @(posedge clk) begin
+    if (rst) begin
+        qw = 0; qr = 0; np = 0; stalled = 1'b0;
+    end else begin
+        if (s_valid && s_ready) begin
+            pending[np] = {s_last, s_data};
+            np = np + 1;
+            if (s_last && !s_user) begin
+                for (j = 0; j < np; j = j + 1) begin q[qw] = pending[j]; qw = qw + 1; end
+            end
+            if (s_last) np = 0;
+        end
+        if (m_valid && m_ready) begin
+            checks = checks + 1;
+            total_out = total_out + 1;
+            if (qr >= qw) fail("a byte came out that no committed frame holds");
+            else if ({m_last, m_data} !== q[qr]) fail("wrong byte out");
+            if (m_user !== 1'b0) fail("tuser on the output");
+            qr = qr + 1;
+        end
+        if (stalled && (m_valid !== 1'b1 || {m_last, m_data} !== held)) fail("a waiting byte changed");
+        stalled = m_valid && !m_ready;
+        held = {m_last, m_data};
+    end
+end
+
+// the driver: one byte, offered until a rising edge takes it; the receiver's ready is
+// chosen on every falling edge
+task byte_out;
+    input [7:0] d;
+    input l;
+    input u;
+    begin
+        s_valid = 1'b1; s_data = d; s_last = l; s_user = u;
+        @(posedge clk);
+        while (!s_ready) @(posedge clk);
+        @(negedge clk);
+        s_valid = 1'b0; s_last = 1'b0; s_user = 1'b0;
+    end
+endtask
+
+always @(negedge clk) begin
+    if (bp >= 0) m_ready = (bp == 0) || ($unsigned($random(seed)) % (bp + 1)) != 0;
+end
+
+task frame;
+    input integer length;
+    input         bad;
+    integer k;
+    begin
+        for (k = 0; k < length; k = k + 1)
+            byte_out($random(seed), k == length - 1, bad && (k == length - 1));
+    end
+endtask
+
+task run;
+    input integer depth;
+    begin
+        // directed: good, bad, good; a bad frame while a good one waits; one-byte frames
+        bp = 0;
+        frame(1, 0); frame(depth, 1); frame(depth, 0);
+        repeat (depth + 4) @(negedge clk);
+        bp = -1; m_ready = 1'b0;               // reader stopped
+        frame(1, 0); frame(1, 1);
+        frame((depth > 2) ? depth - 1 : 1, 1);
+        repeat (3) @(negedge clk);
+        bp = 0;
+        repeat (depth + 4) @(negedge clk);
+        // directed: a frame that has to wait for room behind a waiting one
+        bp = -1; m_ready = 1'b0;
+        frame(depth / 2, 0);
+        fork
+            frame(depth, 0);
+            begin repeat (depth + 6) @(negedge clk); bp = 0; end
+        join
+        repeat (2 * depth + 6) @(negedge clk);
+        // random: lengths 1 to DEPTH, a quarter of the frames bad, backpressure of every strength
+        for (n = 0; n < 300; n = n + 1) begin
+            bp = n % 4;
+            len = $unsigned($random(seed)) % depth + 1;
+            frame(len, ($unsigned($random(seed)) % 4) == 0);
+            if (n % 50 == 49) begin
+                bp = -1; m_ready = 1'b0;
+                repeat (depth + 3) @(negedge clk);
+                bp = 0;
+            end
+        end
+        bp = 0;
+        repeat (2 * depth + 8) @(negedge clk);
+        checks = checks + 1;
+        if (qr != qw) begin
+            if (errors < 6) $display("DEPTH=%0d: %0d bytes committed, %0d came out", depth, qw, qr);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    sel = 1'b0;
+    rst = 1'b1;
+    repeat (2) @(negedge clk);
+    rst = 1'b0;
+    run(2);
+
+    sel = 1'b1;
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+    run(16);
+
+    // a reset in the middle of a frame forgets it
+    bp = 0;
+    byte_out(8'hAA, 0, 0);
+    byte_out(8'hBB, 0, 0);
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+    frame(3, 0);
+    repeat (10) @(negedge clk);
+
+    checks = checks + 1;
+    if (total_out < 1000) begin
+        if (errors < 6) $display("only %0d bytes came out in the whole run", total_out);
+        errors = errors + 1;
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches in %0d checks", errors, checks);
+    $finish;
+end
+
+endmodule
+
+@@ mutant The reader sees bytes before their frame is committed: empty compares the read pointer with wr_ptr_reg
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_frame_fifo #(
+    parameter DEPTH = 16
+) (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+localparam ADDR_WIDTH = $clog2(DEPTH);
+
+reg [ADDR_WIDTH:0] wr_ptr_reg = 0;
+reg [ADDR_WIDTH:0] wr_ptr_commit_reg = 0;
+reg [ADDR_WIDTH:0] rd_ptr_reg = 0;
+
+reg m_axis_tvalid_reg = 1'b0;
+
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tuser = 1'b0;
+
+wire full  = (wr_ptr_reg[ADDR_WIDTH] != rd_ptr_reg[ADDR_WIDTH]) &&
+             (wr_ptr_reg[ADDR_WIDTH-1:0] == rd_ptr_reg[ADDR_WIDTH-1:0]);
+wire empty = (wr_ptr_reg == rd_ptr_reg);
+
+assign s_axis_tready = !full;
+
+wire write = s_axis_tvalid && s_axis_tready;
+wire read  = !empty && (!m_axis_tvalid_reg || m_axis_tready);
+
+ram_sdp #(
+    .DATA_WIDTH(9),
+    .ADDR_WIDTH(ADDR_WIDTH)
+)
+ram_inst (
+    .clk(clk),
+    .wr_en(write),
+    .wr_addr(wr_ptr_reg[ADDR_WIDTH-1:0]),
+    .wr_data({s_axis_tlast, s_axis_tdata}),
+    .rd_en(read),
+    .rd_addr(rd_ptr_reg[ADDR_WIDTH-1:0]),
+    .rd_data({m_axis_tlast, m_axis_tdata})
+);
+
+always @(posedge clk) begin
+    if (write) begin
+        if (s_axis_tlast && s_axis_tuser) begin
+            wr_ptr_reg <= wr_ptr_commit_reg;
+        end else begin
+            wr_ptr_reg <= wr_ptr_reg + 1;
+            if (s_axis_tlast) begin
+                wr_ptr_commit_reg <= wr_ptr_reg + 1;
+            end
+        end
+    end
+
+    if (read) begin
+        rd_ptr_reg <= rd_ptr_reg + 1;
+        m_axis_tvalid_reg <= 1'b1;
+    end else if (m_axis_tready) begin
+        m_axis_tvalid_reg <= 1'b0;
+    end
+
+    if (rst) begin
+        wr_ptr_reg <= 0;
+        wr_ptr_commit_reg <= 0;
+        rd_ptr_reg <= 0;
+        m_axis_tvalid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Bad frames are not dropped: tuser is ignored and every frame is committed
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_frame_fifo #(
+    parameter DEPTH = 16
+) (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+localparam ADDR_WIDTH = $clog2(DEPTH);
+
+reg [ADDR_WIDTH:0] wr_ptr_reg = 0;
+reg [ADDR_WIDTH:0] wr_ptr_commit_reg = 0;
+reg [ADDR_WIDTH:0] rd_ptr_reg = 0;
+
+reg m_axis_tvalid_reg = 1'b0;
+
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tuser = 1'b0;
+
+wire full  = (wr_ptr_reg[ADDR_WIDTH] != rd_ptr_reg[ADDR_WIDTH]) &&
+             (wr_ptr_reg[ADDR_WIDTH-1:0] == rd_ptr_reg[ADDR_WIDTH-1:0]);
+wire empty = (wr_ptr_commit_reg == rd_ptr_reg);
+
+assign s_axis_tready = !full;
+
+wire write = s_axis_tvalid && s_axis_tready;
+wire read  = !empty && (!m_axis_tvalid_reg || m_axis_tready);
+
+ram_sdp #(
+    .DATA_WIDTH(9),
+    .ADDR_WIDTH(ADDR_WIDTH)
+)
+ram_inst (
+    .clk(clk),
+    .wr_en(write),
+    .wr_addr(wr_ptr_reg[ADDR_WIDTH-1:0]),
+    .wr_data({s_axis_tlast, s_axis_tdata}),
+    .rd_en(read),
+    .rd_addr(rd_ptr_reg[ADDR_WIDTH-1:0]),
+    .rd_data({m_axis_tlast, m_axis_tdata})
+);
+
+always @(posedge clk) begin
+    if (write) begin
+        wr_ptr_reg <= wr_ptr_reg + 1;
+        if (s_axis_tlast) begin
+            wr_ptr_commit_reg <= wr_ptr_reg + 1;
+        end
+    end
+
+    if (read) begin
+        rd_ptr_reg <= rd_ptr_reg + 1;
+        m_axis_tvalid_reg <= 1'b1;
+    end else if (m_axis_tready) begin
+        m_axis_tvalid_reg <= 1'b0;
+    end
+
+    if (rst) begin
+        wr_ptr_reg <= 0;
+        wr_ptr_commit_reg <= 0;
+        rd_ptr_reg <= 0;
+        m_axis_tvalid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The roll-back goes back to the read pointer, losing committed frames that were not read yet
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_frame_fifo #(
+    parameter DEPTH = 16
+) (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+localparam ADDR_WIDTH = $clog2(DEPTH);
+
+reg [ADDR_WIDTH:0] wr_ptr_reg = 0;
+reg [ADDR_WIDTH:0] wr_ptr_commit_reg = 0;
+reg [ADDR_WIDTH:0] rd_ptr_reg = 0;
+
+reg m_axis_tvalid_reg = 1'b0;
+
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tuser = 1'b0;
+
+wire full  = (wr_ptr_reg[ADDR_WIDTH] != rd_ptr_reg[ADDR_WIDTH]) &&
+             (wr_ptr_reg[ADDR_WIDTH-1:0] == rd_ptr_reg[ADDR_WIDTH-1:0]);
+wire empty = (wr_ptr_commit_reg == rd_ptr_reg);
+
+assign s_axis_tready = !full;
+
+wire write = s_axis_tvalid && s_axis_tready;
+wire read  = !empty && (!m_axis_tvalid_reg || m_axis_tready);
+
+ram_sdp #(
+    .DATA_WIDTH(9),
+    .ADDR_WIDTH(ADDR_WIDTH)
+)
+ram_inst (
+    .clk(clk),
+    .wr_en(write),
+    .wr_addr(wr_ptr_reg[ADDR_WIDTH-1:0]),
+    .wr_data({s_axis_tlast, s_axis_tdata}),
+    .rd_en(read),
+    .rd_addr(rd_ptr_reg[ADDR_WIDTH-1:0]),
+    .rd_data({m_axis_tlast, m_axis_tdata})
+);
+
+always @(posedge clk) begin
+    if (write) begin
+        if (s_axis_tlast && s_axis_tuser) begin
+            wr_ptr_reg <= rd_ptr_reg;
+            wr_ptr_commit_reg <= rd_ptr_reg;
+        end else begin
+            wr_ptr_reg <= wr_ptr_reg + 1;
+            if (s_axis_tlast) begin
+                wr_ptr_commit_reg <= wr_ptr_reg + 1;
+            end
+        end
+    end
+
+    if (read) begin
+        rd_ptr_reg <= rd_ptr_reg + 1;
+        m_axis_tvalid_reg <= 1'b1;
+    end else if (m_axis_tready) begin
+        m_axis_tvalid_reg <= 1'b0;
+    end
+
+    if (rst) begin
+        wr_ptr_reg <= 0;
+        wr_ptr_commit_reg <= 0;
+        rd_ptr_reg <= 0;
+        m_axis_tvalid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Full is judged from the commit pointer, so a frame in progress can overwrite bytes the reader has not read
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_frame_fifo #(
+    parameter DEPTH = 16
+) (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+localparam ADDR_WIDTH = $clog2(DEPTH);
+
+reg [ADDR_WIDTH:0] wr_ptr_reg = 0;
+reg [ADDR_WIDTH:0] wr_ptr_commit_reg = 0;
+reg [ADDR_WIDTH:0] rd_ptr_reg = 0;
+
+reg m_axis_tvalid_reg = 1'b0;
+
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tuser = 1'b0;
+
+wire full  = (wr_ptr_commit_reg[ADDR_WIDTH] != rd_ptr_reg[ADDR_WIDTH]) &&
+             (wr_ptr_commit_reg[ADDR_WIDTH-1:0] == rd_ptr_reg[ADDR_WIDTH-1:0]);
+wire empty = (wr_ptr_commit_reg == rd_ptr_reg);
+
+assign s_axis_tready = !full;
+
+wire write = s_axis_tvalid && s_axis_tready;
+wire read  = !empty && (!m_axis_tvalid_reg || m_axis_tready);
+
+ram_sdp #(
+    .DATA_WIDTH(9),
+    .ADDR_WIDTH(ADDR_WIDTH)
+)
+ram_inst (
+    .clk(clk),
+    .wr_en(write),
+    .wr_addr(wr_ptr_reg[ADDR_WIDTH-1:0]),
+    .wr_data({s_axis_tlast, s_axis_tdata}),
+    .rd_en(read),
+    .rd_addr(rd_ptr_reg[ADDR_WIDTH-1:0]),
+    .rd_data({m_axis_tlast, m_axis_tdata})
+);
+
+always @(posedge clk) begin
+    if (write) begin
+        if (s_axis_tlast && s_axis_tuser) begin
+            wr_ptr_reg <= wr_ptr_commit_reg;
+        end else begin
+            wr_ptr_reg <= wr_ptr_reg + 1;
+            if (s_axis_tlast) begin
+                wr_ptr_commit_reg <= wr_ptr_reg + 1;
+            end
+        end
+    end
+
+    if (read) begin
+        rd_ptr_reg <= rd_ptr_reg + 1;
+        m_axis_tvalid_reg <= 1'b1;
+    end else if (m_axis_tready) begin
+        m_axis_tvalid_reg <= 1'b0;
+    end
+
+    if (rst) begin
+        wr_ptr_reg <= 0;
+        wr_ptr_commit_reg <= 0;
+        rd_ptr_reg <= 0;
+        m_axis_tvalid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+Three pointers. The writer is limited by the read pointer, the reader by the commit pointer. Everything interesting happens on the handshake that carries `tlast`.
+
+@@ hint
+`full` compares `wr_ptr_reg` with `rd_ptr_reg`; `empty` compares `wr_ptr_commit_reg` with `rd_ptr_reg`. On a write with `tlast` and `tuser`, set `wr_ptr_reg <= wr_ptr_commit_reg`; otherwise move `wr_ptr_reg` on, and on `tlast` also set `wr_ptr_commit_reg <= wr_ptr_reg + 1`. The read side is `axis_fifo`'s. For the testbench: model committed bytes separately from the frame in progress; send a good frame slowly and check nothing comes out early; stop the reader, then send a good frame followed by a bad one; and send a frame that has to wait for room.
+
+@@ hint
+```verilog
+if (write) begin
+    if (s_axis_tlast && s_axis_tuser) wr_ptr_reg <= wr_ptr_commit_reg;
+    else begin
+        wr_ptr_reg <= wr_ptr_reg + 1;
+        if (s_axis_tlast) wr_ptr_commit_reg <= wr_ptr_reg + 1;
+    end
+end
+```

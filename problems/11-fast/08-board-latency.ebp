@@ -1,0 +1,1411 @@
+@@ meta
+title: The second port as traffic generator and stopwatch
+top: latency_gen
+clock: clk
+time_limit: 2ms
+source: board/kr260/rtl/latency_port.v of this course puts latency_gen, two latency meters and the report on UDP port 1235 around J10A's fast_udp_echo; verilog-ethernet's examples only answer, and its testbenches play the PC with cocotb.
+
+@@ lesson
+## Timing the board from outside
+
+The latency meter of [[01-latency-meter]] sits inside the FPGA. It sees each frame a few clocks after the receive pins and a few clocks before the transmit pins, and OFFSET adds those clocks back. What it cannot see is the PHY: the chip that turns the RGMII nibbles into the signal on the cable, and back. A trading firm does not care where the FPGA's pins are. It quotes **wire to wire**: from the first bit of the request on the incoming cable to the first bit of the reply on the outgoing one, with every chip in between.
+
+To measure that, the stopwatch must stand outside the board under test, on the cable. Test equipment for it is expensive; the KR260 has two PL Ethernet ports instead. One runs the core, J10B. The other, J10A, becomes the **traffic generator**: it sends requests through a short cable into J10B, and times each echo that comes back through the same cable. That time is more than J10B's own wire to wire: it holds J10A's PHY sending, the cable, J10B's PHY receiving, the core, J10B's PHY sending, the cable again and J10A's PHY receiving. The fast build's own meter ([[01-latency-meter]]) gives the core's part at J10B's pins; half of the rest is one PHY pair and one cable run, and J10B's wire-to-wire latency is its pin number plus that half. In the simulation, with a model of 24 clocks for each PHY pair and cable, J10A measures 113 clocks and J10B's meter 63: 25 clocks a direction.
+
+## One request at a time
+
+The generator in this problem, `latency_gen`, sends a datagram and waits for its echo before it sends the next. A fuller generator would send at line rate, but then the queue in front of the core, not the core, sets most of the numbers (head-of-line blocking, [[06-latency-sim]]). One at a time measures the core when it is free, the number to compare with the simulation runs of [[07-fast-echo]].
+
+The datagrams go through the stack of the port they leave from, `udp_complete` in J10A's own `fast_udp_echo`, so ARP is done for free: the first datagram waits while the stack asks for J10B's address. The generator only gives the header and the payload:
+
+```verilog
+STATE_HEADER: begin
+    hdr_valid = 1'b1;
+    ptr_next = 16'd0;
+    if (m_udp_hdr_ready) begin
+        state_next = STATE_PAYLOAD;
+    end
+end
+```
+
+The payload starts with the datagram's number, so that an echo can be told from another, and continues with a counting pattern up to `length` bytes:
+
+```verilog
+case (ptr_reg)
+    16'd2: tdata = num_reg[15:8];
+    16'd3: tdata = num_reg[7:0];
+    default: tdata = ptr_reg < 16'd2 ? 8'd0 : ptr_reg[7:0];
+endcase
+```
+
+## The stopwatch and the time-out
+
+The meter's start and stop are the marks of [[01-latency-meter]]: a datagram of the generator's own source port leaving J10A's MAC, and an echo to that port arriving in it. The same echo mark tells the generator its datagram came back:
+
+```verilog
+latency_gen #(
+    .SRC_PORT(GEN_PORT),
+    .DEST_PORT(UDP_PORT),
+    .TIMEOUT(TIMEOUT)
+)
+gen_inst (
+    ...
+    .echo(mark_stop),
+```
+
+The generator only waits:
+
+```verilog
+STATE_WAIT: begin
+    timer_next = timer_reg + 32'd1;
+    if (echo || timer_reg == TIMEOUT) begin
+        if (!echo) begin
+            lost_next = lost_reg + 16'd1;
+            flush_next = 1'b1;
+        end
+        num_next = num_reg + 16'd1;
+        state_next = num_reg + 16'd1 == count_reg ? STATE_IDLE : STATE_HEADER;
+    end
+end
+```
+
+An echo that never comes would leave the meter's start time waiting, and the next echo would be paired with it: every latency after it would be one round longer. So after `TIMEOUT` clocks the generator counts the datagram as **lost** and pulses `flush`, which tells the meter to forget its waiting starts. A lost datagram also counts as missed in the meter's report, and `tools/board_latency.py` refuses a run with any.
+
+## Getting the numbers out
+
+When the cable joins J10A and J10B, the PC is not on either port. So the generator runs by itself: two seconds after the board starts it sends datagrams until one comes back (the first waits for ARP on both sides, and the link may still be coming up), clears its meters, and then sends 2000 datagrams with 64-byte frames and 2000 with 1500-byte frames, into two meters. Then you move the cable's far end from J10B to the PC. J10A still holds its meters, answers ARP at 192.168.1.129, and answers UDP port 1235 with a page of 256 bins at a time, the same report the fast core's own meter gives (`docs/BRINGUP.md`, step 9).
+
+> **In the real code:** verilog-ethernet has no traffic generator; its example designs answer, they never ask. Its testbenches use cocotb to play the PC instead, in simulation only.
+
+## Where it stops working
+
+The generator sends the next datagram as soon as the echo's mark comes, which is a few clocks into the echo. On a free link that is harmless. But suppose the core under test sent its echo late, after the time-out: the generator has moved on and sent the next datagram, and that late echo now stops the new datagram's start time. The time-out is therefore far longer than any echo can take, 1 ms on the board, and a run with a lost datagram is thrown away rather than corrected.
+
+## Testing it
+
+The testbench plays J10A's stack: it takes the header when it likes, takes the payload bytes, and later pulses `echo`, or does not. Each story checks one promise. A header is taken with a handshake the testbench makes one clock after `m_udp_hdr_valid` rises:
+
+```verilog
+always @(negedge clk) hdr_ready = hdr_valid && !hdr_ready;
+```
+
+**The plan for your testbench.** Build the generator with source port 5001, destination port 1234 and a time-out of 200 clocks; start it with `count` 3 and `length` 6. Story 1: the first datagram's header has the right address, ports and UDP length 14, and its six bytes are 00 00 00 00 04 05 with `tlast` on the sixth. Story 2: no second header comes in the 50 clocks before you pulse `echo`; after the pulse, the second datagram carries the number 1. Story 3: give the second datagram no echo: after the time-out, `lost` is 1, `flush` pulsed once, and the third datagram goes. Story 4: after the third one's echo, `busy` is low, `sent` is 3 and `lost` still 1.
+
+## Summary
+
+- Wire to wire is what trading firms quote: the first bit in on the cable to the first bit out, PHYs included.
+- The second PL port becomes a traffic generator and stopwatch, cabled to the first.
+- One request at a time measures the core when it is free; a time-out counts a lost request and flushes the meter's waiting start.
+- The results stay on the board until the PC fetches them from UDP port 1235.
+
+:::quiz
+On the board, J10A measures 2100 ns and J10B's own meter 500 ns for the same frames. What is J10B's wire-to-wire latency?
+:::answer
+500 + (2100 - 500) / 2 = 1300 ns. The 1600 ns that J10A measures beyond the core are two PHY pairs and two cable runs, one on the way in and one on the way out; J10B's wire to wire includes one of each. (The numbers are made up: the PHYs' real delays are what the board run finds.)
+:::
+
+@@ task
+Finish `latency_gen`. The starter has the ports, the registers, the header state and the payload's bytes. Write the idle state, the payload state and the wait for the echo.
+
+## The design
+
+Module `latency_gen`:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `SRC_PORT` | 5001 | the datagrams' source port, which their echoes come back to |
+| `DEST_PORT` | 1234 | the port of the echo under test |
+| `TIMEOUT` | 125000 | clocks to wait for an echo (1 ms at 125 MHz) |
+
+| Port | Direction | Meaning |
+|---|---|---|
+| `clk`, `rst` | in | clock, synchronous reset |
+| `start` | in | one clock: send `count` datagrams |
+| `count`, `length`, `dest_ip` | in | how many, payload bytes each (4 or more), to which address |
+| `echo` | in | one clock: an echo to `SRC_PORT` has arrived |
+| `busy`, `sent`, `lost` | out | a run is going on; datagrams sent; echoes that never came |
+| `flush` | out | one clock after a time-out, for the meter |
+| `m_udp_*` | out (`hdr_ready`, `tready` in) | the datagrams, to the stack: header fields and payload |
+
+1. Idle: on `start` with `count` not 0, keep `count`, `length` (4 at least) and `dest_ip`, clear the number, `sent` and `lost`, and go to the header state.
+2. The header state is in the starter: `hdr_valid` until the stack takes the header.
+3. Payload: `tvalid` high; on each byte taken move `ptr_reg` on; on the last (`ptr_reg == length_reg - 1`) add one to `sent`, clear the timer and go to the wait.
+4. Wait: count clocks. On `echo`, or when the timer reaches `TIMEOUT`, move on: without an echo, add one to `lost` and raise `flush_next`; add one to the number, and go back to the header state, or to idle after the last datagram.
+
+Why this module: it measures the board from outside, wire to wire, the way trading firms quote latency.
+
+## The testbench
+
+Module `tb`. Play the stack and the echo. The planted bugs are:
+
+- a generator that sends the next datagram without waiting for the echo
+- a generator that writes its number's two bytes the wrong way round
+- a generator whose time-out neither counts the datagram as lost nor pulses flush
+- a generator whose UDP length leaves out the 8 bytes of the header
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// Traffic generator for a latency measurement: sends `count` datagrams of `length` payload
+// bytes to dest_ip:DEST_PORT, one at a time: each waits for its echo (the `echo` pulse) or for
+// TIMEOUT clocks, then the next goes. The payload starts with the datagram's number (32 bits)
+// and continues with a counting pattern. A timeout counts as lost and pulses flush, so that a
+// meter forgets the start that will get no stop.
+module latency_gen #(
+    parameter SRC_PORT = 5001,
+    parameter DEST_PORT = 1234,
+    parameter TIMEOUT = 125000
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire        start,
+    input  wire [15:0] count,
+    input  wire [15:0] length,
+    input  wire [31:0] dest_ip,
+    input  wire        echo,
+
+    output wire        busy,
+    output wire [15:0] sent,
+    output wire [15:0] lost,
+    output wire        flush,
+
+    output wire        m_udp_hdr_valid,
+    input  wire        m_udp_hdr_ready,
+    output wire [31:0] m_udp_ip_dest_ip,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [7:0]  m_udp_payload_axis_tdata,
+    output wire        m_udp_payload_axis_tvalid,
+    input  wire        m_udp_payload_axis_tready,
+    output wire        m_udp_payload_axis_tlast,
+    output wire        m_udp_payload_axis_tuser
+);
+
+localparam [1:0]
+    STATE_IDLE = 2'd0,
+    STATE_HEADER = 2'd1,
+    STATE_PAYLOAD = 2'd2,
+    STATE_WAIT = 2'd3;
+
+reg [1:0] state_reg = STATE_IDLE, state_next;
+reg [15:0] count_reg = 16'd0, count_next;
+reg [15:0] length_reg = 16'd0, length_next;
+reg [31:0] ip_reg = 32'd0, ip_next;
+reg [15:0] num_reg = 16'd0, num_next;
+reg [15:0] ptr_reg = 16'd0, ptr_next;
+reg [31:0] timer_reg = 32'd0, timer_next;
+reg [15:0] sent_reg = 16'd0, sent_next;
+reg [15:0] lost_reg = 16'd0, lost_next;
+reg flush_reg = 1'b0, flush_next;
+
+reg hdr_valid, tvalid;
+reg [7:0] tdata;
+
+assign busy = state_reg != STATE_IDLE;
+assign sent = sent_reg;
+assign lost = lost_reg;
+assign flush = flush_reg;
+assign m_udp_hdr_valid = hdr_valid;
+assign m_udp_ip_dest_ip = ip_reg;
+assign m_udp_source_port = SRC_PORT;
+assign m_udp_dest_port = DEST_PORT;
+assign m_udp_length = length_reg + 16'd8;
+assign m_udp_payload_axis_tdata = tdata;
+assign m_udp_payload_axis_tvalid = tvalid;
+assign m_udp_payload_axis_tlast = ptr_reg == length_reg - 16'd1;
+assign m_udp_payload_axis_tuser = 1'b0;
+
+always @* begin
+    state_next = state_reg;
+    count_next = count_reg;
+    length_next = length_reg;
+    ip_next = ip_reg;
+    num_next = num_reg;
+    ptr_next = ptr_reg;
+    timer_next = timer_reg;
+    sent_next = sent_reg;
+    lost_next = lost_reg;
+    flush_next = 1'b0;
+    hdr_valid = 1'b0;
+    tvalid = 1'b0;
+    // the number first, then a counting pattern
+    case (ptr_reg)
+        16'd2: tdata = num_reg[15:8];
+        16'd3: tdata = num_reg[7:0];
+        default: tdata = ptr_reg < 16'd2 ? 8'd0 : ptr_reg[7:0];
+    endcase
+
+    case (state_reg)
+        // your code: STATE_IDLE
+        STATE_HEADER: begin
+            hdr_valid = 1'b1;
+            ptr_next = 16'd0;
+            if (m_udp_hdr_ready) begin
+                state_next = STATE_PAYLOAD;
+            end
+        end
+        // your code: STATE_PAYLOAD and STATE_WAIT
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    count_reg <= count_next;
+    length_reg <= length_next;
+    ip_reg <= ip_next;
+    num_reg <= num_next;
+    ptr_reg <= ptr_next;
+    timer_reg <= timer_next;
+    sent_reg <= sent_next;
+    lost_reg <= lost_next;
+    flush_reg <= flush_next;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        sent_reg <= 16'd0;
+        lost_reg <= 16'd0;
+        flush_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// Traffic generator for a latency measurement: sends `count` datagrams of `length` payload
+// bytes to dest_ip:DEST_PORT, one at a time: each waits for its echo (the `echo` pulse) or for
+// TIMEOUT clocks, then the next goes. The payload starts with the datagram's number (32 bits)
+// and continues with a counting pattern. A timeout counts as lost and pulses flush, so that a
+// meter forgets the start that will get no stop.
+module latency_gen #(
+    parameter SRC_PORT = 5001,
+    parameter DEST_PORT = 1234,
+    parameter TIMEOUT = 125000
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire        start,
+    input  wire [15:0] count,
+    input  wire [15:0] length,
+    input  wire [31:0] dest_ip,
+    input  wire        echo,
+
+    output wire        busy,
+    output wire [15:0] sent,
+    output wire [15:0] lost,
+    output wire        flush,
+
+    output wire        m_udp_hdr_valid,
+    input  wire        m_udp_hdr_ready,
+    output wire [31:0] m_udp_ip_dest_ip,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [7:0]  m_udp_payload_axis_tdata,
+    output wire        m_udp_payload_axis_tvalid,
+    input  wire        m_udp_payload_axis_tready,
+    output wire        m_udp_payload_axis_tlast,
+    output wire        m_udp_payload_axis_tuser
+);
+
+localparam [1:0]
+    STATE_IDLE = 2'd0,
+    STATE_HEADER = 2'd1,
+    STATE_PAYLOAD = 2'd2,
+    STATE_WAIT = 2'd3;
+
+reg [1:0] state_reg = STATE_IDLE, state_next;
+reg [15:0] count_reg = 16'd0, count_next;
+reg [15:0] length_reg = 16'd0, length_next;
+reg [31:0] ip_reg = 32'd0, ip_next;
+reg [15:0] num_reg = 16'd0, num_next;
+reg [15:0] ptr_reg = 16'd0, ptr_next;
+reg [31:0] timer_reg = 32'd0, timer_next;
+reg [15:0] sent_reg = 16'd0, sent_next;
+reg [15:0] lost_reg = 16'd0, lost_next;
+reg flush_reg = 1'b0, flush_next;
+
+reg hdr_valid, tvalid;
+reg [7:0] tdata;
+
+assign busy = state_reg != STATE_IDLE;
+assign sent = sent_reg;
+assign lost = lost_reg;
+assign flush = flush_reg;
+assign m_udp_hdr_valid = hdr_valid;
+assign m_udp_ip_dest_ip = ip_reg;
+assign m_udp_source_port = SRC_PORT;
+assign m_udp_dest_port = DEST_PORT;
+assign m_udp_length = length_reg + 16'd8;
+assign m_udp_payload_axis_tdata = tdata;
+assign m_udp_payload_axis_tvalid = tvalid;
+assign m_udp_payload_axis_tlast = ptr_reg == length_reg - 16'd1;
+assign m_udp_payload_axis_tuser = 1'b0;
+
+always @* begin
+    state_next = state_reg;
+    count_next = count_reg;
+    length_next = length_reg;
+    ip_next = ip_reg;
+    num_next = num_reg;
+    ptr_next = ptr_reg;
+    timer_next = timer_reg;
+    sent_next = sent_reg;
+    lost_next = lost_reg;
+    flush_next = 1'b0;
+    hdr_valid = 1'b0;
+    tvalid = 1'b0;
+    // the number first, then a counting pattern
+    case (ptr_reg)
+        16'd2: tdata = num_reg[15:8];
+        16'd3: tdata = num_reg[7:0];
+        default: tdata = ptr_reg < 16'd2 ? 8'd0 : ptr_reg[7:0];
+    endcase
+
+    case (state_reg)
+        STATE_IDLE: begin
+            if (start && count != 16'd0) begin
+                count_next = count;
+                length_next = length < 16'd4 ? 16'd4 : length;
+                ip_next = dest_ip;
+                num_next = 16'd0;
+                sent_next = 16'd0;
+                lost_next = 16'd0;
+                state_next = STATE_HEADER;
+            end
+        end
+        STATE_HEADER: begin
+            hdr_valid = 1'b1;
+            ptr_next = 16'd0;
+            if (m_udp_hdr_ready) begin
+                state_next = STATE_PAYLOAD;
+            end
+        end
+        STATE_PAYLOAD: begin
+            tvalid = 1'b1;
+            if (m_udp_payload_axis_tready) begin
+                ptr_next = ptr_reg + 16'd1;
+                if (ptr_reg == length_reg - 16'd1) begin
+                    sent_next = sent_reg + 16'd1;
+                    timer_next = 32'd0;
+                    state_next = STATE_WAIT;
+                end
+            end
+        end
+        STATE_WAIT: begin
+            timer_next = timer_reg + 32'd1;
+            if (echo || timer_reg == TIMEOUT) begin
+                if (!echo) begin
+                    lost_next = lost_reg + 16'd1;
+                    flush_next = 1'b1;
+                end
+                num_next = num_reg + 16'd1;
+                state_next = num_reg + 16'd1 == count_reg ? STATE_IDLE : STATE_HEADER;
+            end
+        end
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    count_reg <= count_next;
+    length_reg <= length_next;
+    ip_reg <= ip_next;
+    num_reg <= num_next;
+    ptr_reg <= ptr_next;
+    timer_reg <= timer_next;
+    sent_reg <= sent_next;
+    lost_reg <= lost_next;
+    flush_reg <= flush_next;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        sent_reg <= 16'd0;
+        lost_reg <= 16'd0;
+        flush_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg clk = 1'b0;
+reg rst = 1'b1;
+always #4 clk = ~clk;
+
+reg         start = 1'b0, echo = 1'b0;
+reg  [15:0] count = 16'd3, length = 16'd6;
+wire        busy, flush;
+wire [15:0] sent, lost;
+wire        hdr_valid;
+reg         hdr_ready = 1'b0;
+wire [31:0] ip;
+wire [15:0] sport, dport, ulen;
+wire [7:0]  tdata;
+wire        tvalid, tlast, tuser;
+reg         tready = 1'b1;
+
+latency_gen #(.SRC_PORT(5001), .DEST_PORT(1234), .TIMEOUT(200)) dut (
+    .clk(clk), .rst(rst),
+    .start(start), .count(count), .length(length), .dest_ip({8'd192, 8'd168, 8'd1, 8'd128}), .echo(echo),
+    .busy(busy), .sent(sent), .lost(lost), .flush(flush),
+    .m_udp_hdr_valid(hdr_valid), .m_udp_hdr_ready(hdr_ready), .m_udp_ip_dest_ip(ip),
+    .m_udp_source_port(sport), .m_udp_dest_port(dport), .m_udp_length(ulen),
+    .m_udp_payload_axis_tdata(tdata), .m_udp_payload_axis_tvalid(tvalid),
+    .m_udp_payload_axis_tready(tready), .m_udp_payload_axis_tlast(tlast), .m_udp_payload_axis_tuser(tuser)
+);
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+end
+
+integer errors = 0;
+task check(input bad, input [8*64-1:0] what);
+    begin
+        if (bad) begin
+            errors = errors + 1;
+            if (errors <= 6) $display("t=%0t: %0s", $time, what);
+        end
+    end
+endtask
+
+// the stack's side: take a header after a few clocks, then the payload, and keep what came
+integer n_hdr = 0, n_byte = 0, n_flush = 0;
+reg [7:0] got [0:63];
+reg       got_last [0:63];
+always @(posedge clk) begin
+    if (hdr_valid && hdr_ready) begin
+        n_hdr = n_hdr + 1;
+        check(ip !== {8'd192, 8'd168, 8'd1, 8'd128} || sport !== 16'd5001 || dport !== 16'd1234,
+              "a datagram's address or ports are wrong");
+        check(ulen !== length + 16'd8, "the UDP length is not the payload plus 8");
+    end
+    if (tvalid && tready) begin
+        if (n_byte < 64) begin
+            got[n_byte] = tdata;
+            got_last[n_byte] = tlast;
+        end
+        n_byte = n_byte + 1;
+    end
+    if (flush) n_flush = n_flush + 1;
+end
+
+always @(negedge clk) hdr_ready = hdr_valid && !hdr_ready;
+
+task pulse_echo;
+    begin
+        echo = 1'b1;
+        @(negedge clk);
+        echo = 1'b0;
+    end
+endtask
+
+integer i, waited;
+
+initial begin
+    repeat (3) @(negedge clk);
+    rst = 1'b0;
+    @(negedge clk);
+
+    // Story 1: three datagrams of six bytes; the first carries its number 0, then 04 05
+    start = 1'b1;
+    @(negedge clk);
+    start = 1'b0;
+    waited = 0;
+    while (n_byte < 6 && waited < 100) begin
+        @(negedge clk);
+        waited = waited + 1;
+    end
+    check(n_byte !== 6, "the first datagram's six bytes did not come");
+    check(got[0] !== 8'h00 || got[1] !== 8'h00 || got[2] !== 8'h00 || got[3] !== 8'h00,
+          "the first datagram does not start with its number, 0");
+    check(got[4] !== 8'h04 || got[5] !== 8'h05 || !got_last[5] || got_last[4],
+          "the payload after the number is not 04 05 with tlast on the sixth byte");
+
+    // Story 2: one at a time: no second datagram before the first one's echo
+    repeat (50) @(negedge clk);
+    check(n_hdr !== 1, "a second datagram went before the first one's echo");
+    pulse_echo;
+    waited = 0;
+    while (n_byte < 12 && waited < 100) begin
+        @(negedge clk);
+        waited = waited + 1;
+    end
+    check(got[9] !== 8'h01, "the second datagram does not carry the number 1");
+
+    // Story 3: no echo for the second: after the time-out it counts as lost, the meter is told
+    // to forget its start, and the third goes
+    waited = 0;
+    while (n_byte < 18 && waited < 400) begin
+        @(negedge clk);
+        waited = waited + 1;
+    end
+    check(n_byte !== 18, "after a time-out the next datagram did not go");
+    check(lost !== 16'd1 || n_flush !== 1, "a time-out is not counted as lost, or flush did not pulse once");
+
+    // Story 4: the third's echo ends the run
+    pulse_echo;
+    repeat (3) @(negedge clk);
+    check(busy || sent !== 16'd3 || lost !== 16'd1, "the run did not end with 3 sent and 1 lost");
+    check(n_hdr !== 3, "not exactly three datagrams went");
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The generator is a small state machine, but its timing matters on the board: the next datagram goes the moment the echo's mark arrives, a few clocks into the echo. That keeps the run short, 4000 datagrams in well under a second, and it never puts two requests in flight, so the meter's pairing cannot slip.
+
+The model testbench's second story is the one that matters most: a generator that does not wait still sends correct datagrams with correct numbers, and only the order in time shows the fault.
+
+> **For advanced readers:** a generator that sends at line rate needs a meter that pairs by number instead of by order, since a core may drop a request or answer out of order. The first four payload bytes carry the number for that reason, although this meter does not use them.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+// Reference testbench for latency_gen: two generators with different ports, lengths and
+// time-outs. The stack's side takes headers and payload bytes with random waits; each datagram
+// is checked byte by byte (number, pattern, tlast, ports, length), the echo comes after a random
+// delay or not at all, and the testbench checks that no datagram goes before its predecessor's
+// echo or time-out, that every time-out counts as lost with one flush, and the final counts.
+module tb;
+
+reg clk = 1'b0;
+reg rst = 1'b1;
+always #4 clk = ~clk;
+
+integer seed = 21;
+integer errors = 0;
+task fail(input [8*72-1:0] what);
+    begin
+        errors = errors + 1;
+        if (errors <= 6) $display("t=%0t: %0s", $time, what);
+    end
+endtask
+
+reg start = 1'b0;
+reg [15:0] count, length;
+reg [1:0] echo = 2'b00;
+reg [1:0] hdr_ready = 2'b00, tready = 2'b00;
+wire [1:0] busy, flush, hdr_valid, tvalid, tlast, tuser;
+wire [15:0] sent [0:1], lost [0:1], sport [0:1], dport [0:1], ulen [0:1];
+wire [31:0] ip [0:1];
+wire [7:0] tdata [0:1];
+
+latency_gen #(.SRC_PORT(5001), .DEST_PORT(1234), .TIMEOUT(200)) dut (
+    .clk(clk), .rst(rst), .start(start), .count(count), .length(length),
+    .dest_ip({8'd192, 8'd168, 8'd1, 8'd128}), .echo(echo[0]),
+    .busy(busy[0]), .sent(sent[0]), .lost(lost[0]), .flush(flush[0]),
+    .m_udp_hdr_valid(hdr_valid[0]), .m_udp_hdr_ready(hdr_ready[0]), .m_udp_ip_dest_ip(ip[0]),
+    .m_udp_source_port(sport[0]), .m_udp_dest_port(dport[0]), .m_udp_length(ulen[0]),
+    .m_udp_payload_axis_tdata(tdata[0]), .m_udp_payload_axis_tvalid(tvalid[0]),
+    .m_udp_payload_axis_tready(tready[0]), .m_udp_payload_axis_tlast(tlast[0]), .m_udp_payload_axis_tuser(tuser[0])
+);
+
+latency_gen #(.SRC_PORT(6000), .DEST_PORT(7), .TIMEOUT(50)) dut_b (
+    .clk(clk), .rst(rst), .start(start), .count(count + 16'd2), .length(length + 16'd3),
+    .dest_ip({8'd10, 8'd0, 8'd0, 8'd9}), .echo(echo[1]),
+    .busy(busy[1]), .sent(sent[1]), .lost(lost[1]), .flush(flush[1]),
+    .m_udp_hdr_valid(hdr_valid[1]), .m_udp_hdr_ready(hdr_ready[1]), .m_udp_ip_dest_ip(ip[1]),
+    .m_udp_source_port(sport[1]), .m_udp_dest_port(dport[1]), .m_udp_length(ulen[1]),
+    .m_udp_payload_axis_tdata(tdata[1]), .m_udp_payload_axis_tvalid(tvalid[1]),
+    .m_udp_payload_axis_tready(tready[1]), .m_udp_payload_axis_tlast(tlast[1]), .m_udp_payload_axis_tuser(tuser[1])
+);
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+end
+
+// per generator: the datagram being received, whether it is waiting for its echo, counts
+integer g, n_dgram [0:1], n_byte [0:1], n_lost [0:1], n_flush [0:1], len_of [0:1];
+reg waiting [0:1];
+integer echo_at [0:1];       // the clock at which this datagram's echo comes, -1 for never
+integer timeout_of [0:1];
+integer now = 0;
+reg [7:0] want;
+
+initial begin
+    for (g = 0; g < 2; g = g + 1) begin
+        n_dgram[g] = 0; n_byte[g] = 0; n_lost[g] = 0; n_flush[g] = 0; waiting[g] = 0; echo_at[g] = -1;
+    end
+    timeout_of[0] = 200;
+    timeout_of[1] = 50;
+end
+
+always @(posedge clk) begin
+    now <= now + 1;
+    for (g = 0; g < 2; g = g + 1) begin
+        if (flush[g]) n_flush[g] = n_flush[g] + 1;
+        if (hdr_valid[g] && hdr_ready[g]) begin
+            if (waiting[g]) fail("a datagram went before its predecessor's echo or time-out");
+            if (ip[g] !== (g ? {8'd10, 8'd0, 8'd0, 8'd9} : {8'd192, 8'd168, 8'd1, 8'd128}) ||
+                sport[g] !== (g ? 16'd6000 : 16'd5001) || dport[g] !== (g ? 16'd7 : 16'd1234))
+                fail("a datagram's address or ports are wrong");
+            if (ulen[g] !== len_of[g] + 8) fail("a datagram's UDP length is wrong");
+            n_byte[g] = 0;
+        end
+        if (tvalid[g] && tready[g]) begin
+            case (n_byte[g])
+                0, 1: want = 8'h00;
+                2: want = n_dgram[g] >> 8;
+                3: want = n_dgram[g] & 8'hFF;
+                default: want = n_byte[g] & 8'hFF;
+            endcase
+            if (tdata[g] !== want) fail("a payload byte is wrong");
+            if (tlast[g] !== (n_byte[g] == len_of[g] - 1)) fail("tlast is not on the last payload byte");
+            if (tuser[g] !== 1'b0) fail("tuser is set");
+            n_byte[g] = n_byte[g] + 1;
+            if (tlast[g]) begin
+                n_dgram[g] = n_dgram[g] + 1;
+                waiting[g] = 1;
+                // most get an echo after 5 to 40 clocks; one in five never does
+                echo_at[g] = (($random(seed) & 7) == 0) ? -1 : now + 5 + ($random(seed) & 31);
+                if (echo_at[g] == -1) n_lost[g] = n_lost[g] + 1;
+            end
+        end
+    end
+end
+
+always @(negedge clk) begin
+    for (g = 0; g < 2; g = g + 1) begin
+        echo[g] = waiting[g] && echo_at[g] == now;
+        if (echo[g]) waiting[g] = 0;
+        // a time-out ends the wait too; the generator's next header may come after it
+        if (waiting[g] && echo_at[g] == -1 && flush[g]) waiting[g] = 0;
+        hdr_ready[g] = hdr_valid[g] && ($random(seed) & 1);
+        tready[g] = $random(seed) & 1;
+    end
+end
+
+integer waited;
+initial begin
+    count = 16'd30;
+    length = 16'd9;
+    len_of[0] = 9;
+    len_of[1] = 12;
+    repeat (3) @(negedge clk);
+    rst = 1'b0;
+    @(negedge clk);
+    start = 1'b1;
+    @(negedge clk);
+    start = 1'b0;
+    waited = 0;
+    while ((busy[0] || busy[1]) && waited < 100000) begin
+        @(negedge clk);
+        waited = waited + 1;
+    end
+    for (g = 0; g < 2; g = g + 1) begin
+        if (n_dgram[g] !== (g ? 32 : 30)) fail("not every datagram went");
+        if (sent[g] !== n_dgram[g]) fail("sent does not count the datagrams");
+        if (lost[g] !== n_lost[g] || n_flush[g] !== n_lost[g]) begin
+            fail("lost or the flushes do not match the echoes that never came");
+            $display("  generator %0d: lost %0d, flushes %0d, expected %0d", g, lost[g], n_flush[g], n_lost[g]);
+        end
+    end
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ mutant The next datagram goes without waiting for the echo
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// Traffic generator for a latency measurement: sends `count` datagrams of `length` payload
+// bytes to dest_ip:DEST_PORT, one at a time: each waits for its echo (the `echo` pulse) or for
+// TIMEOUT clocks, then the next goes. The payload starts with the datagram's number (32 bits)
+// and continues with a counting pattern. A timeout counts as lost and pulses flush, so that a
+// meter forgets the start that will get no stop.
+module latency_gen #(
+    parameter SRC_PORT = 5001,
+    parameter DEST_PORT = 1234,
+    parameter TIMEOUT = 125000
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire        start,
+    input  wire [15:0] count,
+    input  wire [15:0] length,
+    input  wire [31:0] dest_ip,
+    input  wire        echo,
+
+    output wire        busy,
+    output wire [15:0] sent,
+    output wire [15:0] lost,
+    output wire        flush,
+
+    output wire        m_udp_hdr_valid,
+    input  wire        m_udp_hdr_ready,
+    output wire [31:0] m_udp_ip_dest_ip,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [7:0]  m_udp_payload_axis_tdata,
+    output wire        m_udp_payload_axis_tvalid,
+    input  wire        m_udp_payload_axis_tready,
+    output wire        m_udp_payload_axis_tlast,
+    output wire        m_udp_payload_axis_tuser
+);
+
+localparam [1:0]
+    STATE_IDLE = 2'd0,
+    STATE_HEADER = 2'd1,
+    STATE_PAYLOAD = 2'd2,
+    STATE_WAIT = 2'd3;
+
+reg [1:0] state_reg = STATE_IDLE, state_next;
+reg [15:0] count_reg = 16'd0, count_next;
+reg [15:0] length_reg = 16'd0, length_next;
+reg [31:0] ip_reg = 32'd0, ip_next;
+reg [15:0] num_reg = 16'd0, num_next;
+reg [15:0] ptr_reg = 16'd0, ptr_next;
+reg [31:0] timer_reg = 32'd0, timer_next;
+reg [15:0] sent_reg = 16'd0, sent_next;
+reg [15:0] lost_reg = 16'd0, lost_next;
+reg flush_reg = 1'b0, flush_next;
+
+reg hdr_valid, tvalid;
+reg [7:0] tdata;
+
+assign busy = state_reg != STATE_IDLE;
+assign sent = sent_reg;
+assign lost = lost_reg;
+assign flush = flush_reg;
+assign m_udp_hdr_valid = hdr_valid;
+assign m_udp_ip_dest_ip = ip_reg;
+assign m_udp_source_port = SRC_PORT;
+assign m_udp_dest_port = DEST_PORT;
+assign m_udp_length = length_reg + 16'd8;
+assign m_udp_payload_axis_tdata = tdata;
+assign m_udp_payload_axis_tvalid = tvalid;
+assign m_udp_payload_axis_tlast = ptr_reg == length_reg - 16'd1;
+assign m_udp_payload_axis_tuser = 1'b0;
+
+always @* begin
+    state_next = state_reg;
+    count_next = count_reg;
+    length_next = length_reg;
+    ip_next = ip_reg;
+    num_next = num_reg;
+    ptr_next = ptr_reg;
+    timer_next = timer_reg;
+    sent_next = sent_reg;
+    lost_next = lost_reg;
+    flush_next = 1'b0;
+    hdr_valid = 1'b0;
+    tvalid = 1'b0;
+    // the number first, then a counting pattern
+    case (ptr_reg)
+        16'd2: tdata = num_reg[15:8];
+        16'd3: tdata = num_reg[7:0];
+        default: tdata = ptr_reg < 16'd2 ? 8'd0 : ptr_reg[7:0];
+    endcase
+
+    case (state_reg)
+        STATE_IDLE: begin
+            if (start && count != 16'd0) begin
+                count_next = count;
+                length_next = length < 16'd4 ? 16'd4 : length;
+                ip_next = dest_ip;
+                num_next = 16'd0;
+                sent_next = 16'd0;
+                lost_next = 16'd0;
+                state_next = STATE_HEADER;
+            end
+        end
+        STATE_HEADER: begin
+            hdr_valid = 1'b1;
+            ptr_next = 16'd0;
+            if (m_udp_hdr_ready) begin
+                state_next = STATE_PAYLOAD;
+            end
+        end
+        STATE_PAYLOAD: begin
+            tvalid = 1'b1;
+            if (m_udp_payload_axis_tready) begin
+                ptr_next = ptr_reg + 16'd1;
+                if (ptr_reg == length_reg - 16'd1) begin
+                    sent_next = sent_reg + 16'd1;
+                    timer_next = 32'd0;
+                    state_next = STATE_WAIT;
+                end
+            end
+        end
+        STATE_WAIT: begin
+            timer_next = timer_reg + 32'd1;
+            if (1'b1) begin
+                if (!echo) begin
+                    lost_next = lost_reg + 16'd1;
+                    flush_next = 1'b1;
+                end
+                num_next = num_reg + 16'd1;
+                state_next = num_reg + 16'd1 == count_reg ? STATE_IDLE : STATE_HEADER;
+            end
+        end
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    count_reg <= count_next;
+    length_reg <= length_next;
+    ip_reg <= ip_next;
+    num_reg <= num_next;
+    ptr_reg <= ptr_next;
+    timer_reg <= timer_next;
+    sent_reg <= sent_next;
+    lost_reg <= lost_next;
+    flush_reg <= flush_next;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        sent_reg <= 16'd0;
+        lost_reg <= 16'd0;
+        flush_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The number's two bytes are written the wrong way round
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// Traffic generator for a latency measurement: sends `count` datagrams of `length` payload
+// bytes to dest_ip:DEST_PORT, one at a time: each waits for its echo (the `echo` pulse) or for
+// TIMEOUT clocks, then the next goes. The payload starts with the datagram's number (32 bits)
+// and continues with a counting pattern. A timeout counts as lost and pulses flush, so that a
+// meter forgets the start that will get no stop.
+module latency_gen #(
+    parameter SRC_PORT = 5001,
+    parameter DEST_PORT = 1234,
+    parameter TIMEOUT = 125000
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire        start,
+    input  wire [15:0] count,
+    input  wire [15:0] length,
+    input  wire [31:0] dest_ip,
+    input  wire        echo,
+
+    output wire        busy,
+    output wire [15:0] sent,
+    output wire [15:0] lost,
+    output wire        flush,
+
+    output wire        m_udp_hdr_valid,
+    input  wire        m_udp_hdr_ready,
+    output wire [31:0] m_udp_ip_dest_ip,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [7:0]  m_udp_payload_axis_tdata,
+    output wire        m_udp_payload_axis_tvalid,
+    input  wire        m_udp_payload_axis_tready,
+    output wire        m_udp_payload_axis_tlast,
+    output wire        m_udp_payload_axis_tuser
+);
+
+localparam [1:0]
+    STATE_IDLE = 2'd0,
+    STATE_HEADER = 2'd1,
+    STATE_PAYLOAD = 2'd2,
+    STATE_WAIT = 2'd3;
+
+reg [1:0] state_reg = STATE_IDLE, state_next;
+reg [15:0] count_reg = 16'd0, count_next;
+reg [15:0] length_reg = 16'd0, length_next;
+reg [31:0] ip_reg = 32'd0, ip_next;
+reg [15:0] num_reg = 16'd0, num_next;
+reg [15:0] ptr_reg = 16'd0, ptr_next;
+reg [31:0] timer_reg = 32'd0, timer_next;
+reg [15:0] sent_reg = 16'd0, sent_next;
+reg [15:0] lost_reg = 16'd0, lost_next;
+reg flush_reg = 1'b0, flush_next;
+
+reg hdr_valid, tvalid;
+reg [7:0] tdata;
+
+assign busy = state_reg != STATE_IDLE;
+assign sent = sent_reg;
+assign lost = lost_reg;
+assign flush = flush_reg;
+assign m_udp_hdr_valid = hdr_valid;
+assign m_udp_ip_dest_ip = ip_reg;
+assign m_udp_source_port = SRC_PORT;
+assign m_udp_dest_port = DEST_PORT;
+assign m_udp_length = length_reg + 16'd8;
+assign m_udp_payload_axis_tdata = tdata;
+assign m_udp_payload_axis_tvalid = tvalid;
+assign m_udp_payload_axis_tlast = ptr_reg == length_reg - 16'd1;
+assign m_udp_payload_axis_tuser = 1'b0;
+
+always @* begin
+    state_next = state_reg;
+    count_next = count_reg;
+    length_next = length_reg;
+    ip_next = ip_reg;
+    num_next = num_reg;
+    ptr_next = ptr_reg;
+    timer_next = timer_reg;
+    sent_next = sent_reg;
+    lost_next = lost_reg;
+    flush_next = 1'b0;
+    hdr_valid = 1'b0;
+    tvalid = 1'b0;
+    // the number first, then a counting pattern
+    case (ptr_reg)
+        16'd2: tdata = num_reg[7:0];
+        16'd3: tdata = num_reg[15:8];
+        default: tdata = ptr_reg < 16'd2 ? 8'd0 : ptr_reg[7:0];
+    endcase
+
+    case (state_reg)
+        STATE_IDLE: begin
+            if (start && count != 16'd0) begin
+                count_next = count;
+                length_next = length < 16'd4 ? 16'd4 : length;
+                ip_next = dest_ip;
+                num_next = 16'd0;
+                sent_next = 16'd0;
+                lost_next = 16'd0;
+                state_next = STATE_HEADER;
+            end
+        end
+        STATE_HEADER: begin
+            hdr_valid = 1'b1;
+            ptr_next = 16'd0;
+            if (m_udp_hdr_ready) begin
+                state_next = STATE_PAYLOAD;
+            end
+        end
+        STATE_PAYLOAD: begin
+            tvalid = 1'b1;
+            if (m_udp_payload_axis_tready) begin
+                ptr_next = ptr_reg + 16'd1;
+                if (ptr_reg == length_reg - 16'd1) begin
+                    sent_next = sent_reg + 16'd1;
+                    timer_next = 32'd0;
+                    state_next = STATE_WAIT;
+                end
+            end
+        end
+        STATE_WAIT: begin
+            timer_next = timer_reg + 32'd1;
+            if (echo || timer_reg == TIMEOUT) begin
+                if (!echo) begin
+                    lost_next = lost_reg + 16'd1;
+                    flush_next = 1'b1;
+                end
+                num_next = num_reg + 16'd1;
+                state_next = num_reg + 16'd1 == count_reg ? STATE_IDLE : STATE_HEADER;
+            end
+        end
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    count_reg <= count_next;
+    length_reg <= length_next;
+    ip_reg <= ip_next;
+    num_reg <= num_next;
+    ptr_reg <= ptr_next;
+    timer_reg <= timer_next;
+    sent_reg <= sent_next;
+    lost_reg <= lost_next;
+    flush_reg <= flush_next;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        sent_reg <= 16'd0;
+        lost_reg <= 16'd0;
+        flush_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant A time-out neither counts the datagram as lost nor pulses flush
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// Traffic generator for a latency measurement: sends `count` datagrams of `length` payload
+// bytes to dest_ip:DEST_PORT, one at a time: each waits for its echo (the `echo` pulse) or for
+// TIMEOUT clocks, then the next goes. The payload starts with the datagram's number (32 bits)
+// and continues with a counting pattern. A timeout counts as lost and pulses flush, so that a
+// meter forgets the start that will get no stop.
+module latency_gen #(
+    parameter SRC_PORT = 5001,
+    parameter DEST_PORT = 1234,
+    parameter TIMEOUT = 125000
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire        start,
+    input  wire [15:0] count,
+    input  wire [15:0] length,
+    input  wire [31:0] dest_ip,
+    input  wire        echo,
+
+    output wire        busy,
+    output wire [15:0] sent,
+    output wire [15:0] lost,
+    output wire        flush,
+
+    output wire        m_udp_hdr_valid,
+    input  wire        m_udp_hdr_ready,
+    output wire [31:0] m_udp_ip_dest_ip,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [7:0]  m_udp_payload_axis_tdata,
+    output wire        m_udp_payload_axis_tvalid,
+    input  wire        m_udp_payload_axis_tready,
+    output wire        m_udp_payload_axis_tlast,
+    output wire        m_udp_payload_axis_tuser
+);
+
+localparam [1:0]
+    STATE_IDLE = 2'd0,
+    STATE_HEADER = 2'd1,
+    STATE_PAYLOAD = 2'd2,
+    STATE_WAIT = 2'd3;
+
+reg [1:0] state_reg = STATE_IDLE, state_next;
+reg [15:0] count_reg = 16'd0, count_next;
+reg [15:0] length_reg = 16'd0, length_next;
+reg [31:0] ip_reg = 32'd0, ip_next;
+reg [15:0] num_reg = 16'd0, num_next;
+reg [15:0] ptr_reg = 16'd0, ptr_next;
+reg [31:0] timer_reg = 32'd0, timer_next;
+reg [15:0] sent_reg = 16'd0, sent_next;
+reg [15:0] lost_reg = 16'd0, lost_next;
+reg flush_reg = 1'b0, flush_next;
+
+reg hdr_valid, tvalid;
+reg [7:0] tdata;
+
+assign busy = state_reg != STATE_IDLE;
+assign sent = sent_reg;
+assign lost = lost_reg;
+assign flush = flush_reg;
+assign m_udp_hdr_valid = hdr_valid;
+assign m_udp_ip_dest_ip = ip_reg;
+assign m_udp_source_port = SRC_PORT;
+assign m_udp_dest_port = DEST_PORT;
+assign m_udp_length = length_reg + 16'd8;
+assign m_udp_payload_axis_tdata = tdata;
+assign m_udp_payload_axis_tvalid = tvalid;
+assign m_udp_payload_axis_tlast = ptr_reg == length_reg - 16'd1;
+assign m_udp_payload_axis_tuser = 1'b0;
+
+always @* begin
+    state_next = state_reg;
+    count_next = count_reg;
+    length_next = length_reg;
+    ip_next = ip_reg;
+    num_next = num_reg;
+    ptr_next = ptr_reg;
+    timer_next = timer_reg;
+    sent_next = sent_reg;
+    lost_next = lost_reg;
+    flush_next = 1'b0;
+    hdr_valid = 1'b0;
+    tvalid = 1'b0;
+    // the number first, then a counting pattern
+    case (ptr_reg)
+        16'd2: tdata = num_reg[15:8];
+        16'd3: tdata = num_reg[7:0];
+        default: tdata = ptr_reg < 16'd2 ? 8'd0 : ptr_reg[7:0];
+    endcase
+
+    case (state_reg)
+        STATE_IDLE: begin
+            if (start && count != 16'd0) begin
+                count_next = count;
+                length_next = length < 16'd4 ? 16'd4 : length;
+                ip_next = dest_ip;
+                num_next = 16'd0;
+                sent_next = 16'd0;
+                lost_next = 16'd0;
+                state_next = STATE_HEADER;
+            end
+        end
+        STATE_HEADER: begin
+            hdr_valid = 1'b1;
+            ptr_next = 16'd0;
+            if (m_udp_hdr_ready) begin
+                state_next = STATE_PAYLOAD;
+            end
+        end
+        STATE_PAYLOAD: begin
+            tvalid = 1'b1;
+            if (m_udp_payload_axis_tready) begin
+                ptr_next = ptr_reg + 16'd1;
+                if (ptr_reg == length_reg - 16'd1) begin
+                    sent_next = sent_reg + 16'd1;
+                    timer_next = 32'd0;
+                    state_next = STATE_WAIT;
+                end
+            end
+        end
+        STATE_WAIT: begin
+            timer_next = timer_reg + 32'd1;
+            if (echo || timer_reg == TIMEOUT) begin
+                if (!echo) begin
+                end
+                num_next = num_reg + 16'd1;
+                state_next = num_reg + 16'd1 == count_reg ? STATE_IDLE : STATE_HEADER;
+            end
+        end
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    count_reg <= count_next;
+    length_reg <= length_next;
+    ip_reg <= ip_next;
+    num_reg <= num_next;
+    ptr_reg <= ptr_next;
+    timer_reg <= timer_next;
+    sent_reg <= sent_next;
+    lost_reg <= lost_next;
+    flush_reg <= flush_next;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        sent_reg <= 16'd0;
+        lost_reg <= 16'd0;
+        flush_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The UDP length leaves out the 8 bytes of the header
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// Traffic generator for a latency measurement: sends `count` datagrams of `length` payload
+// bytes to dest_ip:DEST_PORT, one at a time: each waits for its echo (the `echo` pulse) or for
+// TIMEOUT clocks, then the next goes. The payload starts with the datagram's number (32 bits)
+// and continues with a counting pattern. A timeout counts as lost and pulses flush, so that a
+// meter forgets the start that will get no stop.
+module latency_gen #(
+    parameter SRC_PORT = 5001,
+    parameter DEST_PORT = 1234,
+    parameter TIMEOUT = 125000
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire        start,
+    input  wire [15:0] count,
+    input  wire [15:0] length,
+    input  wire [31:0] dest_ip,
+    input  wire        echo,
+
+    output wire        busy,
+    output wire [15:0] sent,
+    output wire [15:0] lost,
+    output wire        flush,
+
+    output wire        m_udp_hdr_valid,
+    input  wire        m_udp_hdr_ready,
+    output wire [31:0] m_udp_ip_dest_ip,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [7:0]  m_udp_payload_axis_tdata,
+    output wire        m_udp_payload_axis_tvalid,
+    input  wire        m_udp_payload_axis_tready,
+    output wire        m_udp_payload_axis_tlast,
+    output wire        m_udp_payload_axis_tuser
+);
+
+localparam [1:0]
+    STATE_IDLE = 2'd0,
+    STATE_HEADER = 2'd1,
+    STATE_PAYLOAD = 2'd2,
+    STATE_WAIT = 2'd3;
+
+reg [1:0] state_reg = STATE_IDLE, state_next;
+reg [15:0] count_reg = 16'd0, count_next;
+reg [15:0] length_reg = 16'd0, length_next;
+reg [31:0] ip_reg = 32'd0, ip_next;
+reg [15:0] num_reg = 16'd0, num_next;
+reg [15:0] ptr_reg = 16'd0, ptr_next;
+reg [31:0] timer_reg = 32'd0, timer_next;
+reg [15:0] sent_reg = 16'd0, sent_next;
+reg [15:0] lost_reg = 16'd0, lost_next;
+reg flush_reg = 1'b0, flush_next;
+
+reg hdr_valid, tvalid;
+reg [7:0] tdata;
+
+assign busy = state_reg != STATE_IDLE;
+assign sent = sent_reg;
+assign lost = lost_reg;
+assign flush = flush_reg;
+assign m_udp_hdr_valid = hdr_valid;
+assign m_udp_ip_dest_ip = ip_reg;
+assign m_udp_source_port = SRC_PORT;
+assign m_udp_dest_port = DEST_PORT;
+assign m_udp_length = length_reg;
+assign m_udp_payload_axis_tdata = tdata;
+assign m_udp_payload_axis_tvalid = tvalid;
+assign m_udp_payload_axis_tlast = ptr_reg == length_reg - 16'd1;
+assign m_udp_payload_axis_tuser = 1'b0;
+
+always @* begin
+    state_next = state_reg;
+    count_next = count_reg;
+    length_next = length_reg;
+    ip_next = ip_reg;
+    num_next = num_reg;
+    ptr_next = ptr_reg;
+    timer_next = timer_reg;
+    sent_next = sent_reg;
+    lost_next = lost_reg;
+    flush_next = 1'b0;
+    hdr_valid = 1'b0;
+    tvalid = 1'b0;
+    // the number first, then a counting pattern
+    case (ptr_reg)
+        16'd2: tdata = num_reg[15:8];
+        16'd3: tdata = num_reg[7:0];
+        default: tdata = ptr_reg < 16'd2 ? 8'd0 : ptr_reg[7:0];
+    endcase
+
+    case (state_reg)
+        STATE_IDLE: begin
+            if (start && count != 16'd0) begin
+                count_next = count;
+                length_next = length < 16'd4 ? 16'd4 : length;
+                ip_next = dest_ip;
+                num_next = 16'd0;
+                sent_next = 16'd0;
+                lost_next = 16'd0;
+                state_next = STATE_HEADER;
+            end
+        end
+        STATE_HEADER: begin
+            hdr_valid = 1'b1;
+            ptr_next = 16'd0;
+            if (m_udp_hdr_ready) begin
+                state_next = STATE_PAYLOAD;
+            end
+        end
+        STATE_PAYLOAD: begin
+            tvalid = 1'b1;
+            if (m_udp_payload_axis_tready) begin
+                ptr_next = ptr_reg + 16'd1;
+                if (ptr_reg == length_reg - 16'd1) begin
+                    sent_next = sent_reg + 16'd1;
+                    timer_next = 32'd0;
+                    state_next = STATE_WAIT;
+                end
+            end
+        end
+        STATE_WAIT: begin
+            timer_next = timer_reg + 32'd1;
+            if (echo || timer_reg == TIMEOUT) begin
+                if (!echo) begin
+                    lost_next = lost_reg + 16'd1;
+                    flush_next = 1'b1;
+                end
+                num_next = num_reg + 16'd1;
+                state_next = num_reg + 16'd1 == count_reg ? STATE_IDLE : STATE_HEADER;
+            end
+        end
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    count_reg <= count_next;
+    length_reg <= length_next;
+    ip_reg <= ip_next;
+    num_reg <= num_next;
+    ptr_reg <= ptr_next;
+    timer_reg <= timer_next;
+    sent_reg <= sent_next;
+    lost_reg <= lost_next;
+    flush_reg <= flush_next;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        sent_reg <= 16'd0;
+        lost_reg <= 16'd0;
+        flush_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+Copy the inputs into their registers in the idle state, the way the header state's values are used later: from the registers, not the inputs.
+
+@@ hint
+The payload's last byte is the one with `ptr_reg == length_reg - 1`; that is also where `tlast` is. For the testbench: count the headers taken, and check that the count does not grow while you hold the echo back.
+
+@@ hint
+```verilog
+STATE_WAIT: begin
+    timer_next = timer_reg + 32'd1;
+    if (echo || timer_reg == TIMEOUT) begin
+        if (!echo) begin
+            lost_next = lost_reg + 16'd1;
+            flush_next = 1'b1;
+        end
+        num_next = num_reg + 16'd1;
+        state_next = num_reg + 16'd1 == count_reg ? STATE_IDLE : STATE_HEADER;
+    end
+end
+```

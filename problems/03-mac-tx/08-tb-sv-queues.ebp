@@ -1,0 +1,2414 @@
+@@ meta
+title: A SystemVerilog testbench: queues
+top: axis_gmii_tx
+clock: clk
+lang: sv
+design: given
+uses: 09-lfsr-full
+source: verilog-ethernet tests its modules with cocotb in Python (tb/axis_gmii_tx/); this course stays in SystemVerilog, with the same idea of a scoreboard of expected frames.
+
+@@ lesson
+## A testbench that has outgrown Verilog
+
+Look at the scoreboard your transmitter testbench grew in [[05-tx-ifg]]: an array of bytes, an array of start positions, an array of lengths, a write counter, a frame counter, and arithmetic between them. Every index in it is a place where the checker itself can be wrong, and a wrong checker is worse than none, because it passes broken designs or fails good ones.
+
+SystemVerilog, the language that grew out of Verilog, adds what a testbench needs. This problem uses a small part of it, the part that both simulators of this course accept: two new types, loops that declare their own variable, and the **queue**. The design is given: it is the finished `axis_gmii_tx`. The whole job is the testbench.
+
+## logic and int
+
+In SystemVerilog a testbench signal no longer has to be a `reg` or a `wire` depending on who drives it. `logic` serves for both. Counters become `int`, a 32-bit signed number that is only ever 0 or 1 in each bit, and they can be stepped with `++`:
+
+```verilog
+logic [7:0] gmii_txd;           // driven by the design
+logic       s_axis_tvalid = 1'b0;   // driven by the testbench
+int         errors = 0;
+
+for (int k = 0; k < 4; k++)     // k exists only inside this loop
+    errors++;
+```
+
+Files with SystemVerilog in them end in `.sv`, and the problem's `lang: sv` tells both simulators to read them that way.
+
+## A queue
+
+A queue is an array that grows at one end and shrinks at the other, with no indices to keep:
+
+```verilog
+logic [7:0] wire_q [$];         // [$]: a queue of bytes, empty to begin with
+
+wire_q.push_back(8'h55);        // add at the end
+b = wire_q.pop_front();         // take from the front
+if (wire_q.size() == 0) ...     // how many are in it
+wire_q.delete();                // empty it
+```
+
+`wire_q[0]` is the front, and `foreach (wire_q[k])` runs `k` over every position.
+
+## The scoreboard in a few lines
+
+The source works out what the wire must carry for a frame, before it offers the frame, and pushes it; the monitor pops it when a frame ends:
+
+```verilog
+foreach (frame_q[k]) begin
+    wire_q.push_back(frame_q[k]);   // the frame's own bytes
+    crc = crc_byte(crc, frame_q[k]);
+    n++;
+end
+...
+len_q.push_back(n + 4);             // how many bytes after the SFD, FCS included
+```
+
+No start positions, no write counters: the order of the queue is the order of the frames. `len_q` is a second queue, of `int`, with one entry per frame.
+
+## Functions that return
+
+A function can be declared `automatic`, so that every call has its own variables, and can hand back its value with `return`:
+
+```verilog
+function automatic logic [31:0] crc_byte(logic [31:0] crc, logic [7:0] b);
+    crc = crc ^ b;
+    for (int j = 0; j < 8; j++)
+        crc = crc[0] ? (crc >> 1) ^ 32'hEDB88320 : crc >> 1;
+    return crc;
+endfunction
+```
+
+The arguments are listed in brackets after the name, as in most programming languages. Tasks can be `automatic` too, and from now on all of yours should be.
+
+## Where it stops working
+
+Each simulator implements its own part of SystemVerilog. Icarus Verilog 12 has queues, `logic`, `int` and automatic tasks, but stops with an internal assertion if you push a value wider than the queue's elements:
+
+```verilog
+frame_q.push_back(8'h10 + k);   // 8'h10 + k is 32 bits wide: Icarus stops here
+b = 8'h10 + k;                  // a byte first,
+frame_q.push_back(b);           // then push the byte
+```
+
+> **Warning:** push a variable of exactly the queue's element type. Vivado's simulator accepts the wider value; Icarus does not, and a testbench that has to run on both must pass the stricter one.
+
+## Why not classes?
+
+SystemVerilog also has classes, random stimulus with constraints, and the UVM library built on them. Only Vivado's simulator runs those, and the newest free Vivado licence may refuse UVM, so they stay in one optional problem at the end of the next stage. Queues, `logic` and automatic tasks give most of the benefit and run everywhere.
+
+## Testing: the same checker, shorter
+
+**The plan for your testbench.** Rewrite your transmitter testbench in SystemVerilog, in a `.sv` file of your own design. Keep the frame to send in a queue `frame_q`, the expected wire in `wire_q` and the lengths in `len_q`. `send` pushes the frame's bytes, its padding and its FCS onto `wire_q` and then offers `frame_q` until it is empty; the monitor collects a frame in `got_q` and checks it against the front of the scoreboard. Keep the gap check. Then one story: the running frame, a one-byte frame, and frames of 59 and 61 bytes, all back to back. The four planted bugs are four mistakes this stage has warned you about; each fails one of these frames.
+
+## Summary
+
+- SystemVerilog adds `logic`, `int`, `++` and loops that declare their own variable.
+- A queue `[$]` grows with `push_back` and shrinks with `pop_front`; `size` and `delete` do what they say.
+- A scoreboard is a queue of expected bytes, pushed by the source and popped by the monitor.
+- Classes and UVM need Vivado's simulator; everything here runs on both.
+
+:::quiz
+The monitor pops 64 bytes from `wire_q` for the running frame. Where did each of them come from?
+:::answer
+Sixteen are the frame's own bytes, pushed in the `foreach` over `frame_q`; 44 are the zeros of the padding; four are the FCS, low byte first. The seven `55` bytes and the SFD are not in the queue: the monitor checks them on their own.
+:::
+
+@@ task
+Write a SystemVerilog testbench for the finished transmitter. The design is given: the Design tab holds a correct `axis_gmii_tx`, and Submit design accepts it as it is.
+
+## The design under test
+
+Module `axis_gmii_tx`, as in the last problem: the parameters `ENABLE_PADDING` (1) and `MIN_FRAME_LENGTH` (64), and the ports `clk`, `rst`, `s_axis_tdata`, `s_axis_tvalid`, `s_axis_tready`, `s_axis_tlast`, `s_axis_tuser`, `gmii_txd`, `gmii_tx_en`, `gmii_tx_er`, `cfg_ifg`, `cfg_tx_enable`, `start_packet` and `error_underflow`. It sends every frame with preamble, SFD, padding to 60 bytes and FCS, and keeps `cfg_ifg` idle cycles between frames.
+
+## The testbench
+
+Module `tb`, in SystemVerilog, and it must run on both simulators. Use `logic` and `int`, keep the frame to send in a queue, and keep the scoreboard of expected bytes in a queue: the source pushes the whole wire of a frame (its bytes, its padding, its FCS), and the monitor pops it when the frame ends. Check the preamble, the SFD, every byte and every gap.
+
+The planted bugs are four transmitters with one mistake each, all from this stage:
+
+- an FCS sent most significant byte first
+- a one-byte frame sent through PAYLOAD, as in the real file
+- a gap one cycle short
+- padding to 59 bytes instead of 60
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_gmii_tx #(
+    parameter ENABLE_PADDING = 1,
+    parameter MIN_FRAME_LENGTH = 64
+) (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] gmii_txd,
+    output wire       gmii_tx_en,
+    output wire       gmii_tx_er,
+
+    input  wire [7:0] cfg_ifg,
+    input  wire       cfg_tx_enable,
+
+    output wire       start_packet,
+    output wire       error_underflow
+);
+
+localparam MIN_LEN_WIDTH = $clog2(MIN_FRAME_LENGTH-4-1+1);
+
+localparam [7:0]
+    ETH_PRE = 8'h55,
+    ETH_SFD = 8'hD5;
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_PREAMBLE = 3'd1,
+    STATE_PAYLOAD = 3'd2,
+    STATE_LAST = 3'd3,
+    STATE_PAD = 3'd4,
+    STATE_FCS = 3'd5,
+    STATE_IFG = 3'd6;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg reset_crc;
+reg update_crc;
+
+reg [7:0] s_tdata_reg = 8'd0, s_tdata_next;
+reg frame_reg = 1'b0, frame_next;
+reg frame_error_reg = 1'b0, frame_error_next;
+reg [7:0] frame_ptr_reg = 8'd0, frame_ptr_next;
+reg [MIN_LEN_WIDTH-1:0] frame_min_count_reg = 0, frame_min_count_next;
+
+reg [7:0] gmii_txd_reg = 8'd0, gmii_txd_next;
+reg gmii_tx_en_reg = 1'b0, gmii_tx_en_next;
+reg gmii_tx_er_reg = 1'b0, gmii_tx_er_next;
+
+reg s_axis_tready_reg = 1'b0, s_axis_tready_next;
+reg start_packet_reg = 1'b0, start_packet_next;
+reg error_underflow_reg = 1'b0, error_underflow_next;
+
+reg [31:0] crc_state = 32'hFFFFFFFF;
+wire [31:0] crc_next;
+
+assign s_axis_tready = s_axis_tready_reg;
+assign gmii_txd = gmii_txd_reg;
+assign gmii_tx_en = gmii_tx_en_reg;
+assign gmii_tx_er = gmii_tx_er_reg;
+assign start_packet = start_packet_reg;
+assign error_underflow = error_underflow_reg;
+
+lfsr #(
+    .LFSR_WIDTH(32),
+    .LFSR_POLY(32'h4c11db7),
+    .LFSR_CONFIG("GALOIS"),
+    .LFSR_FEED_FORWARD(0),
+    .REVERSE(1),
+    .DATA_WIDTH(8),
+    .STYLE("AUTO")
+)
+eth_crc_8 (
+    .data_in(s_tdata_reg),
+    .state_in(crc_state),
+    .data_out(),
+    .state_out(crc_next)
+);
+
+always @* begin
+    state_next = STATE_IDLE;
+
+    reset_crc = 1'b0;
+    update_crc = 1'b0;
+
+    frame_next = frame_reg;
+    frame_error_next = frame_error_reg;
+    frame_ptr_next = frame_ptr_reg;
+    frame_min_count_next = frame_min_count_reg;
+
+    s_axis_tready_next = 1'b0;
+    s_tdata_next = s_tdata_reg;
+
+    gmii_txd_next = 8'd0;
+    gmii_tx_en_next = 1'b0;
+    gmii_tx_er_next = 1'b0;
+
+    start_packet_next = 1'b0;
+    error_underflow_next = 1'b0;
+
+    if (s_axis_tvalid && s_axis_tready) begin
+        frame_next = !s_axis_tlast;
+    end
+
+    case (state_reg)
+        STATE_IDLE: begin
+            reset_crc = 1'b1;
+            frame_ptr_next = 8'd1;
+            frame_error_next = 1'b0;
+            frame_min_count_next = MIN_FRAME_LENGTH-4-1;
+            if (s_axis_tvalid && cfg_tx_enable) begin
+                gmii_txd_next = ETH_PRE;
+                gmii_tx_en_next = 1'b1;
+                state_next = STATE_PREAMBLE;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_PREAMBLE: begin
+            reset_crc = 1'b1;
+            frame_ptr_next = frame_ptr_reg + 1;
+            gmii_txd_next = ETH_PRE;
+            gmii_tx_en_next = 1'b1;
+            if (frame_ptr_reg == 6) begin
+                // ready from the next cycle on, which sends the SFD
+                s_axis_tready_next = 1'b1;
+                state_next = STATE_PREAMBLE;
+            end else if (frame_ptr_reg == 7) begin
+                // the SFD goes out, and the first byte is taken on this edge
+                frame_ptr_next = 8'd0;
+                s_tdata_next = s_axis_tdata;
+                gmii_txd_next = ETH_SFD;
+                start_packet_next = 1'b1;
+                if (s_axis_tvalid && s_axis_tlast) begin
+                    // a frame of one byte: that byte is already the last
+                    frame_error_next = s_axis_tuser;
+                    state_next = STATE_LAST;
+                end else begin
+                    s_axis_tready_next = 1'b1;
+                    state_next = STATE_PAYLOAD;
+                end
+            end else begin
+                state_next = STATE_PREAMBLE;
+            end
+        end
+        STATE_PAYLOAD: begin
+            // send the byte taken last cycle, take the next one
+            update_crc = 1'b1;
+            s_axis_tready_next = 1'b1;
+            if (frame_min_count_reg) begin
+                frame_min_count_next = frame_min_count_reg - 1;
+            end
+            gmii_txd_next = s_tdata_reg;
+            gmii_tx_en_next = 1'b1;
+            s_tdata_next = s_axis_tdata;
+            if (!s_axis_tvalid || s_axis_tlast) begin
+                s_axis_tready_next = frame_next;
+                frame_error_next = !s_axis_tvalid || s_axis_tuser;
+                error_underflow_next = !s_axis_tvalid;
+                state_next = STATE_LAST;
+            end else begin
+                state_next = STATE_PAYLOAD;
+            end
+        end
+        STATE_LAST: begin
+            // the last byte was taken: send it, take nothing
+            update_crc = 1'b1;
+            gmii_txd_next = s_tdata_reg;
+            gmii_tx_en_next = 1'b1;
+            if (ENABLE_PADDING && frame_min_count_reg) begin
+                frame_min_count_next = frame_min_count_reg - 1;
+                s_tdata_next = 8'd0;
+                state_next = STATE_PAD;
+            end else begin
+                frame_ptr_next = 8'd0;
+                state_next = STATE_FCS;
+            end
+        end
+        STATE_PAD: begin
+            // zeros until the frame is long enough
+            s_axis_tready_next = frame_next;
+            update_crc = 1'b1;
+            gmii_txd_next = 8'd0;
+            gmii_tx_en_next = 1'b1;
+            s_tdata_next = 8'd0;
+            if (frame_min_count_reg) begin
+                frame_min_count_next = frame_min_count_reg - 1;
+                state_next = STATE_PAD;
+            end else begin
+                frame_ptr_next = 8'd0;
+                state_next = STATE_FCS;
+            end
+        end
+        STATE_FCS: begin
+            // the inverted CRC, least significant byte first
+            s_axis_tready_next = frame_next;
+            frame_ptr_next = frame_ptr_reg + 1;
+            case (frame_ptr_reg)
+                8'd0: gmii_txd_next = ~crc_state[7:0];
+                8'd1: gmii_txd_next = ~crc_state[15:8];
+                8'd2: gmii_txd_next = ~crc_state[23:16];
+                default: gmii_txd_next = ~crc_state[31:24];
+            endcase
+            gmii_tx_en_next = 1'b1;
+            gmii_tx_er_next = frame_error_reg;
+            if (frame_ptr_reg < 3) begin
+                state_next = STATE_FCS;
+            end else begin
+                frame_ptr_next = 8'd0;
+                state_next = STATE_IFG;
+            end
+        end
+        STATE_IFG: begin
+            // the line stays idle for cfg_ifg cycles
+            s_axis_tready_next = frame_next;
+            frame_ptr_next = frame_ptr_reg + 1;
+            if (frame_ptr_reg < cfg_ifg-1 || frame_reg) begin
+                state_next = STATE_IFG;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        default: begin
+            state_next = STATE_IDLE;
+        end
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+
+    frame_reg <= frame_next;
+    frame_error_reg <= frame_error_next;
+    frame_ptr_reg <= frame_ptr_next;
+    frame_min_count_reg <= frame_min_count_next;
+
+    s_tdata_reg <= s_tdata_next;
+    s_axis_tready_reg <= s_axis_tready_next;
+
+    gmii_txd_reg <= gmii_txd_next;
+    gmii_tx_en_reg <= gmii_tx_en_next;
+    gmii_tx_er_reg <= gmii_tx_er_next;
+
+    if (reset_crc) begin
+        crc_state <= 32'hFFFFFFFF;
+    end else if (update_crc) begin
+        crc_state <= crc_next;
+    end
+
+    start_packet_reg <= start_packet_next;
+    error_underflow_reg <= error_underflow_next;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        frame_reg <= 1'b0;
+        s_axis_tready_reg <= 1'b0;
+        gmii_tx_en_reg <= 1'b0;
+        gmii_tx_er_reg <= 1'b0;
+        start_packet_reg <= 1'b0;
+        error_underflow_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_gmii_tx #(
+    parameter ENABLE_PADDING = 1,
+    parameter MIN_FRAME_LENGTH = 64
+) (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] gmii_txd,
+    output wire       gmii_tx_en,
+    output wire       gmii_tx_er,
+
+    input  wire [7:0] cfg_ifg,
+    input  wire       cfg_tx_enable,
+
+    output wire       start_packet,
+    output wire       error_underflow
+);
+
+localparam MIN_LEN_WIDTH = $clog2(MIN_FRAME_LENGTH-4-1+1);
+
+localparam [7:0]
+    ETH_PRE = 8'h55,
+    ETH_SFD = 8'hD5;
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_PREAMBLE = 3'd1,
+    STATE_PAYLOAD = 3'd2,
+    STATE_LAST = 3'd3,
+    STATE_PAD = 3'd4,
+    STATE_FCS = 3'd5,
+    STATE_IFG = 3'd6;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg reset_crc;
+reg update_crc;
+
+reg [7:0] s_tdata_reg = 8'd0, s_tdata_next;
+reg frame_reg = 1'b0, frame_next;
+reg frame_error_reg = 1'b0, frame_error_next;
+reg [7:0] frame_ptr_reg = 8'd0, frame_ptr_next;
+reg [MIN_LEN_WIDTH-1:0] frame_min_count_reg = 0, frame_min_count_next;
+
+reg [7:0] gmii_txd_reg = 8'd0, gmii_txd_next;
+reg gmii_tx_en_reg = 1'b0, gmii_tx_en_next;
+reg gmii_tx_er_reg = 1'b0, gmii_tx_er_next;
+
+reg s_axis_tready_reg = 1'b0, s_axis_tready_next;
+reg start_packet_reg = 1'b0, start_packet_next;
+reg error_underflow_reg = 1'b0, error_underflow_next;
+
+reg [31:0] crc_state = 32'hFFFFFFFF;
+wire [31:0] crc_next;
+
+assign s_axis_tready = s_axis_tready_reg;
+assign gmii_txd = gmii_txd_reg;
+assign gmii_tx_en = gmii_tx_en_reg;
+assign gmii_tx_er = gmii_tx_er_reg;
+assign start_packet = start_packet_reg;
+assign error_underflow = error_underflow_reg;
+
+lfsr #(
+    .LFSR_WIDTH(32),
+    .LFSR_POLY(32'h4c11db7),
+    .LFSR_CONFIG("GALOIS"),
+    .LFSR_FEED_FORWARD(0),
+    .REVERSE(1),
+    .DATA_WIDTH(8),
+    .STYLE("AUTO")
+)
+eth_crc_8 (
+    .data_in(s_tdata_reg),
+    .state_in(crc_state),
+    .data_out(),
+    .state_out(crc_next)
+);
+
+always @* begin
+    state_next = STATE_IDLE;
+
+    reset_crc = 1'b0;
+    update_crc = 1'b0;
+
+    frame_next = frame_reg;
+    frame_error_next = frame_error_reg;
+    frame_ptr_next = frame_ptr_reg;
+    frame_min_count_next = frame_min_count_reg;
+
+    s_axis_tready_next = 1'b0;
+    s_tdata_next = s_tdata_reg;
+
+    gmii_txd_next = 8'd0;
+    gmii_tx_en_next = 1'b0;
+    gmii_tx_er_next = 1'b0;
+
+    start_packet_next = 1'b0;
+    error_underflow_next = 1'b0;
+
+    if (s_axis_tvalid && s_axis_tready) begin
+        frame_next = !s_axis_tlast;
+    end
+
+    case (state_reg)
+        STATE_IDLE: begin
+            reset_crc = 1'b1;
+            frame_ptr_next = 8'd1;
+            frame_error_next = 1'b0;
+            frame_min_count_next = MIN_FRAME_LENGTH-4-1;
+            if (s_axis_tvalid && cfg_tx_enable) begin
+                gmii_txd_next = ETH_PRE;
+                gmii_tx_en_next = 1'b1;
+                state_next = STATE_PREAMBLE;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_PREAMBLE: begin
+            reset_crc = 1'b1;
+            frame_ptr_next = frame_ptr_reg + 1;
+            gmii_txd_next = ETH_PRE;
+            gmii_tx_en_next = 1'b1;
+            if (frame_ptr_reg == 6) begin
+                // ready from the next cycle on, which sends the SFD
+                s_axis_tready_next = 1'b1;
+                state_next = STATE_PREAMBLE;
+            end else if (frame_ptr_reg == 7) begin
+                // the SFD goes out, and the first byte is taken on this edge
+                frame_ptr_next = 8'd0;
+                s_tdata_next = s_axis_tdata;
+                gmii_txd_next = ETH_SFD;
+                start_packet_next = 1'b1;
+                if (s_axis_tvalid && s_axis_tlast) begin
+                    // a frame of one byte: that byte is already the last
+                    frame_error_next = s_axis_tuser;
+                    state_next = STATE_LAST;
+                end else begin
+                    s_axis_tready_next = 1'b1;
+                    state_next = STATE_PAYLOAD;
+                end
+            end else begin
+                state_next = STATE_PREAMBLE;
+            end
+        end
+        STATE_PAYLOAD: begin
+            // send the byte taken last cycle, take the next one
+            update_crc = 1'b1;
+            s_axis_tready_next = 1'b1;
+            if (frame_min_count_reg) begin
+                frame_min_count_next = frame_min_count_reg - 1;
+            end
+            gmii_txd_next = s_tdata_reg;
+            gmii_tx_en_next = 1'b1;
+            s_tdata_next = s_axis_tdata;
+            if (!s_axis_tvalid || s_axis_tlast) begin
+                s_axis_tready_next = frame_next;
+                frame_error_next = !s_axis_tvalid || s_axis_tuser;
+                error_underflow_next = !s_axis_tvalid;
+                state_next = STATE_LAST;
+            end else begin
+                state_next = STATE_PAYLOAD;
+            end
+        end
+        STATE_LAST: begin
+            // the last byte was taken: send it, take nothing
+            update_crc = 1'b1;
+            gmii_txd_next = s_tdata_reg;
+            gmii_tx_en_next = 1'b1;
+            if (ENABLE_PADDING && frame_min_count_reg) begin
+                frame_min_count_next = frame_min_count_reg - 1;
+                s_tdata_next = 8'd0;
+                state_next = STATE_PAD;
+            end else begin
+                frame_ptr_next = 8'd0;
+                state_next = STATE_FCS;
+            end
+        end
+        STATE_PAD: begin
+            // zeros until the frame is long enough
+            s_axis_tready_next = frame_next;
+            update_crc = 1'b1;
+            gmii_txd_next = 8'd0;
+            gmii_tx_en_next = 1'b1;
+            s_tdata_next = 8'd0;
+            if (frame_min_count_reg) begin
+                frame_min_count_next = frame_min_count_reg - 1;
+                state_next = STATE_PAD;
+            end else begin
+                frame_ptr_next = 8'd0;
+                state_next = STATE_FCS;
+            end
+        end
+        STATE_FCS: begin
+            // the inverted CRC, least significant byte first
+            s_axis_tready_next = frame_next;
+            frame_ptr_next = frame_ptr_reg + 1;
+            case (frame_ptr_reg)
+                8'd0: gmii_txd_next = ~crc_state[7:0];
+                8'd1: gmii_txd_next = ~crc_state[15:8];
+                8'd2: gmii_txd_next = ~crc_state[23:16];
+                default: gmii_txd_next = ~crc_state[31:24];
+            endcase
+            gmii_tx_en_next = 1'b1;
+            gmii_tx_er_next = frame_error_reg;
+            if (frame_ptr_reg < 3) begin
+                state_next = STATE_FCS;
+            end else begin
+                frame_ptr_next = 8'd0;
+                state_next = STATE_IFG;
+            end
+        end
+        STATE_IFG: begin
+            // the line stays idle for cfg_ifg cycles
+            s_axis_tready_next = frame_next;
+            frame_ptr_next = frame_ptr_reg + 1;
+            if (frame_ptr_reg < cfg_ifg-1 || frame_reg) begin
+                state_next = STATE_IFG;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        default: begin
+            state_next = STATE_IDLE;
+        end
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+
+    frame_reg <= frame_next;
+    frame_error_reg <= frame_error_next;
+    frame_ptr_reg <= frame_ptr_next;
+    frame_min_count_reg <= frame_min_count_next;
+
+    s_tdata_reg <= s_tdata_next;
+    s_axis_tready_reg <= s_axis_tready_next;
+
+    gmii_txd_reg <= gmii_txd_next;
+    gmii_tx_en_reg <= gmii_tx_en_next;
+    gmii_tx_er_reg <= gmii_tx_er_next;
+
+    if (reset_crc) begin
+        crc_state <= 32'hFFFFFFFF;
+    end else if (update_crc) begin
+        crc_state <= crc_next;
+    end
+
+    start_packet_reg <= start_packet_next;
+    error_underflow_reg <= error_underflow_next;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        frame_reg <= 1'b0;
+        s_axis_tready_reg <= 1'b0;
+        gmii_tx_en_reg <= 1'b0;
+        gmii_tx_er_reg <= 1'b0;
+        start_packet_reg <= 1'b0;
+        error_underflow_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+logic       clk = 1'b0;
+logic       rst = 1'b1;
+logic [7:0] s_axis_tdata = 8'd0;
+logic       s_axis_tvalid = 1'b0;
+logic       s_axis_tlast = 1'b0;
+logic       s_axis_tready;
+logic [7:0] gmii_txd;
+logic       gmii_tx_en;
+logic       gmii_tx_er;
+logic [7:0] cfg_ifg = 8'd12;
+logic       start_packet;
+logic       error_underflow;
+
+axis_gmii_tx dut (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_axis_tdata), .s_axis_tvalid(s_axis_tvalid), .s_axis_tready(s_axis_tready),
+    .s_axis_tlast(s_axis_tlast), .s_axis_tuser(1'b0),
+    .gmii_txd(gmii_txd), .gmii_tx_en(gmii_tx_en), .gmii_tx_er(gmii_tx_er),
+    .cfg_ifg(cfg_ifg), .cfg_tx_enable(1'b1),
+    .start_packet(start_packet), .error_underflow(error_underflow)
+);
+
+always #4 clk = ~clk;
+
+int errors = 0;
+logic [7:0] frame_q [$];     // the bytes of the next frame to send
+logic [7:0] wire_q [$];      // every byte the wire must carry after an SFD, frame after frame
+int         len_q [$];       // how many of those belong to each frame
+logic [7:0] got_q [$];       // the frame on the wire now
+int         idle = 0;
+logic [7:0] b;
+
+// the running frame: 02 00 00 00 00 02  02 00 00 00 00 01  88 B5  48 69
+logic [127:0] running = 128'h02000000000202000000000188B54869;
+logic       en_last = 1'b0;
+logic       waiting = 1'b0;
+
+// the CRC-32 of Ethernet a byte at a time, as the standard defines it
+function automatic logic [31:0] crc_byte(logic [31:0] crc, logic [7:0] b);
+    crc = crc ^ b;
+    for (int j = 0; j < 8; j++)
+        crc = crc[0] ? (crc >> 1) ^ 32'hEDB88320 : crc >> 1;
+    return crc;
+endfunction
+
+// the wire for frame_q goes into the scoreboard; then frame_q is offered, byte by byte
+task automatic send();
+    logic [31:0] crc = 32'hFFFFFFFF;
+    logic [7:0] fcs;
+    logic [7:0] taken;
+    int n = 0;
+    foreach (frame_q[k]) begin
+        wire_q.push_back(frame_q[k]);
+        crc = crc_byte(crc, frame_q[k]);
+        n++;
+    end
+    while (n < 60) begin                       // padding
+        wire_q.push_back(8'h00);
+        crc = crc_byte(crc, 8'h00);
+        n++;
+    end
+    crc = ~crc;
+    for (int k = 0; k < 4; k++) begin
+        fcs = crc >> (8 * k);                  // the FCS, low byte first
+        wire_q.push_back(fcs);
+    end
+    len_q.push_back(n + 4);
+    while (frame_q.size() != 0) begin
+        s_axis_tdata = frame_q[0];
+        s_axis_tvalid = 1'b1;
+        s_axis_tlast = (frame_q.size() == 1);
+        @(posedge clk);
+        if (s_axis_tready) taken = frame_q.pop_front();
+        @(negedge clk);
+    end
+    s_axis_tvalid = 1'b0;
+    s_axis_tlast = 1'b0;
+endtask
+
+// the frame that just ended against the front of the scoreboard
+task automatic check_frame();
+    int n;
+    logic [7:0] want;
+    if (len_q.size() == 0) begin
+        $display("t=%0d ns: a frame on the wire that was never sent", $time);
+        errors++;
+    end else begin
+        n = len_q.pop_front();
+        if (got_q.size() != 8 + n) begin
+            $display("t=%0d ns: %0d bytes on the wire, expected %0d", $time, got_q.size(), 8 + n);
+            errors++;
+        end
+        for (int k = 0; k < 8; k++)
+            if (k < got_q.size() && got_q[k] !== (k == 7 ? 8'hD5 : 8'h55)) begin
+                $display("t=%0d ns: preamble byte %0d is %h", $time, k, got_q[k]);
+                errors++;
+            end
+        for (int k = 0; k < n; k++) begin
+            want = wire_q.pop_front();
+            if (8 + k < got_q.size() && got_q[8 + k] !== want) begin
+                $display("t=%0d ns: byte %0d is %h, expected %h", $time, k, got_q[8 + k], want);
+                errors++;
+            end
+        end
+    end
+    got_q.delete();
+endtask
+
+// the monitor: every frame, and the gap before it when it was waiting
+always @(posedge clk) begin
+    if (gmii_tx_en) begin
+        if (!en_last && waiting && idle != cfg_ifg) begin
+            $display("t=%0d ns: %0d idle cycles before a waiting frame, expected %0d", $time, idle, cfg_ifg);
+            errors++;
+        end
+        got_q.push_back(gmii_txd);
+        idle = 0;
+    end else begin
+        if (en_last) begin
+            waiting = s_axis_tvalid;
+            check_frame();
+        end
+        idle++;
+    end
+    en_last = gmii_tx_en;
+end
+
+// wait until the scoreboard is empty, or give up
+task automatic wait_out();
+    int t = 0;
+    while (len_q.size() != 0 && t < 2000) begin
+        @(negedge clk);
+        t++;
+    end
+    if (len_q.size() != 0) begin
+        $display("t=%0d ns: %0d frames never came out", $time, len_q.size());
+        errors++;
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (3) @(negedge clk);
+    rst = 1'b0;
+    @(negedge clk);
+
+    // Story 1: the running frame, back to back with a frame of one byte and two more frames.
+    // The running frame catches padding to the wrong length and a reversed FCS; the one-byte
+    // frame followed straight away by another catches the real file's one-byte fault; every
+    // gap must be exactly cfg_ifg.
+    for (int k = 0; k < 16; k++) begin
+        b = running >> (120 - 8 * k);    // byte k of the running frame, from the left
+        frame_q.push_back(b);
+    end
+    send();
+    frame_q.push_back(8'hA5);
+    send();
+    for (int k = 0; k < 59; k++) begin
+        b = 8'h10 + k;               // a byte first: the queue holds bytes
+        frame_q.push_back(b);
+    end
+    send();
+    for (int k = 0; k < 61; k++) begin
+        b = 8'h30 + k;
+        frame_q.push_back(b);
+    end
+    send();
+    wait_out();
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The model testbench is the transmitter checker of the last problems, rewritten around three queues. `send` computes the wire of a frame from `frame_q` (bytes, padding, FCS) onto `wire_q`, records its length in `len_q`, and then offers `frame_q` byte by byte, popping a byte each time one is taken. The monitor collects the frame in `got_q` and, when `tx_en` falls, pops its length and that many bytes from the scoreboard. Nothing in it is an index that has to be kept right by hand.
+
+- **The running frame** catches the reversed FCS and the padding to 59.
+- **The one-byte frame followed at once by another** catches the real file's one-byte fault, which merges the two.
+- **Every gap between waiting frames** must be exactly `cfg_ifg`, which catches the gap one cycle short.
+
+Each byte pushed is a `logic [7:0]` variable, never a wider expression, because Icarus Verilog 12 stops with an internal assertion when a queue is handed a value wider than its elements.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+// Reference testbench for stage 3, step 7. Each tb_tx_side below drives one transmitter with
+// directed frames and then random ones, and checks every frame on the wire against a model.
+module tb;
+
+reg clk = 1'b0;
+reg rst = 1'b1;
+reg go = 1'b0;
+always #4 clk = ~clk;
+
+wire dir_done_a, done_a;
+wire [31:0] errors_a;
+tb_tx_side #(.ENABLE_PADDING(1), .MIN_FRAME_LENGTH(64), .IFG(12), .SEED(701)) side_a (.clk(clk), .rst(rst), .go(go), .dir_done(dir_done_a), .done(done_a), .errors(errors_a));
+wire dir_done_b, done_b;
+wire [31:0] errors_b;
+tb_tx_side #(.ENABLE_PADDING(0), .MIN_FRAME_LENGTH(64), .IFG(5), .SEED(702)) side_b (.clk(clk), .rst(rst), .go(go), .dir_done(dir_done_b), .done(done_b), .errors(errors_b));
+wire dir_done_c, done_c;
+wire [31:0] errors_c;
+tb_tx_side #(.ENABLE_PADDING(1), .MIN_FRAME_LENGTH(32), .IFG(8), .SEED(703)) side_c (.clk(clk), .rst(rst), .go(go), .dir_done(dir_done_c), .done(done_c), .errors(errors_c));
+
+// the diagram under Submit shows the directed frames; the random ones are checked in text
+initial begin
+    wait (dir_done_a && dir_done_b && dir_done_c);
+    $dumpoff;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (3) @(negedge clk);
+    rst = 1'b0;
+    repeat (2) @(negedge clk);
+    go = 1'b1;
+    wait (done_a && done_b && done_c);
+    if (errors_a + errors_b + errors_c == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors_a + errors_b + errors_c);
+    $finish;
+end
+
+endmodule
+
+// one transmitter, its source and its monitor
+module tb_tx_side #(
+    parameter ENABLE_PADDING = 1,
+    parameter MIN_FRAME_LENGTH = 64,
+    parameter IFG = 12,
+    parameter SEED = 1
+) (
+    input  wire clk,
+    input  wire rst,
+    input  wire go,
+    output reg  dir_done = 1'b0,   // the directed frames are out; tb stops the recording
+    output reg  done = 1'b0,
+    output reg  [31:0] errors = 0
+);
+
+reg  [7:0] s_axis_tdata = 8'd0;
+reg        s_axis_tvalid = 1'b0;
+reg        s_axis_tlast = 1'b0;
+reg        s_axis_tuser = 1'b0;
+wire       s_axis_tready;
+wire [7:0] gmii_txd;
+wire       gmii_tx_en;
+wire       gmii_tx_er;
+reg  [7:0] cfg_ifg = IFG;
+reg        cfg_tx_enable = 1'b1;
+wire       start_packet;
+wire       error_underflow;
+
+axis_gmii_tx #(.ENABLE_PADDING(ENABLE_PADDING), .MIN_FRAME_LENGTH(MIN_FRAME_LENGTH)) dut (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_axis_tdata), .s_axis_tvalid(s_axis_tvalid), .s_axis_tready(s_axis_tready),
+    .s_axis_tlast(s_axis_tlast), .s_axis_tuser(s_axis_tuser),
+    .gmii_txd(gmii_txd), .gmii_tx_en(gmii_tx_en), .gmii_tx_er(gmii_tx_er),
+    .cfg_ifg(cfg_ifg), .cfg_tx_enable(cfg_tx_enable),
+    .error_underflow(error_underflow), .start_packet(start_packet)
+);
+
+integer seed = SEED;
+integer n, len, gap;
+integer stuck = 0;               // a frame never ended, or a byte was never taken: stop here
+
+// ---- the model of the wire ------------------------------------------------------------
+reg [7:0] exp_data [0:262143];   // every byte expected after an SFD, frame after frame
+integer   exp_len  [0:4095];     // bytes after the SFD: data, padding, FCS
+integer   exp_bad  [0:4095];     // 1: gmii_tx_er on the four FCS bytes
+integer   exp_skip [0:4095];     // 1: an underflow frame, whose bytes are not compared
+integer   exp_at   [0:4095];     // where the frame starts in exp_data
+integer   exp_dlen [0:4095];     // bytes taken from the stream for this frame
+integer   exp_qs   [0:4095];     // how many bytes were taken before this frame
+integer   n_exp = 0;
+integer   w_exp = 0;
+integer   q_sum = 0;
+integer   cyc = 0;               // rising edges since the start
+integer   taken [0:262143];      // the edge on which each byte was taken
+
+// the CRC-32 of Ethernet a byte at a time, written as the standard has it
+function [31:0] crc_byte;
+    input [31:0] crc;
+    input [7:0]  b;
+    integer j;
+    reg [31:0] c;
+    begin
+        c = crc ^ b;
+        for (j = 0; j < 8; j = j + 1)
+            c = c[0] ? ((c >> 1) ^ 32'hEDB88320) : (c >> 1);
+        crc_byte = c;
+    end
+endfunction
+
+reg [7:0] buffer [0:2047];
+task expect_frame;
+    input integer len;
+    input integer bad;
+    input integer skip;
+    integer j, total;
+    reg [31:0] crc;
+    begin
+        exp_at[n_exp] = w_exp;
+        exp_dlen[n_exp] = len;
+        exp_qs[n_exp] = q_sum;
+        q_sum = q_sum + len;
+        crc = 32'hFFFFFFFF;
+        total = 0;
+        for (j = 0; j < len; j = j + 1) begin
+            exp_data[w_exp] = buffer[j];
+            w_exp = w_exp + 1;
+            crc = crc_byte(crc, buffer[j]);
+            total = total + 1;
+        end
+        while (total < (ENABLE_PADDING ? MIN_FRAME_LENGTH - 4 : 0)) begin
+            exp_data[w_exp] = 8'h00;
+            w_exp = w_exp + 1;
+            crc = crc_byte(crc, 8'h00);
+            total = total + 1;
+        end
+        if (1) begin
+            crc = ~crc;
+            for (j = 0; j < 4; j = j + 1) begin
+                exp_data[w_exp] = crc >> (8 * j);
+                w_exp = w_exp + 1;
+            end
+            total = total + 4;
+        end
+        exp_len[n_exp] = total;
+        exp_bad[n_exp] = bad;
+        exp_skip[n_exp] = skip;
+        n_exp = n_exp + 1;
+    end
+endtask
+
+// ---- the monitor ----------------------------------------------------------------------
+reg [7:0] got [0:4095];
+integer   n_got = 0;
+integer   seen = 0;
+integer   idle = 1000;
+integer   er_fcs = 0, er_other = 0, starts = 0, underflows = 0, exp_underflows = 0;
+integer   q_taken = 0;
+reg       waiting = 1'b0;        // the next frame was offered when the last one ended
+integer   offering = -1;         // the frame the source is offering now
+reg       en_d = 1'b0;
+
+task check_frame;
+    integer j, f, bad_bytes;
+    begin
+        f = seen;
+        if (f >= n_exp) begin
+            if (errors < 6) $display("t=%0d ns: [%m] a frame on the wire that was never sent", $time);
+            errors = errors + 1;
+        end else begin
+            bad_bytes = 0;
+            for (j = 0; j < 7; j = j + 1)
+                if (got[j] !== 8'h55) bad_bytes = bad_bytes + 1;
+            if (bad_bytes != 0 || n_got < 8 || got[7] !== 8'hD5) begin
+                if (errors < 6) $display("t=%0d ns: [%m] frame %0d: preamble and SFD are %h %h %h %h %h %h %h %h", $time, f,
+                                         got[0], got[1], got[2], got[3], got[4], got[5], got[6], got[7]);
+                errors = errors + 1;
+            end else if (!exp_skip[f]) begin
+                if (n_got - 8 != exp_len[f]) begin
+                    if (errors < 6) $display("t=%0d ns: [%m] frame %0d: %0d bytes after the SFD, expected %0d", $time, f, n_got - 8, exp_len[f]);
+                    errors = errors + 1;
+                end else begin
+                    for (j = 0; j < exp_len[f]; j = j + 1)
+                        if (got[8 + j] !== exp_data[exp_at[f] + j]) begin
+                            if (errors < 6) $display("t=%0d ns: [%m] frame %0d: byte %0d after the SFD is %h, expected %h", $time, f, j, got[8 + j], exp_data[exp_at[f] + j]);
+                            errors = errors + 1;
+                            j = exp_len[f];
+                        end
+                end
+            end
+            if (1 && ((exp_bad[f] && (er_fcs != 4 || er_other != 0)) || (!exp_bad[f] && er_fcs + er_other != 0))) begin
+                if (errors < 6) $display("t=%0d ns: [%m] frame %0d: gmii_tx_er high on %0d of the last 4 bytes and %0d others, expected %0d and 0", $time, f, er_fcs, er_other, exp_bad[f] ? 4 : 0);
+                errors = errors + 1;
+            end
+        end
+        seen = seen + 1;
+    end
+endtask
+
+always @(posedge clk) begin
+    cyc = cyc + 1;
+    if (s_axis_tvalid && s_axis_tready === 1'b1) taken[q_taken] = cyc;
+    if (s_axis_tvalid && s_axis_tready === 1'b1) q_taken = q_taken + 1;
+    // a byte taken on one edge is on the wire 2 edges later
+    if (gmii_tx_en === 1'b1 && seen < n_exp && !exp_skip[seen] && n_got >= 8 && n_got - 8 < exp_dlen[seen] &&
+        exp_qs[seen] + n_got - 8 < q_taken && cyc - taken[exp_qs[seen] + n_got - 8] != 2) begin
+        if (errors < 6) $display("t=%0d ns: [%m] frame %0d: byte %0d was taken %0d edges before it went out, expected %0d", $time, seen, n_got - 8, cyc - taken[exp_qs[seen] + n_got - 8], 2);
+        errors = errors + 1;
+    end
+    if (gmii_tx_en === 1'b1) begin
+        if (!en_d) begin
+            if (idle < (1 ? IFG : 1)) begin
+                if (errors < 6) $display("t=%0d ns: [%m] frame %0d: %0d idle cycles before it, at least %0d needed", $time, seen, idle, 1 ? IFG : 1);
+                errors = errors + 1;
+            end else if (1 && waiting && idle != IFG) begin
+                if (errors < 6) $display("t=%0d ns: [%m] frame %0d was waiting, and went out after %0d idle cycles instead of %0d", $time, seen, idle, IFG);
+                errors = errors + 1;
+            end
+            n_got = 0;
+            er_fcs = 0;
+            er_other = 0;
+        end
+        if (n_got < 4096) got[n_got] = gmii_txd;
+        if (1 && gmii_tx_er === 1'b1) begin
+            if (seen < n_exp && !exp_skip[seen] && n_got >= 8 + exp_len[seen] - 4) er_fcs = er_fcs + 1;
+            else if (seen < n_exp && exp_skip[seen]) er_fcs = 4;
+            else er_other = er_other + 1;
+        end
+        n_got = n_got + 1;
+        idle = 0;
+    end else begin
+        if (en_d) waiting = (s_axis_tvalid === 1'b1) && offering > seen;
+        if (en_d) check_frame;
+        idle = idle + 1;
+        if (1 && gmii_tx_er !== 1'b0) begin
+            if (errors < 6) $display("t=%0d ns: [%m] gmii_tx_er is %b between frames", $time, gmii_tx_er);
+            errors = errors + 1;
+        end
+    end
+    if (gmii_tx_en !== 1'b0 && gmii_tx_en !== 1'b1 && !rst) begin
+        if (errors < 6) $display("t=%0d ns: [%m] gmii_tx_en is %b", $time, gmii_tx_en);
+        errors = errors + 1;
+    end
+    if (1 && error_underflow === 1'b1) underflows = underflows + 1;
+    if (1 && start_packet === 1'b1) starts = starts + 1;
+    // start_packet is high exactly in the cycle the SFD is on the wire
+    if (1 && start_packet !== (gmii_tx_en === 1'b1 && n_got == 8 && got[7] === 8'hD5 && en_d)) begin
+        if (errors < 6) $display("t=%0d ns: [%m] start_packet is %b, byte %0d of the frame on the wire", $time, start_packet, n_got - 1);
+        errors = errors + 1;
+    end
+    en_d = (gmii_tx_en === 1'b1);
+end
+
+// ---- the source -----------------------------------------------------------------------
+// one frame of len bytes, offered on falling edges and held until taken. bad marks the last
+// byte with tuser; pause_at >= 0 drops tvalid for three cycles before that byte (an underflow).
+task send;
+    input integer len;
+    input integer bad;
+    input integer pause_at;
+    integer j, p, t;
+    begin
+        for (j = 0; j < len; j = j + 1) buffer[j] = $random(seed);
+        expect_frame(len, bad || pause_at >= 0, pause_at >= 0);
+        offering = n_exp - 1;
+        if (pause_at >= 0) exp_underflows = exp_underflows + 1;
+        j = 0;
+        p = 0;
+        t = 0;
+        while (j < len && !stuck) begin
+            t = t + 1;
+            if (t > 3000) begin
+                if (errors < 6) $display("t=%0d ns: [%m] byte %0d of a frame was never taken", $time, j);
+                errors = errors + 1;
+                stuck = 1;
+            end
+            if (j == pause_at && p < 3) begin
+                s_axis_tvalid = 1'b0;
+                p = p + 1;
+                @(negedge clk);
+            end else begin
+                s_axis_tdata = buffer[j];
+                s_axis_tvalid = 1'b1;
+                s_axis_tlast = (j == len - 1);
+                s_axis_tuser = (j == len - 1) && bad;
+                @(posedge clk);
+                if (s_axis_tready === 1'b1) j = j + 1;
+                @(negedge clk);
+            end
+        end
+        s_axis_tvalid = 1'b0;
+        s_axis_tlast = 1'b0;
+        s_axis_tuser = 1'b0;
+    end
+endtask
+
+// the running frame: 02 00 00 00 00 02  02 00 00 00 00 01  88 B5  48 69
+task send_running;
+    integer j;
+    reg [127:0] r;
+    begin
+        r = 128'h02000000000202000000000188B54869;
+        expect_frame_of_running(r);
+    end
+endtask
+task expect_frame_of_running;
+    input [127:0] r;
+    integer j;
+    begin
+        for (j = 0; j < 16; j = j + 1) buffer[j] = r >> (120 - 8 * j);
+        expect_frame(16, 0, 0);
+        offering = n_exp - 1;
+        j = 0;
+        while (j < 16 && !stuck) begin
+            s_axis_tdata = buffer[j];
+            s_axis_tvalid = 1'b1;
+            s_axis_tlast = (j == 15);
+            @(posedge clk);
+            if (s_axis_tready === 1'b1) j = j + 1;
+            @(negedge clk);
+        end
+        s_axis_tvalid = 1'b0;
+        s_axis_tlast = 1'b0;
+    end
+endtask
+
+task wait_out;
+    integer t;
+    begin
+        t = 0;
+        while (seen < n_exp && t < 2000) begin
+            @(negedge clk);
+            t = t + 1;
+        end
+        if (seen < n_exp) begin
+            if (errors < 6) $display("t=%0d ns: [%m] %0d frames sent, %0d came out", $time, n_exp, seen);
+            errors = errors + 1;
+            seen = n_exp;
+            stuck = 1;
+        end
+    end
+endtask
+
+initial begin
+    wait (go);
+    @(negedge clk);
+    send_running;
+    wait_out;
+    repeat (2) @(negedge clk);
+    send(1, 0, -1);
+    wait_out;
+    repeat (2) @(negedge clk);
+    send(2, 0, -1);
+    wait_out;
+    repeat (2) @(negedge clk);
+    send(59, 0, -1);
+    wait_out;
+    repeat (2) @(negedge clk);
+    send(60, 0, -1);
+    wait_out;
+    repeat (2) @(negedge clk);
+    send(61, 0, -1);
+    wait_out;
+    send(5, 0, -1);
+    wait_out;
+    send(3, 0, -1);
+    wait_out;
+    // back to back: the second frame is offered while the first is still going out
+    send(20, 0, -1);
+    send(20, 0, -1);
+    send(1, 0, -1);
+    send(2, 0, -1);
+    wait_out;
+    repeat (2) @(negedge clk);
+    send(30, 1, -1);
+    wait_out;
+    repeat (2) @(negedge clk);
+    send(40, 0, 20);
+    send(10, 0, -1);
+    wait_out;
+    repeat (2) @(negedge clk);
+    send(1, 1, -1);
+    wait_out;
+    // disabled: a frame offered now must wait until cfg_tx_enable rises
+    cfg_tx_enable = 1'b0;
+    fork
+        send(12, 0, -1);
+        begin repeat (30) @(negedge clk); if (seen != n_exp - 1) begin if (errors < 6) $display("t=%0d ns: [%m] a frame went out while cfg_tx_enable was low", $time); errors = errors + 1; end cfg_tx_enable = 1'b1; end
+    join
+    wait_out;
+    dir_done = 1'b1;
+    for (n = 0; n < 60 && !stuck; n = n + 1) begin
+        len = 1 + ($unsigned($random(seed)) % ((n % 5 == 0) ? 300 : 70));
+        gap = ($unsigned($random(seed)) % 3 == 0) ? $unsigned($random(seed)) % 20 : 0;
+        if (!1) wait_out;
+        repeat (gap) @(negedge clk);
+        send(len, ($unsigned($random(seed)) % 8 == 0), (($unsigned($random(seed)) % 9 == 0) ? len / 2 : -1));
+    end
+    wait_out;
+    repeat (IFG + 20) @(negedge clk);
+    if (1 && underflows != exp_underflows) begin
+        if (errors < 6) $display("t=%0d ns: [%m] error_underflow pulsed %0d times, expected %0d", $time, underflows, exp_underflows);
+        errors = errors + 1;
+    end
+    if (1 && starts != n_exp) begin
+        if (errors < 6) $display("t=%0d ns: [%m] start_packet pulsed %0d times for %0d frames", $time, starts, n_exp);
+        errors = errors + 1;
+    end
+    done = 1'b1;
+end
+
+endmodule
+
+@@ mutant The FCS goes out most significant byte first
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_gmii_tx #(
+    parameter ENABLE_PADDING = 1,
+    parameter MIN_FRAME_LENGTH = 64
+) (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] gmii_txd,
+    output wire       gmii_tx_en,
+    output wire       gmii_tx_er,
+
+    input  wire [7:0] cfg_ifg,
+    input  wire       cfg_tx_enable,
+
+    output wire       start_packet,
+    output wire       error_underflow
+);
+
+localparam MIN_LEN_WIDTH = $clog2(MIN_FRAME_LENGTH-4-1+1);
+
+localparam [7:0]
+    ETH_PRE = 8'h55,
+    ETH_SFD = 8'hD5;
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_PREAMBLE = 3'd1,
+    STATE_PAYLOAD = 3'd2,
+    STATE_LAST = 3'd3,
+    STATE_PAD = 3'd4,
+    STATE_FCS = 3'd5,
+    STATE_IFG = 3'd6;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg reset_crc;
+reg update_crc;
+
+reg [7:0] s_tdata_reg = 8'd0, s_tdata_next;
+reg frame_reg = 1'b0, frame_next;
+reg frame_error_reg = 1'b0, frame_error_next;
+reg [7:0] frame_ptr_reg = 8'd0, frame_ptr_next;
+reg [MIN_LEN_WIDTH-1:0] frame_min_count_reg = 0, frame_min_count_next;
+
+reg [7:0] gmii_txd_reg = 8'd0, gmii_txd_next;
+reg gmii_tx_en_reg = 1'b0, gmii_tx_en_next;
+reg gmii_tx_er_reg = 1'b0, gmii_tx_er_next;
+
+reg s_axis_tready_reg = 1'b0, s_axis_tready_next;
+reg start_packet_reg = 1'b0, start_packet_next;
+reg error_underflow_reg = 1'b0, error_underflow_next;
+
+reg [31:0] crc_state = 32'hFFFFFFFF;
+wire [31:0] crc_next;
+
+assign s_axis_tready = s_axis_tready_reg;
+assign gmii_txd = gmii_txd_reg;
+assign gmii_tx_en = gmii_tx_en_reg;
+assign gmii_tx_er = gmii_tx_er_reg;
+assign start_packet = start_packet_reg;
+assign error_underflow = error_underflow_reg;
+
+lfsr #(
+    .LFSR_WIDTH(32),
+    .LFSR_POLY(32'h4c11db7),
+    .LFSR_CONFIG("GALOIS"),
+    .LFSR_FEED_FORWARD(0),
+    .REVERSE(1),
+    .DATA_WIDTH(8),
+    .STYLE("AUTO")
+)
+eth_crc_8 (
+    .data_in(s_tdata_reg),
+    .state_in(crc_state),
+    .data_out(),
+    .state_out(crc_next)
+);
+
+always @* begin
+    state_next = STATE_IDLE;
+
+    reset_crc = 1'b0;
+    update_crc = 1'b0;
+
+    frame_next = frame_reg;
+    frame_error_next = frame_error_reg;
+    frame_ptr_next = frame_ptr_reg;
+    frame_min_count_next = frame_min_count_reg;
+
+    s_axis_tready_next = 1'b0;
+    s_tdata_next = s_tdata_reg;
+
+    gmii_txd_next = 8'd0;
+    gmii_tx_en_next = 1'b0;
+    gmii_tx_er_next = 1'b0;
+
+    start_packet_next = 1'b0;
+    error_underflow_next = 1'b0;
+
+    if (s_axis_tvalid && s_axis_tready) begin
+        frame_next = !s_axis_tlast;
+    end
+
+    case (state_reg)
+        STATE_IDLE: begin
+            reset_crc = 1'b1;
+            frame_ptr_next = 8'd1;
+            frame_error_next = 1'b0;
+            frame_min_count_next = MIN_FRAME_LENGTH-4-1;
+            if (s_axis_tvalid && cfg_tx_enable) begin
+                gmii_txd_next = ETH_PRE;
+                gmii_tx_en_next = 1'b1;
+                state_next = STATE_PREAMBLE;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_PREAMBLE: begin
+            reset_crc = 1'b1;
+            frame_ptr_next = frame_ptr_reg + 1;
+            gmii_txd_next = ETH_PRE;
+            gmii_tx_en_next = 1'b1;
+            if (frame_ptr_reg == 6) begin
+                // ready from the next cycle on, which sends the SFD
+                s_axis_tready_next = 1'b1;
+                state_next = STATE_PREAMBLE;
+            end else if (frame_ptr_reg == 7) begin
+                // the SFD goes out, and the first byte is taken on this edge
+                frame_ptr_next = 8'd0;
+                s_tdata_next = s_axis_tdata;
+                gmii_txd_next = ETH_SFD;
+                start_packet_next = 1'b1;
+                if (s_axis_tvalid && s_axis_tlast) begin
+                    // a frame of one byte: that byte is already the last
+                    frame_error_next = s_axis_tuser;
+                    state_next = STATE_LAST;
+                end else begin
+                    s_axis_tready_next = 1'b1;
+                    state_next = STATE_PAYLOAD;
+                end
+            end else begin
+                state_next = STATE_PREAMBLE;
+            end
+        end
+        STATE_PAYLOAD: begin
+            // send the byte taken last cycle, take the next one
+            update_crc = 1'b1;
+            s_axis_tready_next = 1'b1;
+            if (frame_min_count_reg) begin
+                frame_min_count_next = frame_min_count_reg - 1;
+            end
+            gmii_txd_next = s_tdata_reg;
+            gmii_tx_en_next = 1'b1;
+            s_tdata_next = s_axis_tdata;
+            if (!s_axis_tvalid || s_axis_tlast) begin
+                s_axis_tready_next = frame_next;
+                frame_error_next = !s_axis_tvalid || s_axis_tuser;
+                error_underflow_next = !s_axis_tvalid;
+                state_next = STATE_LAST;
+            end else begin
+                state_next = STATE_PAYLOAD;
+            end
+        end
+        STATE_LAST: begin
+            // the last byte was taken: send it, take nothing
+            update_crc = 1'b1;
+            gmii_txd_next = s_tdata_reg;
+            gmii_tx_en_next = 1'b1;
+            if (ENABLE_PADDING && frame_min_count_reg) begin
+                frame_min_count_next = frame_min_count_reg - 1;
+                s_tdata_next = 8'd0;
+                state_next = STATE_PAD;
+            end else begin
+                frame_ptr_next = 8'd0;
+                state_next = STATE_FCS;
+            end
+        end
+        STATE_PAD: begin
+            // zeros until the frame is long enough
+            s_axis_tready_next = frame_next;
+            update_crc = 1'b1;
+            gmii_txd_next = 8'd0;
+            gmii_tx_en_next = 1'b1;
+            s_tdata_next = 8'd0;
+            if (frame_min_count_reg) begin
+                frame_min_count_next = frame_min_count_reg - 1;
+                state_next = STATE_PAD;
+            end else begin
+                frame_ptr_next = 8'd0;
+                state_next = STATE_FCS;
+            end
+        end
+        STATE_FCS: begin
+            // the inverted CRC, least significant byte first
+            s_axis_tready_next = frame_next;
+            frame_ptr_next = frame_ptr_reg + 1;
+            case (frame_ptr_reg)
+                8'd0: gmii_txd_next = ~crc_state[31:24];
+                8'd1: gmii_txd_next = ~crc_state[23:16];
+                8'd2: gmii_txd_next = ~crc_state[15:8];
+                default: gmii_txd_next = ~crc_state[7:0];
+            endcase
+            gmii_tx_en_next = 1'b1;
+            gmii_tx_er_next = frame_error_reg;
+            if (frame_ptr_reg < 3) begin
+                state_next = STATE_FCS;
+            end else begin
+                frame_ptr_next = 8'd0;
+                state_next = STATE_IFG;
+            end
+        end
+        STATE_IFG: begin
+            // the line stays idle for cfg_ifg cycles
+            s_axis_tready_next = frame_next;
+            frame_ptr_next = frame_ptr_reg + 1;
+            if (frame_ptr_reg < cfg_ifg-1 || frame_reg) begin
+                state_next = STATE_IFG;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        default: begin
+            state_next = STATE_IDLE;
+        end
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+
+    frame_reg <= frame_next;
+    frame_error_reg <= frame_error_next;
+    frame_ptr_reg <= frame_ptr_next;
+    frame_min_count_reg <= frame_min_count_next;
+
+    s_tdata_reg <= s_tdata_next;
+    s_axis_tready_reg <= s_axis_tready_next;
+
+    gmii_txd_reg <= gmii_txd_next;
+    gmii_tx_en_reg <= gmii_tx_en_next;
+    gmii_tx_er_reg <= gmii_tx_er_next;
+
+    if (reset_crc) begin
+        crc_state <= 32'hFFFFFFFF;
+    end else if (update_crc) begin
+        crc_state <= crc_next;
+    end
+
+    start_packet_reg <= start_packet_next;
+    error_underflow_reg <= error_underflow_next;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        frame_reg <= 1'b0;
+        s_axis_tready_reg <= 1'b0;
+        gmii_tx_en_reg <= 1'b0;
+        gmii_tx_er_reg <= 1'b0;
+        start_packet_reg <= 1'b0;
+        error_underflow_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant A one-byte frame goes to PAYLOAD, as in the real file, and takes the first byte of the frame behind it
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_gmii_tx #(
+    parameter ENABLE_PADDING = 1,
+    parameter MIN_FRAME_LENGTH = 64
+) (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] gmii_txd,
+    output wire       gmii_tx_en,
+    output wire       gmii_tx_er,
+
+    input  wire [7:0] cfg_ifg,
+    input  wire       cfg_tx_enable,
+
+    output wire       start_packet,
+    output wire       error_underflow
+);
+
+localparam MIN_LEN_WIDTH = $clog2(MIN_FRAME_LENGTH-4-1+1);
+
+localparam [7:0]
+    ETH_PRE = 8'h55,
+    ETH_SFD = 8'hD5;
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_PREAMBLE = 3'd1,
+    STATE_PAYLOAD = 3'd2,
+    STATE_LAST = 3'd3,
+    STATE_PAD = 3'd4,
+    STATE_FCS = 3'd5,
+    STATE_IFG = 3'd6;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg reset_crc;
+reg update_crc;
+
+reg [7:0] s_tdata_reg = 8'd0, s_tdata_next;
+reg frame_reg = 1'b0, frame_next;
+reg frame_error_reg = 1'b0, frame_error_next;
+reg [7:0] frame_ptr_reg = 8'd0, frame_ptr_next;
+reg [MIN_LEN_WIDTH-1:0] frame_min_count_reg = 0, frame_min_count_next;
+
+reg [7:0] gmii_txd_reg = 8'd0, gmii_txd_next;
+reg gmii_tx_en_reg = 1'b0, gmii_tx_en_next;
+reg gmii_tx_er_reg = 1'b0, gmii_tx_er_next;
+
+reg s_axis_tready_reg = 1'b0, s_axis_tready_next;
+reg start_packet_reg = 1'b0, start_packet_next;
+reg error_underflow_reg = 1'b0, error_underflow_next;
+
+reg [31:0] crc_state = 32'hFFFFFFFF;
+wire [31:0] crc_next;
+
+assign s_axis_tready = s_axis_tready_reg;
+assign gmii_txd = gmii_txd_reg;
+assign gmii_tx_en = gmii_tx_en_reg;
+assign gmii_tx_er = gmii_tx_er_reg;
+assign start_packet = start_packet_reg;
+assign error_underflow = error_underflow_reg;
+
+lfsr #(
+    .LFSR_WIDTH(32),
+    .LFSR_POLY(32'h4c11db7),
+    .LFSR_CONFIG("GALOIS"),
+    .LFSR_FEED_FORWARD(0),
+    .REVERSE(1),
+    .DATA_WIDTH(8),
+    .STYLE("AUTO")
+)
+eth_crc_8 (
+    .data_in(s_tdata_reg),
+    .state_in(crc_state),
+    .data_out(),
+    .state_out(crc_next)
+);
+
+always @* begin
+    state_next = STATE_IDLE;
+
+    reset_crc = 1'b0;
+    update_crc = 1'b0;
+
+    frame_next = frame_reg;
+    frame_error_next = frame_error_reg;
+    frame_ptr_next = frame_ptr_reg;
+    frame_min_count_next = frame_min_count_reg;
+
+    s_axis_tready_next = 1'b0;
+    s_tdata_next = s_tdata_reg;
+
+    gmii_txd_next = 8'd0;
+    gmii_tx_en_next = 1'b0;
+    gmii_tx_er_next = 1'b0;
+
+    start_packet_next = 1'b0;
+    error_underflow_next = 1'b0;
+
+    if (s_axis_tvalid && s_axis_tready) begin
+        frame_next = !s_axis_tlast;
+    end
+
+    case (state_reg)
+        STATE_IDLE: begin
+            reset_crc = 1'b1;
+            frame_ptr_next = 8'd1;
+            frame_error_next = 1'b0;
+            frame_min_count_next = MIN_FRAME_LENGTH-4-1;
+            if (s_axis_tvalid && cfg_tx_enable) begin
+                gmii_txd_next = ETH_PRE;
+                gmii_tx_en_next = 1'b1;
+                state_next = STATE_PREAMBLE;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_PREAMBLE: begin
+            reset_crc = 1'b1;
+            frame_ptr_next = frame_ptr_reg + 1;
+            gmii_txd_next = ETH_PRE;
+            gmii_tx_en_next = 1'b1;
+            if (frame_ptr_reg == 6) begin
+                // ready from the next cycle on, which sends the SFD
+                s_axis_tready_next = 1'b1;
+                state_next = STATE_PREAMBLE;
+            end else if (frame_ptr_reg == 7) begin
+                // the SFD goes out, and the first byte is taken on this edge
+                frame_ptr_next = 8'd0;
+                s_tdata_next = s_axis_tdata;
+                gmii_txd_next = ETH_SFD;
+                start_packet_next = 1'b1;
+                s_axis_tready_next = 1'b1;
+                state_next = STATE_PAYLOAD;
+            end else begin
+                state_next = STATE_PREAMBLE;
+            end
+        end
+        STATE_PAYLOAD: begin
+            // send the byte taken last cycle, take the next one
+            update_crc = 1'b1;
+            s_axis_tready_next = 1'b1;
+            if (frame_min_count_reg) begin
+                frame_min_count_next = frame_min_count_reg - 1;
+            end
+            gmii_txd_next = s_tdata_reg;
+            gmii_tx_en_next = 1'b1;
+            s_tdata_next = s_axis_tdata;
+            if (!s_axis_tvalid || s_axis_tlast) begin
+                s_axis_tready_next = frame_next;
+                frame_error_next = !s_axis_tvalid || s_axis_tuser;
+                error_underflow_next = !s_axis_tvalid;
+                state_next = STATE_LAST;
+            end else begin
+                state_next = STATE_PAYLOAD;
+            end
+        end
+        STATE_LAST: begin
+            // the last byte was taken: send it, take nothing
+            update_crc = 1'b1;
+            gmii_txd_next = s_tdata_reg;
+            gmii_tx_en_next = 1'b1;
+            if (ENABLE_PADDING && frame_min_count_reg) begin
+                frame_min_count_next = frame_min_count_reg - 1;
+                s_tdata_next = 8'd0;
+                state_next = STATE_PAD;
+            end else begin
+                frame_ptr_next = 8'd0;
+                state_next = STATE_FCS;
+            end
+        end
+        STATE_PAD: begin
+            // zeros until the frame is long enough
+            s_axis_tready_next = frame_next;
+            update_crc = 1'b1;
+            gmii_txd_next = 8'd0;
+            gmii_tx_en_next = 1'b1;
+            s_tdata_next = 8'd0;
+            if (frame_min_count_reg) begin
+                frame_min_count_next = frame_min_count_reg - 1;
+                state_next = STATE_PAD;
+            end else begin
+                frame_ptr_next = 8'd0;
+                state_next = STATE_FCS;
+            end
+        end
+        STATE_FCS: begin
+            // the inverted CRC, least significant byte first
+            s_axis_tready_next = frame_next;
+            frame_ptr_next = frame_ptr_reg + 1;
+            case (frame_ptr_reg)
+                8'd0: gmii_txd_next = ~crc_state[7:0];
+                8'd1: gmii_txd_next = ~crc_state[15:8];
+                8'd2: gmii_txd_next = ~crc_state[23:16];
+                default: gmii_txd_next = ~crc_state[31:24];
+            endcase
+            gmii_tx_en_next = 1'b1;
+            gmii_tx_er_next = frame_error_reg;
+            if (frame_ptr_reg < 3) begin
+                state_next = STATE_FCS;
+            end else begin
+                frame_ptr_next = 8'd0;
+                state_next = STATE_IFG;
+            end
+        end
+        STATE_IFG: begin
+            // the line stays idle for cfg_ifg cycles
+            s_axis_tready_next = frame_next;
+            frame_ptr_next = frame_ptr_reg + 1;
+            if (frame_ptr_reg < cfg_ifg-1 || frame_reg) begin
+                state_next = STATE_IFG;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        default: begin
+            state_next = STATE_IDLE;
+        end
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+
+    frame_reg <= frame_next;
+    frame_error_reg <= frame_error_next;
+    frame_ptr_reg <= frame_ptr_next;
+    frame_min_count_reg <= frame_min_count_next;
+
+    s_tdata_reg <= s_tdata_next;
+    s_axis_tready_reg <= s_axis_tready_next;
+
+    gmii_txd_reg <= gmii_txd_next;
+    gmii_tx_en_reg <= gmii_tx_en_next;
+    gmii_tx_er_reg <= gmii_tx_er_next;
+
+    if (reset_crc) begin
+        crc_state <= 32'hFFFFFFFF;
+    end else if (update_crc) begin
+        crc_state <= crc_next;
+    end
+
+    start_packet_reg <= start_packet_next;
+    error_underflow_reg <= error_underflow_next;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        frame_reg <= 1'b0;
+        s_axis_tready_reg <= 1'b0;
+        gmii_tx_en_reg <= 1'b0;
+        gmii_tx_er_reg <= 1'b0;
+        start_packet_reg <= 1'b0;
+        error_underflow_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The gap is one cycle short
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_gmii_tx #(
+    parameter ENABLE_PADDING = 1,
+    parameter MIN_FRAME_LENGTH = 64
+) (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] gmii_txd,
+    output wire       gmii_tx_en,
+    output wire       gmii_tx_er,
+
+    input  wire [7:0] cfg_ifg,
+    input  wire       cfg_tx_enable,
+
+    output wire       start_packet,
+    output wire       error_underflow
+);
+
+localparam MIN_LEN_WIDTH = $clog2(MIN_FRAME_LENGTH-4-1+1);
+
+localparam [7:0]
+    ETH_PRE = 8'h55,
+    ETH_SFD = 8'hD5;
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_PREAMBLE = 3'd1,
+    STATE_PAYLOAD = 3'd2,
+    STATE_LAST = 3'd3,
+    STATE_PAD = 3'd4,
+    STATE_FCS = 3'd5,
+    STATE_IFG = 3'd6;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg reset_crc;
+reg update_crc;
+
+reg [7:0] s_tdata_reg = 8'd0, s_tdata_next;
+reg frame_reg = 1'b0, frame_next;
+reg frame_error_reg = 1'b0, frame_error_next;
+reg [7:0] frame_ptr_reg = 8'd0, frame_ptr_next;
+reg [MIN_LEN_WIDTH-1:0] frame_min_count_reg = 0, frame_min_count_next;
+
+reg [7:0] gmii_txd_reg = 8'd0, gmii_txd_next;
+reg gmii_tx_en_reg = 1'b0, gmii_tx_en_next;
+reg gmii_tx_er_reg = 1'b0, gmii_tx_er_next;
+
+reg s_axis_tready_reg = 1'b0, s_axis_tready_next;
+reg start_packet_reg = 1'b0, start_packet_next;
+reg error_underflow_reg = 1'b0, error_underflow_next;
+
+reg [31:0] crc_state = 32'hFFFFFFFF;
+wire [31:0] crc_next;
+
+assign s_axis_tready = s_axis_tready_reg;
+assign gmii_txd = gmii_txd_reg;
+assign gmii_tx_en = gmii_tx_en_reg;
+assign gmii_tx_er = gmii_tx_er_reg;
+assign start_packet = start_packet_reg;
+assign error_underflow = error_underflow_reg;
+
+lfsr #(
+    .LFSR_WIDTH(32),
+    .LFSR_POLY(32'h4c11db7),
+    .LFSR_CONFIG("GALOIS"),
+    .LFSR_FEED_FORWARD(0),
+    .REVERSE(1),
+    .DATA_WIDTH(8),
+    .STYLE("AUTO")
+)
+eth_crc_8 (
+    .data_in(s_tdata_reg),
+    .state_in(crc_state),
+    .data_out(),
+    .state_out(crc_next)
+);
+
+always @* begin
+    state_next = STATE_IDLE;
+
+    reset_crc = 1'b0;
+    update_crc = 1'b0;
+
+    frame_next = frame_reg;
+    frame_error_next = frame_error_reg;
+    frame_ptr_next = frame_ptr_reg;
+    frame_min_count_next = frame_min_count_reg;
+
+    s_axis_tready_next = 1'b0;
+    s_tdata_next = s_tdata_reg;
+
+    gmii_txd_next = 8'd0;
+    gmii_tx_en_next = 1'b0;
+    gmii_tx_er_next = 1'b0;
+
+    start_packet_next = 1'b0;
+    error_underflow_next = 1'b0;
+
+    if (s_axis_tvalid && s_axis_tready) begin
+        frame_next = !s_axis_tlast;
+    end
+
+    case (state_reg)
+        STATE_IDLE: begin
+            reset_crc = 1'b1;
+            frame_ptr_next = 8'd1;
+            frame_error_next = 1'b0;
+            frame_min_count_next = MIN_FRAME_LENGTH-4-1;
+            if (s_axis_tvalid && cfg_tx_enable) begin
+                gmii_txd_next = ETH_PRE;
+                gmii_tx_en_next = 1'b1;
+                state_next = STATE_PREAMBLE;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_PREAMBLE: begin
+            reset_crc = 1'b1;
+            frame_ptr_next = frame_ptr_reg + 1;
+            gmii_txd_next = ETH_PRE;
+            gmii_tx_en_next = 1'b1;
+            if (frame_ptr_reg == 6) begin
+                // ready from the next cycle on, which sends the SFD
+                s_axis_tready_next = 1'b1;
+                state_next = STATE_PREAMBLE;
+            end else if (frame_ptr_reg == 7) begin
+                // the SFD goes out, and the first byte is taken on this edge
+                frame_ptr_next = 8'd0;
+                s_tdata_next = s_axis_tdata;
+                gmii_txd_next = ETH_SFD;
+                start_packet_next = 1'b1;
+                if (s_axis_tvalid && s_axis_tlast) begin
+                    // a frame of one byte: that byte is already the last
+                    frame_error_next = s_axis_tuser;
+                    state_next = STATE_LAST;
+                end else begin
+                    s_axis_tready_next = 1'b1;
+                    state_next = STATE_PAYLOAD;
+                end
+            end else begin
+                state_next = STATE_PREAMBLE;
+            end
+        end
+        STATE_PAYLOAD: begin
+            // send the byte taken last cycle, take the next one
+            update_crc = 1'b1;
+            s_axis_tready_next = 1'b1;
+            if (frame_min_count_reg) begin
+                frame_min_count_next = frame_min_count_reg - 1;
+            end
+            gmii_txd_next = s_tdata_reg;
+            gmii_tx_en_next = 1'b1;
+            s_tdata_next = s_axis_tdata;
+            if (!s_axis_tvalid || s_axis_tlast) begin
+                s_axis_tready_next = frame_next;
+                frame_error_next = !s_axis_tvalid || s_axis_tuser;
+                error_underflow_next = !s_axis_tvalid;
+                state_next = STATE_LAST;
+            end else begin
+                state_next = STATE_PAYLOAD;
+            end
+        end
+        STATE_LAST: begin
+            // the last byte was taken: send it, take nothing
+            update_crc = 1'b1;
+            gmii_txd_next = s_tdata_reg;
+            gmii_tx_en_next = 1'b1;
+            if (ENABLE_PADDING && frame_min_count_reg) begin
+                frame_min_count_next = frame_min_count_reg - 1;
+                s_tdata_next = 8'd0;
+                state_next = STATE_PAD;
+            end else begin
+                frame_ptr_next = 8'd0;
+                state_next = STATE_FCS;
+            end
+        end
+        STATE_PAD: begin
+            // zeros until the frame is long enough
+            s_axis_tready_next = frame_next;
+            update_crc = 1'b1;
+            gmii_txd_next = 8'd0;
+            gmii_tx_en_next = 1'b1;
+            s_tdata_next = 8'd0;
+            if (frame_min_count_reg) begin
+                frame_min_count_next = frame_min_count_reg - 1;
+                state_next = STATE_PAD;
+            end else begin
+                frame_ptr_next = 8'd0;
+                state_next = STATE_FCS;
+            end
+        end
+        STATE_FCS: begin
+            // the inverted CRC, least significant byte first
+            s_axis_tready_next = frame_next;
+            frame_ptr_next = frame_ptr_reg + 1;
+            case (frame_ptr_reg)
+                8'd0: gmii_txd_next = ~crc_state[7:0];
+                8'd1: gmii_txd_next = ~crc_state[15:8];
+                8'd2: gmii_txd_next = ~crc_state[23:16];
+                default: gmii_txd_next = ~crc_state[31:24];
+            endcase
+            gmii_tx_en_next = 1'b1;
+            gmii_tx_er_next = frame_error_reg;
+            if (frame_ptr_reg < 3) begin
+                state_next = STATE_FCS;
+            end else begin
+                frame_ptr_next = 8'd0;
+                state_next = STATE_IFG;
+            end
+        end
+        STATE_IFG: begin
+            // the line stays idle for cfg_ifg cycles
+            s_axis_tready_next = frame_next;
+            frame_ptr_next = frame_ptr_reg + 1;
+            if (frame_ptr_reg < cfg_ifg-2 || frame_reg) begin
+                state_next = STATE_IFG;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        default: begin
+            state_next = STATE_IDLE;
+        end
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+
+    frame_reg <= frame_next;
+    frame_error_reg <= frame_error_next;
+    frame_ptr_reg <= frame_ptr_next;
+    frame_min_count_reg <= frame_min_count_next;
+
+    s_tdata_reg <= s_tdata_next;
+    s_axis_tready_reg <= s_axis_tready_next;
+
+    gmii_txd_reg <= gmii_txd_next;
+    gmii_tx_en_reg <= gmii_tx_en_next;
+    gmii_tx_er_reg <= gmii_tx_er_next;
+
+    if (reset_crc) begin
+        crc_state <= 32'hFFFFFFFF;
+    end else if (update_crc) begin
+        crc_state <= crc_next;
+    end
+
+    start_packet_reg <= start_packet_next;
+    error_underflow_reg <= error_underflow_next;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        frame_reg <= 1'b0;
+        s_axis_tready_reg <= 1'b0;
+        gmii_tx_en_reg <= 1'b0;
+        gmii_tx_er_reg <= 1'b0;
+        start_packet_reg <= 1'b0;
+        error_underflow_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Short frames are padded to 59 bytes instead of 60
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_gmii_tx #(
+    parameter ENABLE_PADDING = 1,
+    parameter MIN_FRAME_LENGTH = 64
+) (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] gmii_txd,
+    output wire       gmii_tx_en,
+    output wire       gmii_tx_er,
+
+    input  wire [7:0] cfg_ifg,
+    input  wire       cfg_tx_enable,
+
+    output wire       start_packet,
+    output wire       error_underflow
+);
+
+localparam MIN_LEN_WIDTH = $clog2(MIN_FRAME_LENGTH-4-1+1);
+
+localparam [7:0]
+    ETH_PRE = 8'h55,
+    ETH_SFD = 8'hD5;
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_PREAMBLE = 3'd1,
+    STATE_PAYLOAD = 3'd2,
+    STATE_LAST = 3'd3,
+    STATE_PAD = 3'd4,
+    STATE_FCS = 3'd5,
+    STATE_IFG = 3'd6;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg reset_crc;
+reg update_crc;
+
+reg [7:0] s_tdata_reg = 8'd0, s_tdata_next;
+reg frame_reg = 1'b0, frame_next;
+reg frame_error_reg = 1'b0, frame_error_next;
+reg [7:0] frame_ptr_reg = 8'd0, frame_ptr_next;
+reg [MIN_LEN_WIDTH-1:0] frame_min_count_reg = 0, frame_min_count_next;
+
+reg [7:0] gmii_txd_reg = 8'd0, gmii_txd_next;
+reg gmii_tx_en_reg = 1'b0, gmii_tx_en_next;
+reg gmii_tx_er_reg = 1'b0, gmii_tx_er_next;
+
+reg s_axis_tready_reg = 1'b0, s_axis_tready_next;
+reg start_packet_reg = 1'b0, start_packet_next;
+reg error_underflow_reg = 1'b0, error_underflow_next;
+
+reg [31:0] crc_state = 32'hFFFFFFFF;
+wire [31:0] crc_next;
+
+assign s_axis_tready = s_axis_tready_reg;
+assign gmii_txd = gmii_txd_reg;
+assign gmii_tx_en = gmii_tx_en_reg;
+assign gmii_tx_er = gmii_tx_er_reg;
+assign start_packet = start_packet_reg;
+assign error_underflow = error_underflow_reg;
+
+lfsr #(
+    .LFSR_WIDTH(32),
+    .LFSR_POLY(32'h4c11db7),
+    .LFSR_CONFIG("GALOIS"),
+    .LFSR_FEED_FORWARD(0),
+    .REVERSE(1),
+    .DATA_WIDTH(8),
+    .STYLE("AUTO")
+)
+eth_crc_8 (
+    .data_in(s_tdata_reg),
+    .state_in(crc_state),
+    .data_out(),
+    .state_out(crc_next)
+);
+
+always @* begin
+    state_next = STATE_IDLE;
+
+    reset_crc = 1'b0;
+    update_crc = 1'b0;
+
+    frame_next = frame_reg;
+    frame_error_next = frame_error_reg;
+    frame_ptr_next = frame_ptr_reg;
+    frame_min_count_next = frame_min_count_reg;
+
+    s_axis_tready_next = 1'b0;
+    s_tdata_next = s_tdata_reg;
+
+    gmii_txd_next = 8'd0;
+    gmii_tx_en_next = 1'b0;
+    gmii_tx_er_next = 1'b0;
+
+    start_packet_next = 1'b0;
+    error_underflow_next = 1'b0;
+
+    if (s_axis_tvalid && s_axis_tready) begin
+        frame_next = !s_axis_tlast;
+    end
+
+    case (state_reg)
+        STATE_IDLE: begin
+            reset_crc = 1'b1;
+            frame_ptr_next = 8'd1;
+            frame_error_next = 1'b0;
+            frame_min_count_next = MIN_FRAME_LENGTH-4-2;
+            if (s_axis_tvalid && cfg_tx_enable) begin
+                gmii_txd_next = ETH_PRE;
+                gmii_tx_en_next = 1'b1;
+                state_next = STATE_PREAMBLE;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_PREAMBLE: begin
+            reset_crc = 1'b1;
+            frame_ptr_next = frame_ptr_reg + 1;
+            gmii_txd_next = ETH_PRE;
+            gmii_tx_en_next = 1'b1;
+            if (frame_ptr_reg == 6) begin
+                // ready from the next cycle on, which sends the SFD
+                s_axis_tready_next = 1'b1;
+                state_next = STATE_PREAMBLE;
+            end else if (frame_ptr_reg == 7) begin
+                // the SFD goes out, and the first byte is taken on this edge
+                frame_ptr_next = 8'd0;
+                s_tdata_next = s_axis_tdata;
+                gmii_txd_next = ETH_SFD;
+                start_packet_next = 1'b1;
+                if (s_axis_tvalid && s_axis_tlast) begin
+                    // a frame of one byte: that byte is already the last
+                    frame_error_next = s_axis_tuser;
+                    state_next = STATE_LAST;
+                end else begin
+                    s_axis_tready_next = 1'b1;
+                    state_next = STATE_PAYLOAD;
+                end
+            end else begin
+                state_next = STATE_PREAMBLE;
+            end
+        end
+        STATE_PAYLOAD: begin
+            // send the byte taken last cycle, take the next one
+            update_crc = 1'b1;
+            s_axis_tready_next = 1'b1;
+            if (frame_min_count_reg) begin
+                frame_min_count_next = frame_min_count_reg - 1;
+            end
+            gmii_txd_next = s_tdata_reg;
+            gmii_tx_en_next = 1'b1;
+            s_tdata_next = s_axis_tdata;
+            if (!s_axis_tvalid || s_axis_tlast) begin
+                s_axis_tready_next = frame_next;
+                frame_error_next = !s_axis_tvalid || s_axis_tuser;
+                error_underflow_next = !s_axis_tvalid;
+                state_next = STATE_LAST;
+            end else begin
+                state_next = STATE_PAYLOAD;
+            end
+        end
+        STATE_LAST: begin
+            // the last byte was taken: send it, take nothing
+            update_crc = 1'b1;
+            gmii_txd_next = s_tdata_reg;
+            gmii_tx_en_next = 1'b1;
+            if (ENABLE_PADDING && frame_min_count_reg) begin
+                frame_min_count_next = frame_min_count_reg - 1;
+                s_tdata_next = 8'd0;
+                state_next = STATE_PAD;
+            end else begin
+                frame_ptr_next = 8'd0;
+                state_next = STATE_FCS;
+            end
+        end
+        STATE_PAD: begin
+            // zeros until the frame is long enough
+            s_axis_tready_next = frame_next;
+            update_crc = 1'b1;
+            gmii_txd_next = 8'd0;
+            gmii_tx_en_next = 1'b1;
+            s_tdata_next = 8'd0;
+            if (frame_min_count_reg) begin
+                frame_min_count_next = frame_min_count_reg - 1;
+                state_next = STATE_PAD;
+            end else begin
+                frame_ptr_next = 8'd0;
+                state_next = STATE_FCS;
+            end
+        end
+        STATE_FCS: begin
+            // the inverted CRC, least significant byte first
+            s_axis_tready_next = frame_next;
+            frame_ptr_next = frame_ptr_reg + 1;
+            case (frame_ptr_reg)
+                8'd0: gmii_txd_next = ~crc_state[7:0];
+                8'd1: gmii_txd_next = ~crc_state[15:8];
+                8'd2: gmii_txd_next = ~crc_state[23:16];
+                default: gmii_txd_next = ~crc_state[31:24];
+            endcase
+            gmii_tx_en_next = 1'b1;
+            gmii_tx_er_next = frame_error_reg;
+            if (frame_ptr_reg < 3) begin
+                state_next = STATE_FCS;
+            end else begin
+                frame_ptr_next = 8'd0;
+                state_next = STATE_IFG;
+            end
+        end
+        STATE_IFG: begin
+            // the line stays idle for cfg_ifg cycles
+            s_axis_tready_next = frame_next;
+            frame_ptr_next = frame_ptr_reg + 1;
+            if (frame_ptr_reg < cfg_ifg-1 || frame_reg) begin
+                state_next = STATE_IFG;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        default: begin
+            state_next = STATE_IDLE;
+        end
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+
+    frame_reg <= frame_next;
+    frame_error_reg <= frame_error_next;
+    frame_ptr_reg <= frame_ptr_next;
+    frame_min_count_reg <= frame_min_count_next;
+
+    s_tdata_reg <= s_tdata_next;
+    s_axis_tready_reg <= s_axis_tready_next;
+
+    gmii_txd_reg <= gmii_txd_next;
+    gmii_tx_en_reg <= gmii_tx_en_next;
+    gmii_tx_er_reg <= gmii_tx_er_next;
+
+    if (reset_crc) begin
+        crc_state <= 32'hFFFFFFFF;
+    end else if (update_crc) begin
+        crc_state <= crc_next;
+    end
+
+    start_packet_reg <= start_packet_next;
+    error_underflow_reg <= error_underflow_next;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        frame_reg <= 1'b0;
+        s_axis_tready_reg <= 1'b0;
+        gmii_tx_en_reg <= 1'b0;
+        gmii_tx_er_reg <= 1'b0;
+        start_packet_reg <= 1'b0;
+        error_underflow_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+Declare everything as `logic` or `int`, and three queues: `logic [7:0] frame_q [$]`, `logic [7:0] wire_q [$]`, `int len_q [$]`, plus `got_q` for the frame on the wire. Your Verilog testbench of the last problem is the plan; only the bookkeeping changes.
+
+@@ hint
+In `send`, `foreach (frame_q[k])` pushes each byte onto `wire_q` and adds it to the CRC; pad with zeros up to 60; push the four FCS bytes; push the total onto `len_q`. Then offer `frame_q[0]` until it is taken, pop it, and repeat until `frame_q` is empty.
+
+For the testbench's checks: when `tx_en` falls, pop the length, compare `got_q.size()` with 8 more than it, compare the preamble and the SFD, pop and compare that many bytes, and `delete` `got_q`. Push byte variables, not expressions, so that Icarus accepts them.
+
+@@ hint
+```verilog
+always @(posedge clk) begin
+    if (gmii_tx_en) begin
+        got_q.push_back(gmii_txd);
+    end else if (en_last) begin
+        check_frame();
+    end
+    en_last = gmii_tx_en;
+end
+```

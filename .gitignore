@@ -1,0 +1,12 @@
+# the learner's own work
+workspace/
+selftest_report.txt
+
+# working files that stay out of the public repository
+CLAUDE.md
+milestones/
+reports/
+ref/
+
+__pycache__/
+*.pyc

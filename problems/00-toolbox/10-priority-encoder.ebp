@@ -1,0 +1,602 @@
+@@ meta
+title: Priority encoders: casez and loops
+top: priority_encoder
+clock: none
+source: lib/axis/rtl/priority_encoder.v, with the same parameters and ports; axis_arb_mux and arbiter use it to pick one request out of many.
+
+@@ lesson
+## Who goes first?
+
+Sooner or later several parts of a design want the same thing at the same time. In stage 1 you will merge frames from several sources onto one Ethernet stream, and when two sources have a frame ready in the same cycle, exactly one of them must go first. Each source raises a request bit, and something has to turn the set of request bits into the number of the winner.
+
+That something is a **priority encoder**. Give it `0110` and, if higher bits have priority, it answers 2: bit 2 is the highest bit that is set.
+
+## Fixed width: casez
+
+For four bits you can list the cases. `casez` treats `?` as "don't care", and the first matching line wins:
+
+```verilog
+always @* begin
+    casez (in)
+        4'b1???: index = 2'd3;    // bit 3 beats everything
+        4'b01??: index = 2'd2;
+        4'b001?: index = 2'd1;
+        4'b0001: index = 2'd0;
+        default: index = 2'd0;    // nothing set
+    endcase
+end
+```
+
+The order of the lines *is* the priority. `0110` does not match the first line, but it matches the second, so the answer is 2 and the 1 in bit 1 is never looked at.
+
+## Where it stops working
+
+That order is easy to get wrong, and the result still compiles and still looks like a priority encoder:
+
+```verilog
+casez (in)
+    4'b???1: index = 2'd0;   // written bottom-up: bit 0 now beats everything
+    4'b??1?: index = 2'd1;
+```
+
+Worse, a case list only works for one width. A parameter can make the module 4 bits wide or 13, and nobody wants to write 13 lines of `?`.
+
+## Any width: a loop where the last one wins
+
+You already know how to write a loop inside `always @*`. Here it walks up the bits, and every set bit overwrites the answer:
+
+```verilog
+integer i;
+
+always @* begin
+    valid = 1'b0;               // defaults first
+    index = 0;
+    for (i = 0; i < WIDTH; i = i + 1) begin
+        if (in[i]) begin
+            valid = 1'b1;
+            index = i;           // a later bit overwrites an earlier one
+        end
+    end
+end
+```
+
+Blocking assignments run in order, so after the loop `index` holds the *last* bit that was set: the highest one. Walk the loop downwards, from `WIDTH-1` to 0, and the lowest set bit wins instead. That one change is the whole difference between the two priority orders.
+
+What hardware is this? The loop unrolls into a chain of `WIDTH` small multiplexers, each one passing on the answer so far or replacing it. It takes no clock cycles; it is one combinational block, like the population count in the loops lesson.
+
+## Choosing the order with a parameter
+
+The real module has a parameter `LSB_HIGH_PRIORITY`: 0 means the highest bit wins, 1 means bit 0 wins. Since it is a constant, an `if` on it inside the block costs nothing; the tools keep one branch and throw the other away:
+
+```verilog
+if (LSB_HIGH_PRIORITY) begin
+    for (i = WIDTH-1; i >= 0; i = i - 1)
+        if (in[i]) index = i;
+end else begin
+    for (i = 0; i < WIDTH; i = i + 1)
+        if (in[i]) index = i;
+end
+```
+
+The module also gives the answer a second way, as a one-hot vector with only the winning bit set: `1 << index`. An arbiter uses that form to grant exactly one request.
+
+> **For advanced readers:** a chain of `WIDTH` multiplexers gets slow for wide inputs. `lib/axis/rtl/priority_encoder.v` builds a tree instead: pairs of bits, then pairs of pairs, so the depth grows with `log2(WIDTH)`. Its outputs are the same as yours.
+
+## Why not just let the tools sort it out?
+
+Because "which one wins" is a design decision, not an implementation detail. A MAC that serves its ports in an order nobody chose will starve one of them under load. Writing the order down, as a parameter, makes it visible and testable.
+
+## Testing a priority encoder
+
+A 4-bit input has only 16 values, and an 8-bit one 256: try them all. And compute the expected answer a different way than the design, so that a shared mistake cannot hide. For the lowest set bit there is a neat trick from two's complement arithmetic:
+
+```verilog
+lowest = in & (~in + 1);   // keeps only the lowest 1 bit: 0110 -> 0010
+```
+
+For the highest set bit, reverse the input, apply the same trick, and reverse back. Then aim at the corners: only the top bit set, only the bottom bit set, nothing set, everything set. Test both values of `LSB_HIGH_PRIORITY`, and a width that is not a power of two.
+
+**The plan for your testbench.** From the shell: two encoders 5 bits wide, one with each value of `LSB_HIGH_PRIORITY`, and no clock. Loop over all 32 inputs. For each one, work out the expected one-hot output and index for both orders with the trick above, wait `#1`, and compare. When no bit is set only `output_valid` is defined, so compare just that. Five is not a power of two, and the loop includes `10000`, the input with only the top bit set.
+
+## Summary
+
+- A priority encoder turns request bits into the index of the winning bit.
+- In a `casez`, the order of the lines is the priority.
+- A loop in `always @*` where each set bit overwrites the answer works for any width; its direction sets the priority.
+- A constant parameter in an `if` selects hardware at no cost.
+- Test exhaustively where you can, with an expected value worked out differently.
+
+:::quiz
+`LSB_HIGH_PRIORITY = 0` and the input is `10010`. What are `output_encoded` and `output_unencoded`?
+:::answer
+4 and `10000`: bit 4 is the highest bit that is set, so it wins, and the one-hot output keeps only that bit.
+:::
+
+@@ task
+Build `priority_encoder`, as in verilog-ethernet, with the same parameters and ports.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `WIDTH` | 4 | number of request bits, 2 or more |
+| `LSB_HIGH_PRIORITY` | 0 | 0: the highest set bit wins; 1: the lowest set bit wins |
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `input_unencoded` | input | `WIDTH` | request bits |
+| `output_valid` | output | 1 | high when any request bit is set |
+| `output_encoded` | output | `$clog2(WIDTH)` | index of the winning bit |
+| `output_unencoded` | output | `WIDTH` | only the winning bit set |
+
+1. `output_valid` is 1 when at least one bit of `input_unencoded` is 1.
+2. With `LSB_HIGH_PRIORITY = 0`, the winner is the highest-numbered bit that is set; with 1, the lowest-numbered.
+3. `output_encoded` is the index of the winner, and `output_unencoded` is `1 << output_encoded`.
+4. When no bit is set, `output_encoded` and `output_unencoded` may hold anything.
+5. There is no clock: the outputs follow the input.
+
+Why this module: the arbiter in the next problem, and the multiplexer that merges frames in stage 1, decide who goes next with it.
+
+## The testbench
+
+Module `tb`. Test both priority orders, a width that is not a power of two, and inputs with only the top bit set. The planted bugs are:
+
+- an encoder where the lowest set bit always wins, whatever `LSB_HIGH_PRIORITY` says
+- an encoder where the highest set bit always wins, whatever `LSB_HIGH_PRIORITY` says
+- an encoder whose `output_valid` ignores the top bit
+- an encoder that only looks at the bottom four bits, whatever `WIDTH` says
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module priority_encoder #(
+    parameter WIDTH = 4,
+    parameter LSB_HIGH_PRIORITY = 0
+) (
+    input  wire [WIDTH-1:0]         input_unencoded,
+    output wire                     output_valid,
+    output wire [$clog2(WIDTH)-1:0] output_encoded,
+    output wire [WIDTH-1:0]         output_unencoded
+);
+
+// Your code here: an always @* block with defaults and a loop over the bits,
+// in the direction that LSB_HIGH_PRIORITY asks for.
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module priority_encoder #(
+    parameter WIDTH = 4,
+    parameter LSB_HIGH_PRIORITY = 0
+) (
+    input  wire [WIDTH-1:0]         input_unencoded,
+    output wire                     output_valid,
+    output wire [$clog2(WIDTH)-1:0] output_encoded,
+    output wire [WIDTH-1:0]         output_unencoded
+);
+
+reg                     valid;
+reg [$clog2(WIDTH)-1:0] index;
+
+integer i;
+
+always @* begin
+    valid = 1'b0;
+    index = 0;
+    if (LSB_HIGH_PRIORITY) begin
+        // walk down: the last set bit seen is the lowest
+        for (i = WIDTH-1; i >= 0; i = i - 1) begin
+            if (input_unencoded[i]) begin
+                valid = 1'b1;
+                index = i;
+            end
+        end
+    end else begin
+        // walk up: the last set bit seen is the highest
+        for (i = 0; i < WIDTH; i = i + 1) begin
+            if (input_unencoded[i]) begin
+                valid = 1'b1;
+                index = i;
+            end
+        end
+    end
+end
+
+assign output_valid = valid;
+assign output_encoded = index;
+assign output_unencoded = {{WIDTH-1{1'b0}}, 1'b1} << index;
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg  [4:0] in = 5'b00000;
+wire       valid_hi, valid_lo;
+wire [2:0] enc_hi, enc_lo;
+wire [4:0] one_hi, one_lo;
+
+integer errors = 0;
+integer v;
+reg  [4:0] rev, lowest, highest_rev, highest;
+
+// five bits (not a power of two), once with each priority order
+priority_encoder #(.WIDTH(5), .LSB_HIGH_PRIORITY(0)) dut_hi (
+    .input_unencoded(in), .output_valid(valid_hi), .output_encoded(enc_hi), .output_unencoded(one_hi));
+priority_encoder #(.WIDTH(5), .LSB_HIGH_PRIORITY(1)) dut_lo (
+    .input_unencoded(in), .output_valid(valid_lo), .output_encoded(enc_lo), .output_unencoded(one_lo));
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    // every input: all 32 values of five bits, including 10000 (only the top bit) and 00000
+    for (v = 0; v < 32; v = v + 1) begin
+        in = v;
+        // expected winners by arithmetic, not by scanning: x & -x keeps the lowest set bit,
+        // and the same trick on the reversed bits finds the highest
+        lowest      = in & (~in + 5'd1);
+        rev         = {in[0], in[1], in[2], in[3], in[4]};
+        highest_rev = rev & (~rev + 5'd1);
+        highest     = {highest_rev[0], highest_rev[1], highest_rev[2], highest_rev[3], highest_rev[4]};
+        #1;
+        if (valid_hi !== (in != 0) || valid_lo !== (in != 0)) begin
+            $display("in = %b: valid = %b / %b, expected %b", in, valid_hi, valid_lo, in != 0);
+            errors = errors + 1;
+        end
+        // the one-hot output and the index only matter when a bit is set
+        if (in != 0 && (one_hi !== highest || (5'b1 << enc_hi) !== highest)) begin
+            $display("in = %b, highest first: got %0d / %b, expected %b", in, enc_hi, one_hi, highest);
+            errors = errors + 1;
+        end
+        if (in != 0 && (one_lo !== lowest || (5'b1 << enc_lo) !== lowest)) begin
+            $display("in = %b, lowest first: got %0d / %b, expected %b", in, enc_lo, one_lo, lowest);
+            errors = errors + 1;
+        end
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+One loop per priority order, chosen by a constant `if`. Each set bit overwrites `index`, so the direction of the walk decides who wins: up for the highest bit, down for the lowest. The defaults at the top keep the block free of latches, and they also make the "nothing set" case clean, with `output_valid` low.
+
+The model testbench tries all 32 values of a 5-bit input on two instances, one for each priority order:
+
+- **Two instances with both orders** catch the encoders that ignore `LSB_HIGH_PRIORITY` in either direction.
+- **The value `10000`** catches the `output_valid` that ignores the top bit.
+- **Five bits** catch the encoder that only looks at four.
+
+Its expected winners come from the two's complement trick in the lesson, a different route from the design's loop, and the outputs are only checked when a bit is set, as rule 4 allows.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg  [12:0] in = 13'd0;
+
+// the smallest width in both orders, a width that is not a power of two, a byte, and 13 bits
+wire        v2h, v2l, v5h, v8l, v13h;
+wire [0:0]  e2h, e2l;
+wire [2:0]  e5h, e8l;
+wire [3:0]  e13h;
+wire [1:0]  u2h, u2l;
+wire [4:0]  u5h;
+wire [7:0]  u8l;
+wire [12:0] u13h;
+
+priority_encoder #(.WIDTH(2),  .LSB_HIGH_PRIORITY(0)) d2h  (.input_unencoded(in[1:0]),  .output_valid(v2h),  .output_encoded(e2h),  .output_unencoded(u2h));
+priority_encoder #(.WIDTH(2),  .LSB_HIGH_PRIORITY(1)) d2l  (.input_unencoded(in[1:0]),  .output_valid(v2l),  .output_encoded(e2l),  .output_unencoded(u2l));
+priority_encoder #(.WIDTH(5),  .LSB_HIGH_PRIORITY(0)) d5h  (.input_unencoded(in[4:0]),  .output_valid(v5h),  .output_encoded(e5h),  .output_unencoded(u5h));
+priority_encoder #(.WIDTH(8),  .LSB_HIGH_PRIORITY(1)) d8l  (.input_unencoded(in[7:0]),  .output_valid(v8l),  .output_encoded(e8l),  .output_unencoded(u8l));
+priority_encoder #(.WIDTH(13), .LSB_HIGH_PRIORITY(0)) d13h (.input_unencoded(in),       .output_valid(v13h), .output_encoded(e13h), .output_unencoded(u13h));
+
+integer errors = 0;
+integer checks = 0;
+integer i, b;
+integer seed = 10;
+
+// model, by arithmetic rather than by scanning: x & -x keeps the lowest set bit;
+// for the highest, reverse the bits, keep the lowest, reverse back
+function [12:0] lowest;
+    input [12:0] x;
+    begin
+        lowest = x & (~x + 13'd1);
+    end
+endfunction
+
+function [12:0] reverse;
+    input [12:0] x;
+    input integer w;
+    integer k;
+    begin
+        reverse = 13'd0;
+        for (k = 0; k < w; k = k + 1) reverse[k] = x[w-1-k];
+    end
+endfunction
+
+function [3:0] log2_onehot;
+    input [12:0] x;
+    integer k;
+    begin
+        log2_onehot = 4'd0;
+        for (k = 0; k < 13; k = k + 1) if (x == (13'd1 << k)) log2_onehot = k;
+    end
+endfunction
+
+reg [12:0] want;
+
+task compare;
+    input integer width;
+    input integer lsb_first;
+    input         valid;
+    input [3:0]   encoded;
+    input [12:0]  onehot;
+    reg   [12:0]  x;
+    begin
+        checks = checks + 1;
+        x = in & ((13'd1 << width) - 13'd1);
+        want = lsb_first ? lowest(x) : reverse(lowest(reverse(x, width)), width);
+        if (valid !== (x != 0) || (x != 0 && (encoded !== log2_onehot(want) || onehot !== want))) begin
+            if (errors < 6)
+                $display("t=%0d ns: WIDTH=%0d LSB_HIGH_PRIORITY=%0d in=%b: valid=%b encoded=%0d unencoded=%b, expected %b %0d %b",
+                         $time, width, lsb_first, x, valid, encoded, onehot, x != 0, log2_onehot(want), want);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+task check_all;
+    begin
+        #1;
+        compare(2,  0, v2h,  {3'd0, e2h},  {11'd0, u2h});
+        compare(2,  1, v2l,  {3'd0, e2l},  {11'd0, u2l});
+        compare(5,  0, v5h,  {1'd0, e5h},  {8'd0, u5h});
+        compare(8,  1, v8l,  {1'd0, e8l},  {5'd0, u8l});
+        compare(13, 0, v13h, e13h,         u13h);
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    // directed: nothing set, everything set, and every single bit on its own (walking one)
+    in = 13'd0;
+    check_all;
+    in = {13{1'b1}};
+    check_all;
+    for (b = 0; b < 13; b = b + 1) begin
+        in = 13'd1 << b;
+        check_all;
+    end
+
+    // exhaustive over the low eight bits, which covers the 2, 5 and 8 bit instances completely
+    for (i = 0; i < 256; i = i + 1) begin
+        in = i;
+        check_all;
+    end
+
+    // random: the 13-bit instance, with sparse and dense inputs
+    for (i = 0; i < 3000; i = i + 1) begin
+        in = $random(seed);
+        if (i % 3 == 0) in = in & $random(seed) & $random(seed);
+        check_all;
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches in %0d checks", errors, checks);
+    $finish;
+end
+
+endmodule
+
+@@ mutant The lowest set bit always wins, whatever LSB_HIGH_PRIORITY says
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module priority_encoder #(
+    parameter WIDTH = 4,
+    parameter LSB_HIGH_PRIORITY = 0
+) (
+    input  wire [WIDTH-1:0]         input_unencoded,
+    output wire                     output_valid,
+    output wire [$clog2(WIDTH)-1:0] output_encoded,
+    output wire [WIDTH-1:0]         output_unencoded
+);
+
+reg                     valid;
+reg [$clog2(WIDTH)-1:0] index;
+
+integer i;
+
+always @* begin
+    valid = 1'b0;
+    index = 0;
+    for (i = WIDTH-1; i >= 0; i = i - 1) begin
+        if (input_unencoded[i]) begin
+            valid = 1'b1;
+            index = i;
+        end
+    end
+end
+
+assign output_valid = valid;
+assign output_encoded = index;
+assign output_unencoded = {{WIDTH-1{1'b0}}, 1'b1} << index;
+
+endmodule
+
+`resetall
+
+@@ mutant The highest set bit always wins, whatever LSB_HIGH_PRIORITY says
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module priority_encoder #(
+    parameter WIDTH = 4,
+    parameter LSB_HIGH_PRIORITY = 0
+) (
+    input  wire [WIDTH-1:0]         input_unencoded,
+    output wire                     output_valid,
+    output wire [$clog2(WIDTH)-1:0] output_encoded,
+    output wire [WIDTH-1:0]         output_unencoded
+);
+
+reg                     valid;
+reg [$clog2(WIDTH)-1:0] index;
+
+integer i;
+
+always @* begin
+    valid = 1'b0;
+    index = 0;
+    for (i = 0; i < WIDTH; i = i + 1) begin
+        if (input_unencoded[i]) begin
+            valid = 1'b1;
+            index = i;
+        end
+    end
+end
+
+assign output_valid = valid;
+assign output_encoded = index;
+assign output_unencoded = {{WIDTH-1{1'b0}}, 1'b1} << index;
+
+endmodule
+
+`resetall
+
+@@ mutant output_valid ignores the top bit: an input with only bit WIDTH-1 set reads as nothing set
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module priority_encoder #(
+    parameter WIDTH = 4,
+    parameter LSB_HIGH_PRIORITY = 0
+) (
+    input  wire [WIDTH-1:0]         input_unencoded,
+    output wire                     output_valid,
+    output wire [$clog2(WIDTH)-1:0] output_encoded,
+    output wire [WIDTH-1:0]         output_unencoded
+);
+
+reg                     valid;
+reg [$clog2(WIDTH)-1:0] index;
+
+integer i;
+
+always @* begin
+    valid = 1'b0;
+    index = 0;
+    if (LSB_HIGH_PRIORITY) begin
+        for (i = WIDTH-1; i >= 0; i = i - 1) begin
+            if (input_unencoded[i]) begin
+                if (i < WIDTH-1) valid = 1'b1;
+                index = i;
+            end
+        end
+    end else begin
+        for (i = 0; i < WIDTH; i = i + 1) begin
+            if (input_unencoded[i]) begin
+                if (i < WIDTH-1) valid = 1'b1;
+                index = i;
+            end
+        end
+    end
+end
+
+assign output_valid = valid;
+assign output_encoded = index;
+assign output_unencoded = {{WIDTH-1{1'b0}}, 1'b1} << index;
+
+endmodule
+
+`resetall
+
+@@ mutant Only looks at the bottom four bits, whatever WIDTH says
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module priority_encoder #(
+    parameter WIDTH = 4,
+    parameter LSB_HIGH_PRIORITY = 0
+) (
+    input  wire [WIDTH-1:0]         input_unencoded,
+    output wire                     output_valid,
+    output wire [$clog2(WIDTH)-1:0] output_encoded,
+    output wire [WIDTH-1:0]         output_unencoded
+);
+
+reg                     valid;
+reg [$clog2(WIDTH)-1:0] index;
+
+integer i;
+
+always @* begin
+    valid = 1'b0;
+    index = 0;
+    if (LSB_HIGH_PRIORITY) begin
+        for (i = 3; i >= 0; i = i - 1) begin
+            if (i < WIDTH && input_unencoded[i]) begin
+                valid = 1'b1;
+                index = i;
+            end
+        end
+    end else begin
+        for (i = 0; i < 4; i = i + 1) begin
+            if (i < WIDTH && input_unencoded[i]) begin
+                valid = 1'b1;
+                index = i;
+            end
+        end
+    end
+end
+
+assign output_valid = valid;
+assign output_encoded = index;
+assign output_unencoded = {{WIDTH-1{1'b0}}, 1'b1} << index;
+
+endmodule
+
+`resetall
+
+@@ hint
+Use the loop from the lesson: defaults first, then one pass over the bits in which every set bit overwrites the answer.
+
+@@ hint
+Walk up from bit 0 when `LSB_HIGH_PRIORITY` is 0, so the highest set bit is the last one written; walk down from `WIDTH-1` when it is 1. `output_unencoded` is a 1 shifted left by the index. For the testbench: try every value of a 5-bit input on two instances, one per priority order, and include `10000`.
+
+@@ hint
+```verilog
+for (i = 0; i < WIDTH; i = i + 1)
+    if (input_unencoded[i]) begin
+        valid = 1'b1;
+        index = i;
+    end
+```
+That is the order with the highest bit first; the other order runs the loop from `WIDTH-1` down to 0.

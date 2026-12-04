@@ -1,0 +1,2175 @@
+@@ meta
+title: eth_mac_1g_fifo: three clocks
+top: eth_mac_1g_fifo
+clock: rx_clk tx_clk logic_clk
+uses: 09-lfsr-full 05-axis-gmii-rx 07-axis-gmii-tx 06-eth-mac-1g 07-async-fifo-drop
+time_limit: 2ms
+source: rtl/eth_mac_1g_fifo.v wraps eth_mac_1g_inst in tx_fifo and rx_fifo and carries its status pulses to logic_clk through tx_sync_reg_1 to tx_sync_reg_4 and rx_sync_reg_1 to rx_sync_reg_4.
+
+@@ lesson
+## One clock for the rest of the design
+
+The MAC of [[06-eth-mac-1g]] hands out received bytes on `rx_clk`, with no way to wait, and bad frames among them. It wants bytes to send on `tx_clk`, one every cycle from the first byte of a frame to the last. The rest of an FPGA design wants none of that. It runs on a clock of its own, often faster, sometimes slower. It wants whole good frames, when it is ready for them, and it wants to hand over a frame to send when that suits it.
+
+verilog-ethernet's answer is **`eth_mac_1g_fifo`**: the MAC with an asynchronous frame FIFO on each side, and a third clock, **`logic_clk`**, for everything outside. You built every piece; this problem is about how they fit, and about one kind of signal the FIFOs do not carry.
+
+## Two FIFOs, two jobs
+
+The transmit FIFO takes frames on `logic_clk` and feeds the MAC on `tx_clk`. Its job is to make sure a frame never starts before it is complete. In frame mode it commits a frame only at `tlast`, so the transmitter sees nothing until every byte of the frame is in the FIFO, and then it can take one per cycle without ever running dry. A slow source can no longer cause an underflow. The transmit FIFO may make its writer wait, so `DROP_WHEN_FULL` is 0 there.
+
+The receive FIFO takes frames on `rx_clk` and hands them out on `logic_clk`. It drops the frames the receiver marked bad, so the logic never sees one. And it must never make the receiver wait, because the receiver cannot:
+
+```verilog
+axis_async_fifo #(
+    .DEPTH(RX_FIFO_DEPTH),
+    .FRAME_FIFO(RX_FRAME_FIFO),
+    .DROP_OVERSIZE_FRAME(RX_DROP_OVERSIZE_FRAME),
+    .DROP_WHEN_FULL(RX_DROP_WHEN_FULL)       // defaults to 1: the receiver cannot wait
+)
+rx_fifo (
+    .s_clk(rx_clk),
+    .s_rst(rx_rst),
+    .s_axis_tready(),                        // nothing to connect it to
+    ...
+    .m_clk(logic_clk),
+```
+
+The module's parameters mirror the real file's: `TX_FIFO_DEPTH`, `TX_FRAME_FIFO`, `TX_DROP_OVERSIZE_FRAME`, `TX_DROP_WHEN_FULL`, and the same four for `RX_`, each passed to its FIFO. Their defaults are the real ones: frame mode on both sides, 4096 bytes each, dropping when full only on the receive side.
+
+## The pulses that need a different crossing
+
+Five status signals are left over: `tx_error_underflow` from the transmitter, `rx_error_bad_frame` and `rx_error_bad_fcs` from the receiver, and the receive FIFO's three pulses. Each is high for one cycle of `tx_clk` or `rx_clk`, and the logic wants them on `logic_clk`, to count them.
+
+A pulse cannot cross by itself. A one-cycle pulse on an 8 ns clock, sampled by a 10 ns clock, is simply missed whenever it falls between two of the slower edges. Sampled by a faster clock, it may be seen twice. The cure is to cross a level instead. On every pulse the sending side flips a bit, so that the information is in a change, and a change lasts until the next one:
+
+```verilog
+always @(posedge rx_clk or posedge rx_rst) begin
+    if (rx_rst) begin
+        rx_sync_reg_1 <= 5'd0;
+    end else begin
+        rx_sync_reg_1 <= rx_sync_reg_1 ^ {rx_fifo_good_frame_int, rx_fifo_bad_frame_int,
+                                          rx_fifo_overflow_int, rx_error_bad_fcs_int, rx_error_bad_frame_int};
+    end
+end
+```
+
+The level crosses through registers clocked by `logic_clk`, two to settle it as in stage 0's synchronizer, and a third to remember the value before. Where the last two differ, the bit has flipped, and the receiving side makes a pulse of exactly one of its own cycles:
+
+```verilog
+always @(posedge logic_clk or posedge logic_rst) begin
+    if (logic_rst) begin
+        rx_sync_reg_2 <= 5'd0;
+        rx_sync_reg_3 <= 5'd0;
+        rx_sync_reg_4 <= 5'd0;
+    end else begin
+        rx_sync_reg_2 <= rx_sync_reg_1;
+        rx_sync_reg_3 <= rx_sync_reg_2;
+        rx_sync_reg_4 <= rx_sync_reg_3;
+    end
+end
+```
+
+and `assign rx_error_bad_frame = rx_sync_reg_3[0] ^ rx_sync_reg_4[0];`, and so on for the other four bits. This is a **toggle synchronizer**. Each bit crosses on its own, and the bits need not arrive together, because each carries a separate count. It has one limit: two pulses closer together than about two `logic_clk` cycles may flip the bit twice between samples, and the receiving side then sees no change at all. The status pulses of a MAC are at least a frame apart: a dozen cycles or more even for a runt, more than eighty for a frame of legal length. The limit is never near. The starter crosses `tx_error_underflow` this way from `tx_clk`, through `tx_sync_reg_1` to `tx_sync_reg_4`; you write the receive side. The transmit FIFO's own pulses are on `logic_clk` already.
+
+> **In the real code:** `rtl/eth_mac_1g_fifo.v` crosses the receiver's two flags and the transmitter's underflow exactly like this, with these register names and these asynchronous resets. Its receive FIFO crosses its own three pulses inside the FIFO (`m_status_*`); ours leaves that to the wrapper, which crosses five bits where the real file crosses two. The real file also uses `axis_async_fifo_adapter`, which can widen the stream on the logic side.
+
+## Three clocks
+
+Write down where each signal lives. The receiving wire and the receive FIFO's write side are on `rx_clk`; the transmitter and the transmit FIFO's read side on `tx_clk`; every stream port and status output on `logic_clk`. Only frames (through the FIFOs) and pulses (through toggle synchronizers) cross. The configuration inputs pass straight to the MAC, quasi-static as before.
+
+## Testing the wrapper
+
+Three clocks with three different periods make every crossing do real work. Drive the receiving wire with your `send` task on `rx_clk`, watch the sending wire with your monitor on `tx_clk`, and use the streams on `logic_clk`. Give the instance small FIFOs, so that filling one takes a few frames:
+
+```verilog
+eth_mac_1g_fifo #(.TX_FIFO_DEPTH(64), .RX_FIFO_DEPTH(64)) dut (
+    .rx_clk(rx_clk), .rx_rst(rst), .tx_clk(tx_clk), .tx_rst(rst),
+    .logic_clk(logic_clk), .logic_rst(rst),
+    ...
+```
+
+Count every status pulse on `logic_clk`, and compare the counts with what each story should produce. A pulse that crosses badly is counted twice or not at all:
+
+```verilog
+always @(posedge logic_clk) begin
+    if (rx_error_bad_frame) n_bad_frame = n_bad_frame + 1;
+    if (rx_error_bad_fcs) n_bad_fcs = n_bad_fcs + 1;
+    if (rx_fifo_overflow) n_rx_over = n_rx_over + 1;
+    if (rx_fifo_good_frame) n_rx_good = n_rx_good + 1;
+end
+```
+
+**The plan for your testbench.** `logic_clk` slower than `rx_clk`, so that a pulse crossed as a plain level would be missed. On the sending side: a frame fed slowly, one byte every few `logic_clk` cycles, comes out whole on the wire with no underflow; a frame with `tuser` on its last byte never reaches the wire. On the receiving side: the running frame arrives; a frame with a bad FCS and one with `rx_er` do not, and each raises the right flags; with the logic not reading, three running frames arrive and only the first survives, the others counted as overflows. At the end, every count must be exact.
+
+## Summary
+
+- `eth_mac_1g_fifo` puts an asynchronous frame FIFO on each side of the MAC, so that everything outside runs on `logic_clk`.
+- The transmit FIFO in frame mode means a frame starts only when it is complete: no underflow. The receive FIFO drops bad frames and, because the receiver cannot wait, drops frames when full.
+- One-cycle pulses cross with a toggle synchronizer: flip a bit per pulse, synchronize the level, and pulse where the last two stages differ.
+- Pulses closer than about two cycles of the receiving clock could be lost; a MAC's status pulses are never that close.
+
+:::quiz
+Why does `rx_fifo` leave `s_axis_tready` unconnected, and what would go wrong if `RX_DROP_WHEN_FULL` were 0?
+:::answer
+The receiver has no `tready` input: bytes arrive from the cable whether anyone is ready or not. With `DROP_WHEN_FULL` at 0, a full FIFO would lower `s_axis_tready`, nobody would notice, and bytes would go missing from the middle of frames, which could then be committed as good frames made of pieces of two.
+:::
+
+@@ task
+Finish verilog-ethernet's `eth_mac_1g_fifo`: the MAC between two asynchronous frame FIFOs, on three clocks. The starter has the module header, the internal wires, the three instances and the crossing of `tx_error_underflow`; the FIFOs still lack their parameters, and the receive side's status pulses do not reach their outputs yet. Your `eth_mac_1g`, the FIFO of [[07-async-fifo-drop]] and everything below them are compiled with your design (`uses:`).
+
+## The design
+
+Module `eth_mac_1g_fifo`:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `ENABLE_PADDING`, `MIN_FRAME_LENGTH` | 1, 64 | passed to the MAC |
+| `TX_FIFO_DEPTH`, `RX_FIFO_DEPTH` | 4096, 4096 | `DEPTH` of each FIFO |
+| `TX_FRAME_FIFO`, `RX_FRAME_FIFO` | 1, 1 | `FRAME_FIFO` of each FIFO |
+| `TX_DROP_OVERSIZE_FRAME`, `RX_DROP_OVERSIZE_FRAME` | `TX_FRAME_FIFO`, `RX_FRAME_FIFO` | `DROP_OVERSIZE_FRAME` of each FIFO |
+| `TX_DROP_WHEN_FULL`, `RX_DROP_WHEN_FULL` | 0, `RX_DROP_OVERSIZE_FRAME` | `DROP_WHEN_FULL` of each FIFO |
+
+The ports are in the starter: the three clocks with their resets, the streams `tx_axis_*` and `rx_axis_*` on `logic_clk`, the wire, the configuration, and nine status outputs, all on `logic_clk`.
+
+1. `tx_fifo` and `rx_fifo` take the four parameters of their side, as in the table.
+2. The starter's `tx_sync_reg_1` (1 bit, on `tx_clk`) flips on every pulse of `tx_error_underflow_int`; `tx_sync_reg_2` to `tx_sync_reg_4` (on `logic_clk`) follow it, and `tx_error_underflow` is `tx_sync_reg_3 ^ tx_sync_reg_4`.
+3. `rx_sync_reg_1` to `rx_sync_reg_4` (5 bits) do the same from `rx_clk` for `{rx_fifo_good_frame_int, rx_fifo_bad_frame_int, rx_fifo_overflow_int, rx_error_bad_fcs_int, rx_error_bad_frame_int}`, bit 0 being `rx_error_bad_frame`. Each output is the XOR of its bit in stages 3 and 4.
+4. The four `rx_sync_reg` registers use asynchronous resets, `rx_rst` for the first and `logic_rst` for the others, as in the real file. `tx_fifo_overflow`, `tx_fifo_bad_frame` and `tx_fifo_good_frame` come straight from the transmit FIFO, which already pulses them on `logic_clk`.
+
+Why this module: from here on, the rest of the core runs on `logic_clk`, sends whole frames when it likes, and never sees a bad one. This is the MAC that stages 6 to 10 build on.
+
+## The testbench
+
+Module `tb`. Three clocks of different periods, `logic_clk` the slowest, and FIFOs of 64 bytes. Feed a frame slowly, send frames with a bad FCS and with `rx_er`, stop reading until frames are dropped, and count every status pulse. The planted bugs are:
+
+- a receive FIFO that does not drop frames when full, so frames lose bytes when nobody reads
+- a transmit FIFO in normal mode, so a frame fed slowly runs dry on the wire
+- `rx_error_bad_frame` and `rx_error_bad_fcs` swapped on their way across
+- receive pulses crossed as plain levels instead of toggles, so they are counted twice or not at all
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module eth_mac_1g_fifo #(
+    parameter ENABLE_PADDING = 1,
+    parameter MIN_FRAME_LENGTH = 64,
+    parameter TX_FIFO_DEPTH = 4096,
+    parameter TX_FRAME_FIFO = 1,
+    parameter TX_DROP_OVERSIZE_FRAME = TX_FRAME_FIFO,
+    parameter TX_DROP_WHEN_FULL = 0,
+    parameter RX_FIFO_DEPTH = 4096,
+    parameter RX_FRAME_FIFO = 1,
+    parameter RX_DROP_OVERSIZE_FRAME = RX_FRAME_FIFO,
+    parameter RX_DROP_WHEN_FULL = RX_DROP_OVERSIZE_FRAME
+) (
+    input  wire       rx_clk,
+    input  wire       rx_rst,
+    input  wire       tx_clk,
+    input  wire       tx_rst,
+    input  wire       logic_clk,
+    input  wire       logic_rst,
+
+    input  wire [7:0] tx_axis_tdata,
+    input  wire       tx_axis_tvalid,
+    output wire       tx_axis_tready,
+    input  wire       tx_axis_tlast,
+    input  wire       tx_axis_tuser,
+
+    output wire [7:0] rx_axis_tdata,
+    output wire       rx_axis_tvalid,
+    input  wire       rx_axis_tready,
+    output wire       rx_axis_tlast,
+    output wire       rx_axis_tuser,
+
+    input  wire [7:0] gmii_rxd,
+    input  wire       gmii_rx_dv,
+    input  wire       gmii_rx_er,
+    output wire [7:0] gmii_txd,
+    output wire       gmii_tx_en,
+    output wire       gmii_tx_er,
+
+    output wire       tx_error_underflow,
+    output wire       tx_fifo_overflow,
+    output wire       tx_fifo_bad_frame,
+    output wire       tx_fifo_good_frame,
+    output wire       rx_error_bad_frame,
+    output wire       rx_error_bad_fcs,
+    output wire       rx_fifo_overflow,
+    output wire       rx_fifo_bad_frame,
+    output wire       rx_fifo_good_frame,
+
+    input  wire [7:0] cfg_ifg,
+    input  wire       cfg_tx_enable,
+    input  wire       cfg_rx_enable
+);
+
+wire [7:0] tx_fifo_axis_tdata;
+wire       tx_fifo_axis_tvalid;
+wire       tx_fifo_axis_tready;
+wire       tx_fifo_axis_tlast;
+wire       tx_fifo_axis_tuser;
+
+wire [7:0] rx_fifo_axis_tdata;
+wire       rx_fifo_axis_tvalid;
+wire       rx_fifo_axis_tlast;
+wire       rx_fifo_axis_tuser;
+
+wire       tx_error_underflow_int;
+wire       rx_error_bad_frame_int;
+wire       rx_error_bad_fcs_int;
+wire       rx_fifo_overflow_int;
+wire       rx_fifo_bad_frame_int;
+wire       rx_fifo_good_frame_int;
+
+// status pulses from tx_clk to logic_clk: each pulse flips a bit, the bit crosses, and the
+// flip shows as the difference between the last two stages
+reg [0:0] tx_sync_reg_1 = 1'b0;
+reg [0:0] tx_sync_reg_2 = 1'b0;
+reg [0:0] tx_sync_reg_3 = 1'b0;
+reg [0:0] tx_sync_reg_4 = 1'b0;
+
+assign tx_error_underflow = tx_sync_reg_3[0] ^ tx_sync_reg_4[0];
+
+always @(posedge tx_clk or posedge tx_rst) begin
+    if (tx_rst) begin
+        tx_sync_reg_1 <= 1'b0;
+    end else begin
+        tx_sync_reg_1 <= tx_sync_reg_1 ^ {tx_error_underflow_int};
+    end
+end
+
+always @(posedge logic_clk or posedge logic_rst) begin
+    if (logic_rst) begin
+        tx_sync_reg_2 <= 1'b0;
+        tx_sync_reg_3 <= 1'b0;
+        tx_sync_reg_4 <= 1'b0;
+    end else begin
+        tx_sync_reg_2 <= tx_sync_reg_1;
+        tx_sync_reg_3 <= tx_sync_reg_2;
+        tx_sync_reg_4 <= tx_sync_reg_3;
+    end
+end
+
+// Your code here: rx_sync_reg_1 to rx_sync_reg_4, which carry the receiver's two flags and
+// the receive FIFO's three pulses to logic_clk as tx_sync_reg_* does above, and the parameters
+// of the two FIFOs below.
+
+eth_mac_1g #(
+    .ENABLE_PADDING(ENABLE_PADDING),
+    .MIN_FRAME_LENGTH(MIN_FRAME_LENGTH)
+)
+eth_mac_1g_inst (
+    .tx_clk(tx_clk),
+    .tx_rst(tx_rst),
+    .rx_clk(rx_clk),
+    .rx_rst(rx_rst),
+    .tx_axis_tdata(tx_fifo_axis_tdata),
+    .tx_axis_tvalid(tx_fifo_axis_tvalid),
+    .tx_axis_tready(tx_fifo_axis_tready),
+    .tx_axis_tlast(tx_fifo_axis_tlast),
+    .tx_axis_tuser(tx_fifo_axis_tuser),
+    .rx_axis_tdata(rx_fifo_axis_tdata),
+    .rx_axis_tvalid(rx_fifo_axis_tvalid),
+    .rx_axis_tlast(rx_fifo_axis_tlast),
+    .rx_axis_tuser(rx_fifo_axis_tuser),
+    .gmii_rxd(gmii_rxd),
+    .gmii_rx_dv(gmii_rx_dv),
+    .gmii_rx_er(gmii_rx_er),
+    .gmii_txd(gmii_txd),
+    .gmii_tx_en(gmii_tx_en),
+    .gmii_tx_er(gmii_tx_er),
+    .tx_start_packet(),
+    .tx_error_underflow(tx_error_underflow_int),
+    .rx_start_packet(),
+    .rx_error_bad_frame(rx_error_bad_frame_int),
+    .rx_error_bad_fcs(rx_error_bad_fcs_int),
+    .cfg_ifg(cfg_ifg),
+    .cfg_tx_enable(cfg_tx_enable),
+    .cfg_rx_enable(cfg_rx_enable)
+);
+
+axis_async_fifo tx_fifo (
+    .s_clk(logic_clk),
+    .s_rst(logic_rst),
+    .s_axis_tdata(tx_axis_tdata),
+    .s_axis_tvalid(tx_axis_tvalid),
+    .s_axis_tready(tx_axis_tready),
+    .s_axis_tlast(tx_axis_tlast),
+    .s_axis_tuser(tx_axis_tuser),
+    .m_clk(tx_clk),
+    .m_rst(tx_rst),
+    .m_axis_tdata(tx_fifo_axis_tdata),
+    .m_axis_tvalid(tx_fifo_axis_tvalid),
+    .m_axis_tready(tx_fifo_axis_tready),
+    .m_axis_tlast(tx_fifo_axis_tlast),
+    .m_axis_tuser(tx_fifo_axis_tuser),
+    .s_status_overflow(tx_fifo_overflow),
+    .s_status_bad_frame(tx_fifo_bad_frame),
+    .s_status_good_frame(tx_fifo_good_frame)
+);
+
+axis_async_fifo rx_fifo (
+    .s_clk(rx_clk),
+    .s_rst(rx_rst),
+    .s_axis_tdata(rx_fifo_axis_tdata),
+    .s_axis_tvalid(rx_fifo_axis_tvalid),
+    .s_axis_tready(),
+    .s_axis_tlast(rx_fifo_axis_tlast),
+    .s_axis_tuser(rx_fifo_axis_tuser),
+    .m_clk(logic_clk),
+    .m_rst(logic_rst),
+    .m_axis_tdata(rx_axis_tdata),
+    .m_axis_tvalid(rx_axis_tvalid),
+    .m_axis_tready(rx_axis_tready),
+    .m_axis_tlast(rx_axis_tlast),
+    .m_axis_tuser(rx_axis_tuser),
+    .s_status_overflow(rx_fifo_overflow_int),
+    .s_status_bad_frame(rx_fifo_bad_frame_int),
+    .s_status_good_frame(rx_fifo_good_frame_int)
+);
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module eth_mac_1g_fifo #(
+    parameter ENABLE_PADDING = 1,
+    parameter MIN_FRAME_LENGTH = 64,
+    parameter TX_FIFO_DEPTH = 4096,
+    parameter TX_FRAME_FIFO = 1,
+    parameter TX_DROP_OVERSIZE_FRAME = TX_FRAME_FIFO,
+    parameter TX_DROP_WHEN_FULL = 0,
+    parameter RX_FIFO_DEPTH = 4096,
+    parameter RX_FRAME_FIFO = 1,
+    parameter RX_DROP_OVERSIZE_FRAME = RX_FRAME_FIFO,
+    parameter RX_DROP_WHEN_FULL = RX_DROP_OVERSIZE_FRAME
+) (
+    input  wire       rx_clk,
+    input  wire       rx_rst,
+    input  wire       tx_clk,
+    input  wire       tx_rst,
+    input  wire       logic_clk,
+    input  wire       logic_rst,
+
+    input  wire [7:0] tx_axis_tdata,
+    input  wire       tx_axis_tvalid,
+    output wire       tx_axis_tready,
+    input  wire       tx_axis_tlast,
+    input  wire       tx_axis_tuser,
+
+    output wire [7:0] rx_axis_tdata,
+    output wire       rx_axis_tvalid,
+    input  wire       rx_axis_tready,
+    output wire       rx_axis_tlast,
+    output wire       rx_axis_tuser,
+
+    input  wire [7:0] gmii_rxd,
+    input  wire       gmii_rx_dv,
+    input  wire       gmii_rx_er,
+    output wire [7:0] gmii_txd,
+    output wire       gmii_tx_en,
+    output wire       gmii_tx_er,
+
+    output wire       tx_error_underflow,
+    output wire       tx_fifo_overflow,
+    output wire       tx_fifo_bad_frame,
+    output wire       tx_fifo_good_frame,
+    output wire       rx_error_bad_frame,
+    output wire       rx_error_bad_fcs,
+    output wire       rx_fifo_overflow,
+    output wire       rx_fifo_bad_frame,
+    output wire       rx_fifo_good_frame,
+
+    input  wire [7:0] cfg_ifg,
+    input  wire       cfg_tx_enable,
+    input  wire       cfg_rx_enable
+);
+
+wire [7:0] tx_fifo_axis_tdata;
+wire       tx_fifo_axis_tvalid;
+wire       tx_fifo_axis_tready;
+wire       tx_fifo_axis_tlast;
+wire       tx_fifo_axis_tuser;
+
+wire [7:0] rx_fifo_axis_tdata;
+wire       rx_fifo_axis_tvalid;
+wire       rx_fifo_axis_tlast;
+wire       rx_fifo_axis_tuser;
+
+wire       tx_error_underflow_int;
+wire       rx_error_bad_frame_int;
+wire       rx_error_bad_fcs_int;
+wire       rx_fifo_overflow_int;
+wire       rx_fifo_bad_frame_int;
+wire       rx_fifo_good_frame_int;
+
+// status pulses from tx_clk to logic_clk: each pulse flips a bit, the bit crosses, and the
+// flip shows as the difference between the last two stages
+reg [0:0] tx_sync_reg_1 = 1'b0;
+reg [0:0] tx_sync_reg_2 = 1'b0;
+reg [0:0] tx_sync_reg_3 = 1'b0;
+reg [0:0] tx_sync_reg_4 = 1'b0;
+
+assign tx_error_underflow = tx_sync_reg_3[0] ^ tx_sync_reg_4[0];
+
+always @(posedge tx_clk or posedge tx_rst) begin
+    if (tx_rst) begin
+        tx_sync_reg_1 <= 1'b0;
+    end else begin
+        tx_sync_reg_1 <= tx_sync_reg_1 ^ {tx_error_underflow_int};
+    end
+end
+
+always @(posedge logic_clk or posedge logic_rst) begin
+    if (logic_rst) begin
+        tx_sync_reg_2 <= 1'b0;
+        tx_sync_reg_3 <= 1'b0;
+        tx_sync_reg_4 <= 1'b0;
+    end else begin
+        tx_sync_reg_2 <= tx_sync_reg_1;
+        tx_sync_reg_3 <= tx_sync_reg_2;
+        tx_sync_reg_4 <= tx_sync_reg_3;
+    end
+end
+
+// the same from rx_clk: the receiver's two flags and the receive FIFO's three
+reg [4:0] rx_sync_reg_1 = 5'd0;
+reg [4:0] rx_sync_reg_2 = 5'd0;
+reg [4:0] rx_sync_reg_3 = 5'd0;
+reg [4:0] rx_sync_reg_4 = 5'd0;
+
+assign rx_error_bad_frame = rx_sync_reg_3[0] ^ rx_sync_reg_4[0];
+assign rx_error_bad_fcs = rx_sync_reg_3[1] ^ rx_sync_reg_4[1];
+assign rx_fifo_overflow = rx_sync_reg_3[2] ^ rx_sync_reg_4[2];
+assign rx_fifo_bad_frame = rx_sync_reg_3[3] ^ rx_sync_reg_4[3];
+assign rx_fifo_good_frame = rx_sync_reg_3[4] ^ rx_sync_reg_4[4];
+
+always @(posedge rx_clk or posedge rx_rst) begin
+    if (rx_rst) begin
+        rx_sync_reg_1 <= 5'd0;
+    end else begin
+        rx_sync_reg_1 <= rx_sync_reg_1 ^ {rx_fifo_good_frame_int, rx_fifo_bad_frame_int, rx_fifo_overflow_int,
+                                          rx_error_bad_fcs_int, rx_error_bad_frame_int};
+    end
+end
+
+always @(posedge logic_clk or posedge logic_rst) begin
+    if (logic_rst) begin
+        rx_sync_reg_2 <= 5'd0;
+        rx_sync_reg_3 <= 5'd0;
+        rx_sync_reg_4 <= 5'd0;
+    end else begin
+        rx_sync_reg_2 <= rx_sync_reg_1;
+        rx_sync_reg_3 <= rx_sync_reg_2;
+        rx_sync_reg_4 <= rx_sync_reg_3;
+    end
+end
+
+eth_mac_1g #(
+    .ENABLE_PADDING(ENABLE_PADDING),
+    .MIN_FRAME_LENGTH(MIN_FRAME_LENGTH)
+)
+eth_mac_1g_inst (
+    .tx_clk(tx_clk),
+    .tx_rst(tx_rst),
+    .rx_clk(rx_clk),
+    .rx_rst(rx_rst),
+    .tx_axis_tdata(tx_fifo_axis_tdata),
+    .tx_axis_tvalid(tx_fifo_axis_tvalid),
+    .tx_axis_tready(tx_fifo_axis_tready),
+    .tx_axis_tlast(tx_fifo_axis_tlast),
+    .tx_axis_tuser(tx_fifo_axis_tuser),
+    .rx_axis_tdata(rx_fifo_axis_tdata),
+    .rx_axis_tvalid(rx_fifo_axis_tvalid),
+    .rx_axis_tlast(rx_fifo_axis_tlast),
+    .rx_axis_tuser(rx_fifo_axis_tuser),
+    .gmii_rxd(gmii_rxd),
+    .gmii_rx_dv(gmii_rx_dv),
+    .gmii_rx_er(gmii_rx_er),
+    .gmii_txd(gmii_txd),
+    .gmii_tx_en(gmii_tx_en),
+    .gmii_tx_er(gmii_tx_er),
+    .tx_start_packet(),
+    .tx_error_underflow(tx_error_underflow_int),
+    .rx_start_packet(),
+    .rx_error_bad_frame(rx_error_bad_frame_int),
+    .rx_error_bad_fcs(rx_error_bad_fcs_int),
+    .cfg_ifg(cfg_ifg),
+    .cfg_tx_enable(cfg_tx_enable),
+    .cfg_rx_enable(cfg_rx_enable)
+);
+
+axis_async_fifo #(
+    .DEPTH(TX_FIFO_DEPTH),
+    .FRAME_FIFO(TX_FRAME_FIFO),
+    .DROP_OVERSIZE_FRAME(TX_DROP_OVERSIZE_FRAME),
+    .DROP_WHEN_FULL(TX_DROP_WHEN_FULL)
+)
+tx_fifo (
+    .s_clk(logic_clk),
+    .s_rst(logic_rst),
+    .s_axis_tdata(tx_axis_tdata),
+    .s_axis_tvalid(tx_axis_tvalid),
+    .s_axis_tready(tx_axis_tready),
+    .s_axis_tlast(tx_axis_tlast),
+    .s_axis_tuser(tx_axis_tuser),
+    .m_clk(tx_clk),
+    .m_rst(tx_rst),
+    .m_axis_tdata(tx_fifo_axis_tdata),
+    .m_axis_tvalid(tx_fifo_axis_tvalid),
+    .m_axis_tready(tx_fifo_axis_tready),
+    .m_axis_tlast(tx_fifo_axis_tlast),
+    .m_axis_tuser(tx_fifo_axis_tuser),
+    .s_status_overflow(tx_fifo_overflow),
+    .s_status_bad_frame(tx_fifo_bad_frame),
+    .s_status_good_frame(tx_fifo_good_frame)
+);
+
+axis_async_fifo #(
+    .DEPTH(RX_FIFO_DEPTH),
+    .FRAME_FIFO(RX_FRAME_FIFO),
+    .DROP_OVERSIZE_FRAME(RX_DROP_OVERSIZE_FRAME),
+    .DROP_WHEN_FULL(RX_DROP_WHEN_FULL)
+)
+rx_fifo (
+    .s_clk(rx_clk),
+    .s_rst(rx_rst),
+    .s_axis_tdata(rx_fifo_axis_tdata),
+    .s_axis_tvalid(rx_fifo_axis_tvalid),
+    .s_axis_tready(),
+    .s_axis_tlast(rx_fifo_axis_tlast),
+    .s_axis_tuser(rx_fifo_axis_tuser),
+    .m_clk(logic_clk),
+    .m_rst(logic_rst),
+    .m_axis_tdata(rx_axis_tdata),
+    .m_axis_tvalid(rx_axis_tvalid),
+    .m_axis_tready(rx_axis_tready),
+    .m_axis_tlast(rx_axis_tlast),
+    .m_axis_tuser(rx_axis_tuser),
+    .s_status_overflow(rx_fifo_overflow_int),
+    .s_status_bad_frame(rx_fifo_bad_frame_int),
+    .s_status_good_frame(rx_fifo_good_frame_int)
+);
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg rx_clk = 1'b0;
+reg tx_clk = 1'b0;
+reg logic_clk = 1'b0;
+reg rst = 1'b1;
+always #4   rx_clk = ~rx_clk;       // 8 ns
+always #4.2 tx_clk = ~tx_clk;       // 8.4 ns
+always #5   logic_clk = ~logic_clk; // 10 ns: slower than rx_clk, so a pulse crossed as a level is missed
+
+reg  [7:0] tx_axis_tdata = 8'd0;
+reg        tx_axis_tvalid = 1'b0, tx_axis_tlast = 1'b0, tx_axis_tuser = 1'b0;
+wire       tx_axis_tready;
+wire [7:0] rx_axis_tdata;
+wire       rx_axis_tvalid, rx_axis_tlast, rx_axis_tuser;
+reg        rx_axis_tready = 1'b1;
+reg  [7:0] gmii_rxd = 8'd0;
+reg        gmii_rx_dv = 1'b0, gmii_rx_er = 1'b0;
+wire [7:0] gmii_txd;
+wire       gmii_tx_en, gmii_tx_er;
+wire       tx_error_underflow, tx_fifo_overflow, tx_fifo_bad_frame, tx_fifo_good_frame;
+wire       rx_error_bad_frame, rx_error_bad_fcs, rx_fifo_overflow, rx_fifo_bad_frame, rx_fifo_good_frame;
+
+eth_mac_1g_fifo #(.TX_FIFO_DEPTH(64), .RX_FIFO_DEPTH(64)) dut (
+    .rx_clk(rx_clk), .rx_rst(rst), .tx_clk(tx_clk), .tx_rst(rst), .logic_clk(logic_clk), .logic_rst(rst),
+    .tx_axis_tdata(tx_axis_tdata), .tx_axis_tvalid(tx_axis_tvalid), .tx_axis_tready(tx_axis_tready),
+    .tx_axis_tlast(tx_axis_tlast), .tx_axis_tuser(tx_axis_tuser),
+    .rx_axis_tdata(rx_axis_tdata), .rx_axis_tvalid(rx_axis_tvalid), .rx_axis_tready(rx_axis_tready),
+    .rx_axis_tlast(rx_axis_tlast), .rx_axis_tuser(rx_axis_tuser),
+    .gmii_rxd(gmii_rxd), .gmii_rx_dv(gmii_rx_dv), .gmii_rx_er(gmii_rx_er),
+    .gmii_txd(gmii_txd), .gmii_tx_en(gmii_tx_en), .gmii_tx_er(gmii_tx_er),
+    .tx_error_underflow(tx_error_underflow), .tx_fifo_overflow(tx_fifo_overflow),
+    .tx_fifo_bad_frame(tx_fifo_bad_frame), .tx_fifo_good_frame(tx_fifo_good_frame),
+    .rx_error_bad_frame(rx_error_bad_frame), .rx_error_bad_fcs(rx_error_bad_fcs),
+    .rx_fifo_overflow(rx_fifo_overflow), .rx_fifo_bad_frame(rx_fifo_bad_frame), .rx_fifo_good_frame(rx_fifo_good_frame),
+    .cfg_ifg(8'd12), .cfg_tx_enable(1'b1), .cfg_rx_enable(1'b1)
+);
+
+integer errors = 0;
+integer i, len;
+reg [7:0] frame [0:127];
+
+// the running frame: 02 00 00 00 00 02  02 00 00 00 00 01  88 B5  48 69, then 44 zeros
+reg [127:0] running = 128'h02000000000202000000000188B54869;
+
+function [31:0] crc_byte;
+    input [31:0] crc;
+    input [7:0]  b;
+    integer j;
+    begin
+        crc_byte = crc ^ b;
+        for (j = 0; j < 8; j = j + 1)
+            crc_byte = crc_byte[0] ? (crc_byte >> 1) ^ 32'hEDB88320 : crc_byte >> 1;
+    end
+endfunction
+
+// every status pulse, counted on logic_clk
+integer n_under = 0, n_tx_bad = 0, n_tx_good = 0, n_bad_frame = 0, n_bad_fcs = 0;
+integer n_rx_over = 0, n_rx_bad = 0, n_rx_good = 0;
+always @(posedge logic_clk) begin
+    if (tx_error_underflow) n_under = n_under + 1;
+    if (tx_fifo_bad_frame) n_tx_bad = n_tx_bad + 1;
+    if (tx_fifo_good_frame) n_tx_good = n_tx_good + 1;
+    if (rx_error_bad_frame) n_bad_frame = n_bad_frame + 1;
+    if (rx_error_bad_fcs) n_bad_fcs = n_bad_fcs + 1;
+    if (rx_fifo_overflow) n_rx_over = n_rx_over + 1;
+    if (rx_fifo_bad_frame) n_rx_bad = n_rx_bad + 1;
+    if (rx_fifo_good_frame) n_rx_good = n_rx_good + 1;
+end
+
+// ---- sending: frame[0..len-1] on logic_clk, one byte every `gap`+1 cycles
+task send_tx;
+    input bad;
+    input integer gap;
+    integer k;
+    begin
+        k = 0;
+        while (k < len) begin
+            tx_axis_tdata = frame[k];
+            tx_axis_tvalid = 1'b1;
+            tx_axis_tlast = (k == len - 1);
+            tx_axis_tuser = bad && (k == len - 1);
+            @(posedge logic_clk);
+            if (tx_axis_tready) begin
+                k = k + 1;
+                if (gap > 0) begin
+                    @(negedge logic_clk);
+                    tx_axis_tvalid = 1'b0;
+                    repeat (gap - 1) @(negedge logic_clk);
+                end
+            end
+            @(negedge logic_clk);
+        end
+        tx_axis_tvalid = 1'b0;
+        tx_axis_tlast = 1'b0;
+        tx_axis_tuser = 1'b0;
+    end
+endtask
+
+// the sending wire: the running frame must appear as preamble, SFD, 60 bytes and its FCS
+reg [7:0] got [0:255];
+integer   n_wire = 0, wire_frames = 0, wire_bad = 0;
+reg       en_last = 1'b0;
+task check_wire;
+    integer k;
+    reg [31:0] crc;
+    reg [7:0]  want;
+    begin
+        crc = 32'hFFFFFFFF;
+        if (n_wire != 72) wire_bad = 1;
+        for (k = 0; k < 60; k = k + 1) begin
+            want = (k < 16) ? running >> (120 - 8 * k) : 8'h00;
+            crc = crc_byte(crc, want);
+            if (8 + k < n_wire && got[8 + k] !== want) wire_bad = 1;
+        end
+        crc = ~crc;
+        for (k = 0; k < 4 && 68 + k < n_wire; k = k + 1)
+            if (got[68 + k] !== crc[8*k +: 8]) wire_bad = 1;
+    end
+endtask
+always @(posedge tx_clk) begin
+    if (gmii_tx_en) begin
+        if (n_wire < 256) got[n_wire] = gmii_txd;
+        n_wire = n_wire + 1;
+        if (gmii_tx_er) wire_bad = 1;
+    end else if (en_last) begin
+        check_wire;
+        wire_frames = wire_frames + 1;
+        n_wire = 0;
+    end
+    en_last = gmii_tx_en;
+end
+
+// ---- receiving: frame[0..len-1] and its FCS on rx_clk; kind 0 good, 1 bad FCS, 2 rx_er
+reg [7:0] want [0:1023];
+reg       want_last [0:1023];
+integer   n_want = 0, n_out = 0;
+task send_rx;
+    input integer kind;
+    input survives;
+    integer k;
+    reg [31:0] crc;
+    begin
+        crc = 32'hFFFFFFFF;
+        for (k = 0; k < len; k = k + 1) crc = crc_byte(crc, frame[k]);
+        crc = ~crc;
+        for (k = 0; k < len && survives; k = k + 1) begin
+            want[n_want] = frame[k];
+            want_last[n_want] = (k == len - 1);
+            n_want = n_want + 1;
+        end
+        @(negedge rx_clk);
+        gmii_rx_dv = 1'b1;
+        for (k = 0; k < 8; k = k + 1) begin
+            gmii_rxd = (k < 7) ? 8'h55 : 8'hD5;
+            @(negedge rx_clk);
+        end
+        for (k = 0; k < len + 4; k = k + 1) begin
+            gmii_rxd = (k < len) ? frame[k] : crc >> (8 * (k - len));
+            if (kind == 1 && k == 20) gmii_rxd = gmii_rxd ^ 8'h01;
+            gmii_rx_er = (kind == 2 && k == 5);
+            @(negedge rx_clk);
+        end
+        gmii_rx_dv = 1'b0;
+        gmii_rx_er = 1'b0;
+        repeat (60) @(negedge rx_clk);          // every crossing has finished
+    end
+endtask
+
+// the logic side of the receive path: only whole good frames come out
+always @(posedge logic_clk) begin
+    if (rx_axis_tvalid && rx_axis_tready) begin
+        if (n_out >= n_want || rx_axis_tdata !== want[n_out] || rx_axis_tlast !== want_last[n_out] || rx_axis_tuser) begin
+            $display("t=%0d ns: received byte %0d is %h (last %b user %b)", $time, n_out, rx_axis_tdata,
+                     rx_axis_tlast, rx_axis_tuser);
+            errors = errors + 1;
+        end
+        n_out = n_out + 1;
+    end
+end
+
+task expect_count;
+    input [8*24-1:0] what;
+    input integer got_n;
+    input integer want_n;
+    begin
+        if (got_n !== want_n) begin
+            $display("%0s: %0d pulses, expected %0d", what, got_n, want_n);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (10) @(negedge logic_clk);
+    rst = 1'b0;
+    repeat (10) @(negedge logic_clk);
+
+    // Story 1: the running frame fed slowly, a byte every four logic_clk cycles. In frame mode
+    // the transmitter waits for all of it and sends it whole; without, it runs dry.
+    len = 60;
+    for (i = 0; i < 60; i = i + 1) frame[i] = (i < 16) ? running >> (120 - 8 * i) : 8'h00;
+    send_tx(0, 3);
+    // Story 2: a frame with tuser on its last byte: the transmit FIFO drops it.
+    len = 20;
+    for (i = 0; i < len; i = i + 1) frame[i] = 8'h30 + i;
+    send_tx(1, 0);
+    repeat (100) @(negedge logic_clk);
+    if (wire_frames !== 1 || wire_bad) begin
+        $display("t=%0d ns: %0d frames on the wire (expected 1), bad %0d", $time, wire_frames, wire_bad);
+        errors = errors + 1;
+    end
+
+    // Story 3: the running frame arrives and is delivered.
+    len = 60;
+    for (i = 0; i < 60; i = i + 1) frame[i] = (i < 16) ? running >> (120 - 8 * i) : 8'h00;
+    send_rx(0, 1);
+    // Story 4: a bad FCS: dropped, with both receiver flags. Story 5: rx_er on byte 5:
+    // dropped, with error_bad_frame only.
+    send_rx(1, 0);
+    send_rx(2, 0);
+
+    // Story 6: nobody reads. Three running frames arrive; the first fits in 64 bytes, the
+    // other two cannot and are dropped whole. Then reading resumes, and a frame of 20 arrives.
+    rx_axis_tready = 1'b0;
+    send_rx(0, 1);
+    send_rx(0, 0);
+    send_rx(0, 0);
+    rx_axis_tready = 1'b1;
+    repeat (100) @(negedge logic_clk);
+    len = 20;
+    for (i = 0; i < len; i = i + 1) frame[i] = 8'h70 + i;
+    send_rx(0, 1);
+    repeat (100) @(negedge logic_clk);
+
+    if (n_out !== n_want) begin
+        $display("t=%0d ns: %0d bytes delivered, expected %0d", $time, n_out, n_want);
+        errors = errors + 1;
+    end
+    expect_count("tx_error_underflow", n_under, 0);
+    expect_count("tx_fifo_good_frame", n_tx_good, 1);
+    expect_count("tx_fifo_bad_frame", n_tx_bad, 1);
+    expect_count("rx_error_bad_frame", n_bad_frame, 2);
+    expect_count("rx_error_bad_fcs", n_bad_fcs, 1);
+    expect_count("rx_fifo_good_frame", n_rx_good, 3);
+    expect_count("rx_fifo_bad_frame", n_rx_bad, 2);
+    expect_count("rx_fifo_overflow", n_rx_over, 2);
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The instances were given; the decisions were the FIFOs' parameters and the crossing of pulses. The transmit FIFO is in frame mode so that the transmitter never starts a frame it cannot finish, and it may make its writer wait. The receive FIFO drops bad frames, drops whole frames when full, and leaves `s_axis_tready` unconnected. Each status pulse flips a bit on its own clock; the bit crosses through two registers on `logic_clk`, and a third shows the change.
+
+The model testbench drives the receiving wire on `rx_clk` (8 ns), watches the sending wire on `tx_clk` (8.4 ns), and runs the streams and the pulse counters on `logic_clk` (10 ns).
+
+- **A frame fed one byte every four cycles** catches the transmit FIFO in normal mode: the transmitter starts at the first byte, runs dry, and the frame on the wire is cut, with `tx_er` and an underflow.
+- **Three full-size frames while nobody reads** catch the receive FIFO that waits: bytes vanish, nothing is counted as an overflow, and the frame that arrives afterwards comes out joined to a leftover.
+- **A frame with `rx_er`** catches the swapped flags: only `error_bad_frame` may pulse, and a bad FCS cannot show the difference because it raises both.
+- **Exact pulse counts with `logic_clk` slower than `rx_clk`** catch the pulses crossed as levels: an 8 ns pulse falls between 10 ns edges and is lost, or is caught and seen as two changes.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg go = 1'b0;
+integer errors = 0;
+integer t;
+
+// small FIFOs with logic_clk slower than rx_clk; default FIFOs with logic_clk faster
+tb_mf_side #(.TXD(64),   .RXD(64),   .LOGIC_HALF(5.0), .TX_HALF(4.2), .BIG(60),   .FIT(1), .SEED(21)) side_s (.go(go));
+tb_mf_side #(.TXD(4096), .RXD(4096), .LOGIC_HALF(3.2), .TX_HALF(3.9), .BIG(1500), .FIT(2), .SEED(22)) side_b (.go(go));
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    #10 go = 1'b1;
+    wait (side_s.dir_done && side_b.dir_done);
+    $dumpoff;
+    t = 0;
+    while (!(side_s.done && side_b.done) && t < 200000) begin
+        #10;
+        t = t + 1;
+    end
+    if (!(side_s.done && side_b.done)) begin
+        $display("t=%0d ns: the run did not finish", $time);
+        errors = errors + 1;
+    end
+    errors = errors + side_s.errors + side_b.errors;
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+// One eth_mac_1g_fifo on three clocks of its own: its receiving wire driven on rx_clk, its
+// sending wire watched on tx_clk, its streams on logic_clk, and every status pulse counted.
+module tb_mf_side #(
+    parameter TXD = 64,
+    parameter RXD = 64,
+    parameter LOGIC_HALF = 5.0,
+    parameter TX_HALF = 4.2,
+    parameter BIG = 60,         // frame length that fills the receive FIFO
+    parameter FIT = 1,          // how many of them fit with nobody reading
+    parameter SEED = 1
+) (
+    input wire go
+);
+
+reg rx_clk = 1'b0, tx_clk = 1'b0, logic_clk = 1'b0, rst = 1'b1;
+always #4 rx_clk = ~rx_clk;
+always #(TX_HALF) tx_clk = ~tx_clk;
+always #(LOGIC_HALF) logic_clk = ~logic_clk;
+
+reg  [7:0] tx_axis_tdata = 8'd0;
+reg        tx_axis_tvalid = 1'b0, tx_axis_tlast = 1'b0, tx_axis_tuser = 1'b0;
+wire       tx_axis_tready;
+wire [7:0] rx_axis_tdata;
+wire       rx_axis_tvalid, rx_axis_tlast, rx_axis_tuser;
+reg        rx_axis_tready = 1'b1;
+reg  [7:0] gmii_rxd = 8'd0;
+reg        gmii_rx_dv = 1'b0, gmii_rx_er = 1'b0;
+wire [7:0] gmii_txd;
+wire       gmii_tx_en, gmii_tx_er;
+wire       tx_error_underflow, tx_fifo_overflow, tx_fifo_bad_frame, tx_fifo_good_frame;
+wire       rx_error_bad_frame, rx_error_bad_fcs, rx_fifo_overflow, rx_fifo_bad_frame, rx_fifo_good_frame;
+
+eth_mac_1g_fifo #(.TX_FIFO_DEPTH(TXD), .RX_FIFO_DEPTH(RXD)) dut (
+    .rx_clk(rx_clk), .rx_rst(rst), .tx_clk(tx_clk), .tx_rst(rst), .logic_clk(logic_clk), .logic_rst(rst),
+    .tx_axis_tdata(tx_axis_tdata), .tx_axis_tvalid(tx_axis_tvalid), .tx_axis_tready(tx_axis_tready),
+    .tx_axis_tlast(tx_axis_tlast), .tx_axis_tuser(tx_axis_tuser),
+    .rx_axis_tdata(rx_axis_tdata), .rx_axis_tvalid(rx_axis_tvalid), .rx_axis_tready(rx_axis_tready),
+    .rx_axis_tlast(rx_axis_tlast), .rx_axis_tuser(rx_axis_tuser),
+    .gmii_rxd(gmii_rxd), .gmii_rx_dv(gmii_rx_dv), .gmii_rx_er(gmii_rx_er),
+    .gmii_txd(gmii_txd), .gmii_tx_en(gmii_tx_en), .gmii_tx_er(gmii_tx_er),
+    .tx_error_underflow(tx_error_underflow), .tx_fifo_overflow(tx_fifo_overflow),
+    .tx_fifo_bad_frame(tx_fifo_bad_frame), .tx_fifo_good_frame(tx_fifo_good_frame),
+    .rx_error_bad_frame(rx_error_bad_frame), .rx_error_bad_fcs(rx_error_bad_fcs),
+    .rx_fifo_overflow(rx_fifo_overflow), .rx_fifo_bad_frame(rx_fifo_bad_frame), .rx_fifo_good_frame(rx_fifo_good_frame),
+    .cfg_ifg(8'd12), .cfg_tx_enable(1'b1), .cfg_rx_enable(1'b1)
+);
+
+integer errors = 0;
+reg     stuck = 1'b0;     // a byte was never taken: the sender stops
+reg     dir_done = 1'b0;
+reg     done = 1'b0;
+integer seed_t = SEED, seed_r = SEED + 100, seed_s = SEED + 200;
+
+task automatic fail;
+    input [8*48-1:0] what;
+    begin
+        if (errors < 6) $display("t=%0d ns: [%m] %0s", $time, what);
+        errors = errors + 1;
+    end
+endtask
+
+function [31:0] crc_byte;
+    input [31:0] crc;
+    input [7:0] data;
+    integer j;
+    reg [31:0] c;
+    begin
+        c = crc ^ {24'd0, data};
+        for (j = 0; j < 8; j = j + 1) c = c[0] ? (c >> 1) ^ 32'hEDB88320 : (c >> 1);
+        crc_byte = c;
+    end
+endfunction
+
+// every status pulse, counted on logic_clk
+integer n_under = 0, n_tx_over = 0, n_tx_bad = 0, n_tx_good = 0, n_bad_frame = 0, n_bad_fcs = 0;
+integer n_rx_over = 0, n_rx_bad = 0, n_rx_good = 0;
+always @(posedge logic_clk) begin
+    if (!rst) begin
+        if (tx_error_underflow) n_under = n_under + 1;
+        if (tx_fifo_overflow) n_tx_over = n_tx_over + 1;
+        if (tx_fifo_bad_frame) n_tx_bad = n_tx_bad + 1;
+        if (tx_fifo_good_frame) n_tx_good = n_tx_good + 1;
+        if (rx_error_bad_frame) n_bad_frame = n_bad_frame + 1;
+        if (rx_error_bad_fcs) n_bad_fcs = n_bad_fcs + 1;
+        if (rx_fifo_overflow) n_rx_over = n_rx_over + 1;
+        if (rx_fifo_bad_frame) n_rx_bad = n_rx_bad + 1;
+        if (rx_fifo_good_frame) n_rx_good = n_rx_good + 1;
+    end
+end
+
+// ======== sending: frames on logic_clk; every good one must reach the wire, in order
+// byte k of sending frame f is f*11+k; the frame's length is kept by number
+integer t_len [0:1023];
+reg     t_bad [0:1023];
+integer t_sent = 0, t_good = 0, t_badn = 0;
+task send_tx;
+    input integer len;
+    input bad;
+    input integer gap;
+    integer k, t;
+    begin
+        t_len[t_sent % 1024] = len;
+        t_bad[t_sent % 1024] = bad;
+        k = 0;
+        t = 0;
+        while (k < len && !stuck) begin
+            t = t + 1;
+            if (t > 20000) begin
+                fail("a byte to send was never taken");
+                stuck = 1'b1;
+            end
+            tx_axis_tdata = t_sent * 11 + k;
+            tx_axis_tvalid = 1'b1;
+            tx_axis_tlast = (k == len - 1);
+            tx_axis_tuser = bad && (k == len - 1);
+            @(posedge logic_clk);
+            if (tx_axis_tready) begin
+                k = k + 1;
+                if (gap > 0) begin
+                    @(negedge logic_clk);
+                    tx_axis_tvalid = 1'b0;
+                    repeat (gap - 1) @(negedge logic_clk);
+                end
+            end
+            @(negedge logic_clk);
+        end
+        tx_axis_tvalid = 1'b0;
+        tx_axis_tlast = 1'b0;
+        tx_axis_tuser = 1'b0;
+        if (bad) t_badn = t_badn + 1;
+        else t_good = t_good + 1;
+        t_sent = t_sent + 1;
+    end
+endtask
+
+// the sending wire: preamble, SFD, the next good frame padded to 60, its FCS; no tx_er
+reg [7:0] w_got [0:2047];
+integer   w_n = 0, w_frames = 0, w_next = 0;
+reg       w_en_d = 1'b0;
+task check_wire;
+    integer k, len, total;
+    reg [31:0] c;
+    reg [7:0] want;
+    reg bad;
+    begin
+        while (w_next < t_sent && t_bad[w_next % 1024]) w_next = w_next + 1;
+        len = t_len[w_next % 1024];
+        total = (len < 60) ? 60 : len;
+        bad = (w_n != 8 + total + 4);
+        for (k = 0; k < 7; k = k + 1) if (w_got[k] !== 8'h55) bad = 1'b1;
+        if (w_got[7] !== 8'hD5) bad = 1'b1;
+        c = 32'hFFFFFFFF;
+        for (k = 0; k < total; k = k + 1) begin
+            want = (k < len) ? (w_next * 11 + k) : 8'h00;
+            if (8 + k < w_n && w_got[8 + k] !== want) bad = 1'b1;
+            c = crc_byte(c, want);
+        end
+        c = ~c;
+        for (k = 0; k < 4; k = k + 1) if (8 + total + k < w_n && w_got[8 + total + k] !== c[8*k +: 8]) bad = 1'b1;
+        if (bad) fail("a frame on the sending wire is wrong");
+        w_next = w_next + 1;
+    end
+endtask
+always @(posedge tx_clk) begin
+    if (gmii_tx_en) begin
+        if (w_n < 2048) w_got[w_n] = gmii_txd;
+        w_n = w_n + 1;
+        if (gmii_tx_er) fail("gmii_tx_er on the sending wire");
+    end else if (w_en_d) begin
+        check_wire;
+        w_frames = w_frames + 1;
+        w_n = 0;
+    end
+    w_en_d = gmii_tx_en;
+end
+
+// ======== receiving: frames on rx_clk. Byte k of receiving frame f is f*13+k, with byte 0
+// replaced by f's low bits and byte 1 by its high bits for frames of two bytes or more.
+integer r_len [0:1023];
+integer r_kind [0:1023];     // 0 good, 1 bad FCS, 2 rx_er
+integer r_sent = 0, r_good = 0, r_fcs = 0, r_er = 0;
+reg [7:0] fb [0:1599];
+function [7:0] r_byte;
+    input integer f;
+    input integer k;
+    begin
+        r_byte = (k == 0) ? f[7:0] : (k == 1) ? f[15:8] : (f * 13 + k);
+    end
+endfunction
+task send_rx;
+    input integer len;
+    input integer kind;
+    integer k;
+    reg [31:0] c;
+    begin
+        r_len[r_sent % 1024] = len;
+        r_kind[r_sent % 1024] = kind;
+        c = 32'hFFFFFFFF;
+        for (k = 0; k < len; k = k + 1) begin
+            fb[k] = r_byte(r_sent, k);
+            c = crc_byte(c, fb[k]);
+        end
+        c = ~c;
+        for (k = 0; k < 4; k = k + 1) fb[len + k] = c[8*k +: 8];
+        if (kind == 1) fb[len - 1] = fb[len - 1] ^ 8'h20;
+        @(negedge rx_clk);
+        gmii_rx_dv = 1'b1;
+        for (k = 0; k < 8; k = k + 1) begin
+            gmii_rxd = (k < 7) ? 8'h55 : 8'hD5;
+            @(negedge rx_clk);
+        end
+        for (k = 0; k < len + 4; k = k + 1) begin
+            gmii_rxd = fb[k];
+            gmii_rx_er = (kind == 2 && k == len / 2);
+            @(negedge rx_clk);
+        end
+        gmii_rx_dv = 1'b0;
+        gmii_rx_er = 1'b0;
+        if (kind == 0) r_good = r_good + 1;
+        if (kind == 1) r_fcs = r_fcs + 1;
+        if (kind == 2) r_er = r_er + 1;
+        r_sent = r_sent + 1;
+    end
+endtask
+
+// the logic side: whole good frames, each one later than the last, each intact; in the
+// directed part, exactly the frames listed in must[]
+integer must [0:63];
+integer n_must = 0, n_dir_out = 0;
+reg     dir_phase = 1'b1;
+integer cur = -1, pos = 0, last_out = -1, out_frames = 0;
+reg [7:0] first_byte;
+integer f;
+always @(posedge logic_clk) begin
+    if (rx_axis_tvalid && rx_axis_tready) begin
+        if (pos == 0) first_byte = rx_axis_tdata;
+        if (pos == 1 || (pos == 0 && rx_axis_tlast)) begin
+            cur = -1;
+            for (f = last_out + 1; f < r_sent && cur < 0; f = f + 1)
+                if (f[7:0] == first_byte && (pos == 0 || f[15:8] == rx_axis_tdata) && r_kind[f % 1024] == 0 &&
+                    (pos == 1 || r_len[f % 1024] == 1)) cur = f;
+            if (cur < 0) fail("a frame came out that was not sent good, or out of order");
+            else if (dir_phase && (n_dir_out >= n_must || must[n_dir_out] != cur)) fail("the wrong frame came out");
+        end
+        if (pos >= 2 && cur >= 0 && rx_axis_tdata !== r_byte(cur, pos)) fail("a received byte is wrong");
+        if (rx_axis_tuser) fail("tuser on the logic side");
+        if (rx_axis_tlast) begin
+            if (cur >= 0 && pos != r_len[cur % 1024] - 1) fail("a received frame has the wrong length");
+            if (cur >= 0) last_out = cur;
+            out_frames = out_frames + 1;
+            if (dir_phase) n_dir_out = n_dir_out + 1;
+            pos = 0;
+        end else begin
+            pos = pos + 1;
+        end
+    end
+end
+
+task expect_count;
+    input integer got_n;
+    input integer want_n;
+    input [8*24-1:0] what;
+    begin
+        if (got_n !== want_n) begin
+            if (errors < 6) $display("t=%0d ns: [%m] %0s: %0d pulses, expected %0d", $time, what, got_n, want_n);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+integer n, k2;
+reg tx_finished = 1'b0, rx_finished = 1'b0;
+initial begin
+    wait (go);
+    repeat (10) @(negedge logic_clk);
+    rst = 1'b0;
+    repeat (10) @(negedge logic_clk);
+
+    fork
+        begin
+            // a frame fed slowly goes out whole; a frame with tuser never reaches the wire
+            send_tx(60, 0, 3);
+            send_tx(20, 1, 0);
+            send_tx(1, 0, 0);
+            repeat (200) @(negedge logic_clk);
+        end
+        begin
+            // good, bad FCS, rx_er; then nobody reads while BIG frames arrive, and only FIT survive
+            must[n_must] = r_sent; n_must = n_must + 1;
+            send_rx(60, 0);
+            repeat (60) @(negedge rx_clk);
+            send_rx(60, 1);
+            repeat (60) @(negedge rx_clk);
+            send_rx(60, 2);
+            repeat (60) @(negedge rx_clk);
+            rx_axis_tready = 1'b0;
+            for (k2 = 0; k2 < FIT + 2; k2 = k2 + 1) begin
+                if (k2 < FIT) begin
+                    must[n_must] = r_sent;
+                    n_must = n_must + 1;
+                end
+                send_rx(BIG, 0);
+                repeat (60) @(negedge rx_clk);
+            end
+            rx_axis_tready = 1'b1;
+            repeat (BIG * 3) @(negedge rx_clk);
+            must[n_must] = r_sent; n_must = n_must + 1;
+            send_rx(20, 0);
+            repeat (200) @(negedge rx_clk);
+        end
+    join
+    if (w_frames !== 2) fail("expected 2 frames on the sending wire");
+    if (n_dir_out !== n_must) fail("the directed frames did not all come out");
+    expect_count(n_under, 0, "tx_error_underflow");
+    expect_count(n_tx_good, 2, "tx_fifo_good_frame");
+    expect_count(n_tx_bad, 1, "tx_fifo_bad_frame");
+    expect_count(n_bad_frame, 2, "rx_error_bad_frame");
+    expect_count(n_bad_fcs, 1, "rx_error_bad_fcs");
+    expect_count(n_rx_good, FIT + 2, "rx_fifo_good_frame");
+    expect_count(n_rx_bad, 2, "rx_fifo_bad_frame");
+    expect_count(n_rx_over, 2, "rx_fifo_overflow");
+    dir_done = 1'b1;
+    dir_phase = 1'b0;
+
+    // random, both ways at once, with the logic side pausing now and then: every good frame
+    // sent reaches the wire; every frame received is accounted for by exactly one pulse
+    fork
+        begin
+            for (n = 0; n < 40; n = n + 1)
+                send_tx(1 + $unsigned($random(seed_t)) % ((TXD < 200) ? TXD : 200), ($unsigned($random(seed_t)) % 8 == 0),
+                        $unsigned($random(seed_t)) % 3);
+            tx_finished = 1'b1;
+        end
+        begin
+            for (n = 0; n < 40; n = n + 1) begin
+                k2 = $unsigned($random(seed_r)) % 6;
+                send_rx(2 + $unsigned($random(seed_r)) % ((RXD < 200) ? RXD - 2 : 200), (k2 < 4) ? 0 : k2 - 3);
+                repeat (1 + $unsigned($random(seed_r)) % 20) @(negedge rx_clk);
+            end
+            rx_finished = 1'b1;
+        end
+        begin
+            while (!(tx_finished && rx_finished)) begin
+                rx_axis_tready = ($unsigned($random(seed_s)) % 8 != 0);
+                @(negedge logic_clk);
+            end
+            rx_axis_tready = 1'b1;
+        end
+    join
+    repeat (3000) @(negedge logic_clk);
+    if (w_frames != t_good) fail("good frames sent and frames on the wire differ");
+    expect_count(n_tx_good, t_good, "tx_fifo_good_frame");
+    expect_count(n_tx_bad, t_badn, "tx_fifo_bad_frame");
+    expect_count(n_under, 0, "tx_error_underflow");
+    expect_count(n_bad_frame, r_fcs + r_er, "rx_error_bad_frame");
+    expect_count(n_bad_fcs, r_fcs, "rx_error_bad_fcs");
+    expect_count(n_rx_good + n_rx_bad + n_rx_over, r_sent, "receive FIFO pulses");
+    expect_count(n_rx_good, out_frames, "rx_fifo_good_frame");
+    done = 1'b1;
+end
+
+endmodule
+
+@@ mutant The receive FIFO does not drop frames when full (its DROP_WHEN_FULL is the transmit side's)
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module eth_mac_1g_fifo #(
+    parameter ENABLE_PADDING = 1,
+    parameter MIN_FRAME_LENGTH = 64,
+    parameter TX_FIFO_DEPTH = 4096,
+    parameter TX_FRAME_FIFO = 1,
+    parameter TX_DROP_OVERSIZE_FRAME = TX_FRAME_FIFO,
+    parameter TX_DROP_WHEN_FULL = 0,
+    parameter RX_FIFO_DEPTH = 4096,
+    parameter RX_FRAME_FIFO = 1,
+    parameter RX_DROP_OVERSIZE_FRAME = RX_FRAME_FIFO,
+    parameter RX_DROP_WHEN_FULL = RX_DROP_OVERSIZE_FRAME
+) (
+    input  wire       rx_clk,
+    input  wire       rx_rst,
+    input  wire       tx_clk,
+    input  wire       tx_rst,
+    input  wire       logic_clk,
+    input  wire       logic_rst,
+
+    input  wire [7:0] tx_axis_tdata,
+    input  wire       tx_axis_tvalid,
+    output wire       tx_axis_tready,
+    input  wire       tx_axis_tlast,
+    input  wire       tx_axis_tuser,
+
+    output wire [7:0] rx_axis_tdata,
+    output wire       rx_axis_tvalid,
+    input  wire       rx_axis_tready,
+    output wire       rx_axis_tlast,
+    output wire       rx_axis_tuser,
+
+    input  wire [7:0] gmii_rxd,
+    input  wire       gmii_rx_dv,
+    input  wire       gmii_rx_er,
+    output wire [7:0] gmii_txd,
+    output wire       gmii_tx_en,
+    output wire       gmii_tx_er,
+
+    output wire       tx_error_underflow,
+    output wire       tx_fifo_overflow,
+    output wire       tx_fifo_bad_frame,
+    output wire       tx_fifo_good_frame,
+    output wire       rx_error_bad_frame,
+    output wire       rx_error_bad_fcs,
+    output wire       rx_fifo_overflow,
+    output wire       rx_fifo_bad_frame,
+    output wire       rx_fifo_good_frame,
+
+    input  wire [7:0] cfg_ifg,
+    input  wire       cfg_tx_enable,
+    input  wire       cfg_rx_enable
+);
+
+wire [7:0] tx_fifo_axis_tdata;
+wire       tx_fifo_axis_tvalid;
+wire       tx_fifo_axis_tready;
+wire       tx_fifo_axis_tlast;
+wire       tx_fifo_axis_tuser;
+
+wire [7:0] rx_fifo_axis_tdata;
+wire       rx_fifo_axis_tvalid;
+wire       rx_fifo_axis_tlast;
+wire       rx_fifo_axis_tuser;
+
+wire       tx_error_underflow_int;
+wire       rx_error_bad_frame_int;
+wire       rx_error_bad_fcs_int;
+wire       rx_fifo_overflow_int;
+wire       rx_fifo_bad_frame_int;
+wire       rx_fifo_good_frame_int;
+
+// status pulses from tx_clk to logic_clk: each pulse flips a bit, the bit crosses, and the
+// flip shows as the difference between the last two stages
+reg [0:0] tx_sync_reg_1 = 1'b0;
+reg [0:0] tx_sync_reg_2 = 1'b0;
+reg [0:0] tx_sync_reg_3 = 1'b0;
+reg [0:0] tx_sync_reg_4 = 1'b0;
+
+assign tx_error_underflow = tx_sync_reg_3[0] ^ tx_sync_reg_4[0];
+
+always @(posedge tx_clk or posedge tx_rst) begin
+    if (tx_rst) begin
+        tx_sync_reg_1 <= 1'b0;
+    end else begin
+        tx_sync_reg_1 <= tx_sync_reg_1 ^ {tx_error_underflow_int};
+    end
+end
+
+always @(posedge logic_clk or posedge logic_rst) begin
+    if (logic_rst) begin
+        tx_sync_reg_2 <= 1'b0;
+        tx_sync_reg_3 <= 1'b0;
+        tx_sync_reg_4 <= 1'b0;
+    end else begin
+        tx_sync_reg_2 <= tx_sync_reg_1;
+        tx_sync_reg_3 <= tx_sync_reg_2;
+        tx_sync_reg_4 <= tx_sync_reg_3;
+    end
+end
+
+// the same from rx_clk: the receiver's two flags and the receive FIFO's three
+reg [4:0] rx_sync_reg_1 = 5'd0;
+reg [4:0] rx_sync_reg_2 = 5'd0;
+reg [4:0] rx_sync_reg_3 = 5'd0;
+reg [4:0] rx_sync_reg_4 = 5'd0;
+
+assign rx_error_bad_frame = rx_sync_reg_3[0] ^ rx_sync_reg_4[0];
+assign rx_error_bad_fcs = rx_sync_reg_3[1] ^ rx_sync_reg_4[1];
+assign rx_fifo_overflow = rx_sync_reg_3[2] ^ rx_sync_reg_4[2];
+assign rx_fifo_bad_frame = rx_sync_reg_3[3] ^ rx_sync_reg_4[3];
+assign rx_fifo_good_frame = rx_sync_reg_3[4] ^ rx_sync_reg_4[4];
+
+always @(posedge rx_clk or posedge rx_rst) begin
+    if (rx_rst) begin
+        rx_sync_reg_1 <= 5'd0;
+    end else begin
+        rx_sync_reg_1 <= rx_sync_reg_1 ^ {rx_fifo_good_frame_int, rx_fifo_bad_frame_int, rx_fifo_overflow_int,
+                                          rx_error_bad_fcs_int, rx_error_bad_frame_int};
+    end
+end
+
+always @(posedge logic_clk or posedge logic_rst) begin
+    if (logic_rst) begin
+        rx_sync_reg_2 <= 5'd0;
+        rx_sync_reg_3 <= 5'd0;
+        rx_sync_reg_4 <= 5'd0;
+    end else begin
+        rx_sync_reg_2 <= rx_sync_reg_1;
+        rx_sync_reg_3 <= rx_sync_reg_2;
+        rx_sync_reg_4 <= rx_sync_reg_3;
+    end
+end
+
+eth_mac_1g #(
+    .ENABLE_PADDING(ENABLE_PADDING),
+    .MIN_FRAME_LENGTH(MIN_FRAME_LENGTH)
+)
+eth_mac_1g_inst (
+    .tx_clk(tx_clk),
+    .tx_rst(tx_rst),
+    .rx_clk(rx_clk),
+    .rx_rst(rx_rst),
+    .tx_axis_tdata(tx_fifo_axis_tdata),
+    .tx_axis_tvalid(tx_fifo_axis_tvalid),
+    .tx_axis_tready(tx_fifo_axis_tready),
+    .tx_axis_tlast(tx_fifo_axis_tlast),
+    .tx_axis_tuser(tx_fifo_axis_tuser),
+    .rx_axis_tdata(rx_fifo_axis_tdata),
+    .rx_axis_tvalid(rx_fifo_axis_tvalid),
+    .rx_axis_tlast(rx_fifo_axis_tlast),
+    .rx_axis_tuser(rx_fifo_axis_tuser),
+    .gmii_rxd(gmii_rxd),
+    .gmii_rx_dv(gmii_rx_dv),
+    .gmii_rx_er(gmii_rx_er),
+    .gmii_txd(gmii_txd),
+    .gmii_tx_en(gmii_tx_en),
+    .gmii_tx_er(gmii_tx_er),
+    .tx_start_packet(),
+    .tx_error_underflow(tx_error_underflow_int),
+    .rx_start_packet(),
+    .rx_error_bad_frame(rx_error_bad_frame_int),
+    .rx_error_bad_fcs(rx_error_bad_fcs_int),
+    .cfg_ifg(cfg_ifg),
+    .cfg_tx_enable(cfg_tx_enable),
+    .cfg_rx_enable(cfg_rx_enable)
+);
+
+axis_async_fifo #(
+    .DEPTH(TX_FIFO_DEPTH),
+    .FRAME_FIFO(TX_FRAME_FIFO),
+    .DROP_OVERSIZE_FRAME(TX_DROP_OVERSIZE_FRAME),
+    .DROP_WHEN_FULL(TX_DROP_WHEN_FULL)
+)
+tx_fifo (
+    .s_clk(logic_clk),
+    .s_rst(logic_rst),
+    .s_axis_tdata(tx_axis_tdata),
+    .s_axis_tvalid(tx_axis_tvalid),
+    .s_axis_tready(tx_axis_tready),
+    .s_axis_tlast(tx_axis_tlast),
+    .s_axis_tuser(tx_axis_tuser),
+    .m_clk(tx_clk),
+    .m_rst(tx_rst),
+    .m_axis_tdata(tx_fifo_axis_tdata),
+    .m_axis_tvalid(tx_fifo_axis_tvalid),
+    .m_axis_tready(tx_fifo_axis_tready),
+    .m_axis_tlast(tx_fifo_axis_tlast),
+    .m_axis_tuser(tx_fifo_axis_tuser),
+    .s_status_overflow(tx_fifo_overflow),
+    .s_status_bad_frame(tx_fifo_bad_frame),
+    .s_status_good_frame(tx_fifo_good_frame)
+);
+
+axis_async_fifo #(
+    .DEPTH(RX_FIFO_DEPTH),
+    .FRAME_FIFO(RX_FRAME_FIFO),
+    .DROP_OVERSIZE_FRAME(RX_DROP_OVERSIZE_FRAME),
+    .DROP_WHEN_FULL(TX_DROP_WHEN_FULL)
+)
+rx_fifo (
+    .s_clk(rx_clk),
+    .s_rst(rx_rst),
+    .s_axis_tdata(rx_fifo_axis_tdata),
+    .s_axis_tvalid(rx_fifo_axis_tvalid),
+    .s_axis_tready(),
+    .s_axis_tlast(rx_fifo_axis_tlast),
+    .s_axis_tuser(rx_fifo_axis_tuser),
+    .m_clk(logic_clk),
+    .m_rst(logic_rst),
+    .m_axis_tdata(rx_axis_tdata),
+    .m_axis_tvalid(rx_axis_tvalid),
+    .m_axis_tready(rx_axis_tready),
+    .m_axis_tlast(rx_axis_tlast),
+    .m_axis_tuser(rx_axis_tuser),
+    .s_status_overflow(rx_fifo_overflow_int),
+    .s_status_bad_frame(rx_fifo_bad_frame_int),
+    .s_status_good_frame(rx_fifo_good_frame_int)
+);
+
+endmodule
+
+`resetall
+
+@@ mutant The transmit FIFO is in normal mode, so a frame fed slowly runs dry on the wire
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module eth_mac_1g_fifo #(
+    parameter ENABLE_PADDING = 1,
+    parameter MIN_FRAME_LENGTH = 64,
+    parameter TX_FIFO_DEPTH = 4096,
+    parameter TX_FRAME_FIFO = 1,
+    parameter TX_DROP_OVERSIZE_FRAME = TX_FRAME_FIFO,
+    parameter TX_DROP_WHEN_FULL = 0,
+    parameter RX_FIFO_DEPTH = 4096,
+    parameter RX_FRAME_FIFO = 1,
+    parameter RX_DROP_OVERSIZE_FRAME = RX_FRAME_FIFO,
+    parameter RX_DROP_WHEN_FULL = RX_DROP_OVERSIZE_FRAME
+) (
+    input  wire       rx_clk,
+    input  wire       rx_rst,
+    input  wire       tx_clk,
+    input  wire       tx_rst,
+    input  wire       logic_clk,
+    input  wire       logic_rst,
+
+    input  wire [7:0] tx_axis_tdata,
+    input  wire       tx_axis_tvalid,
+    output wire       tx_axis_tready,
+    input  wire       tx_axis_tlast,
+    input  wire       tx_axis_tuser,
+
+    output wire [7:0] rx_axis_tdata,
+    output wire       rx_axis_tvalid,
+    input  wire       rx_axis_tready,
+    output wire       rx_axis_tlast,
+    output wire       rx_axis_tuser,
+
+    input  wire [7:0] gmii_rxd,
+    input  wire       gmii_rx_dv,
+    input  wire       gmii_rx_er,
+    output wire [7:0] gmii_txd,
+    output wire       gmii_tx_en,
+    output wire       gmii_tx_er,
+
+    output wire       tx_error_underflow,
+    output wire       tx_fifo_overflow,
+    output wire       tx_fifo_bad_frame,
+    output wire       tx_fifo_good_frame,
+    output wire       rx_error_bad_frame,
+    output wire       rx_error_bad_fcs,
+    output wire       rx_fifo_overflow,
+    output wire       rx_fifo_bad_frame,
+    output wire       rx_fifo_good_frame,
+
+    input  wire [7:0] cfg_ifg,
+    input  wire       cfg_tx_enable,
+    input  wire       cfg_rx_enable
+);
+
+wire [7:0] tx_fifo_axis_tdata;
+wire       tx_fifo_axis_tvalid;
+wire       tx_fifo_axis_tready;
+wire       tx_fifo_axis_tlast;
+wire       tx_fifo_axis_tuser;
+
+wire [7:0] rx_fifo_axis_tdata;
+wire       rx_fifo_axis_tvalid;
+wire       rx_fifo_axis_tlast;
+wire       rx_fifo_axis_tuser;
+
+wire       tx_error_underflow_int;
+wire       rx_error_bad_frame_int;
+wire       rx_error_bad_fcs_int;
+wire       rx_fifo_overflow_int;
+wire       rx_fifo_bad_frame_int;
+wire       rx_fifo_good_frame_int;
+
+// status pulses from tx_clk to logic_clk: each pulse flips a bit, the bit crosses, and the
+// flip shows as the difference between the last two stages
+reg [0:0] tx_sync_reg_1 = 1'b0;
+reg [0:0] tx_sync_reg_2 = 1'b0;
+reg [0:0] tx_sync_reg_3 = 1'b0;
+reg [0:0] tx_sync_reg_4 = 1'b0;
+
+assign tx_error_underflow = tx_sync_reg_3[0] ^ tx_sync_reg_4[0];
+
+always @(posedge tx_clk or posedge tx_rst) begin
+    if (tx_rst) begin
+        tx_sync_reg_1 <= 1'b0;
+    end else begin
+        tx_sync_reg_1 <= tx_sync_reg_1 ^ {tx_error_underflow_int};
+    end
+end
+
+always @(posedge logic_clk or posedge logic_rst) begin
+    if (logic_rst) begin
+        tx_sync_reg_2 <= 1'b0;
+        tx_sync_reg_3 <= 1'b0;
+        tx_sync_reg_4 <= 1'b0;
+    end else begin
+        tx_sync_reg_2 <= tx_sync_reg_1;
+        tx_sync_reg_3 <= tx_sync_reg_2;
+        tx_sync_reg_4 <= tx_sync_reg_3;
+    end
+end
+
+// the same from rx_clk: the receiver's two flags and the receive FIFO's three
+reg [4:0] rx_sync_reg_1 = 5'd0;
+reg [4:0] rx_sync_reg_2 = 5'd0;
+reg [4:0] rx_sync_reg_3 = 5'd0;
+reg [4:0] rx_sync_reg_4 = 5'd0;
+
+assign rx_error_bad_frame = rx_sync_reg_3[0] ^ rx_sync_reg_4[0];
+assign rx_error_bad_fcs = rx_sync_reg_3[1] ^ rx_sync_reg_4[1];
+assign rx_fifo_overflow = rx_sync_reg_3[2] ^ rx_sync_reg_4[2];
+assign rx_fifo_bad_frame = rx_sync_reg_3[3] ^ rx_sync_reg_4[3];
+assign rx_fifo_good_frame = rx_sync_reg_3[4] ^ rx_sync_reg_4[4];
+
+always @(posedge rx_clk or posedge rx_rst) begin
+    if (rx_rst) begin
+        rx_sync_reg_1 <= 5'd0;
+    end else begin
+        rx_sync_reg_1 <= rx_sync_reg_1 ^ {rx_fifo_good_frame_int, rx_fifo_bad_frame_int, rx_fifo_overflow_int,
+                                          rx_error_bad_fcs_int, rx_error_bad_frame_int};
+    end
+end
+
+always @(posedge logic_clk or posedge logic_rst) begin
+    if (logic_rst) begin
+        rx_sync_reg_2 <= 5'd0;
+        rx_sync_reg_3 <= 5'd0;
+        rx_sync_reg_4 <= 5'd0;
+    end else begin
+        rx_sync_reg_2 <= rx_sync_reg_1;
+        rx_sync_reg_3 <= rx_sync_reg_2;
+        rx_sync_reg_4 <= rx_sync_reg_3;
+    end
+end
+
+eth_mac_1g #(
+    .ENABLE_PADDING(ENABLE_PADDING),
+    .MIN_FRAME_LENGTH(MIN_FRAME_LENGTH)
+)
+eth_mac_1g_inst (
+    .tx_clk(tx_clk),
+    .tx_rst(tx_rst),
+    .rx_clk(rx_clk),
+    .rx_rst(rx_rst),
+    .tx_axis_tdata(tx_fifo_axis_tdata),
+    .tx_axis_tvalid(tx_fifo_axis_tvalid),
+    .tx_axis_tready(tx_fifo_axis_tready),
+    .tx_axis_tlast(tx_fifo_axis_tlast),
+    .tx_axis_tuser(tx_fifo_axis_tuser),
+    .rx_axis_tdata(rx_fifo_axis_tdata),
+    .rx_axis_tvalid(rx_fifo_axis_tvalid),
+    .rx_axis_tlast(rx_fifo_axis_tlast),
+    .rx_axis_tuser(rx_fifo_axis_tuser),
+    .gmii_rxd(gmii_rxd),
+    .gmii_rx_dv(gmii_rx_dv),
+    .gmii_rx_er(gmii_rx_er),
+    .gmii_txd(gmii_txd),
+    .gmii_tx_en(gmii_tx_en),
+    .gmii_tx_er(gmii_tx_er),
+    .tx_start_packet(),
+    .tx_error_underflow(tx_error_underflow_int),
+    .rx_start_packet(),
+    .rx_error_bad_frame(rx_error_bad_frame_int),
+    .rx_error_bad_fcs(rx_error_bad_fcs_int),
+    .cfg_ifg(cfg_ifg),
+    .cfg_tx_enable(cfg_tx_enable),
+    .cfg_rx_enable(cfg_rx_enable)
+);
+
+axis_async_fifo #(
+    .DEPTH(TX_FIFO_DEPTH),
+    .FRAME_FIFO(0),
+    .DROP_OVERSIZE_FRAME(TX_DROP_OVERSIZE_FRAME),
+    .DROP_WHEN_FULL(TX_DROP_WHEN_FULL)
+)
+tx_fifo (
+    .s_clk(logic_clk),
+    .s_rst(logic_rst),
+    .s_axis_tdata(tx_axis_tdata),
+    .s_axis_tvalid(tx_axis_tvalid),
+    .s_axis_tready(tx_axis_tready),
+    .s_axis_tlast(tx_axis_tlast),
+    .s_axis_tuser(tx_axis_tuser),
+    .m_clk(tx_clk),
+    .m_rst(tx_rst),
+    .m_axis_tdata(tx_fifo_axis_tdata),
+    .m_axis_tvalid(tx_fifo_axis_tvalid),
+    .m_axis_tready(tx_fifo_axis_tready),
+    .m_axis_tlast(tx_fifo_axis_tlast),
+    .m_axis_tuser(tx_fifo_axis_tuser),
+    .s_status_overflow(tx_fifo_overflow),
+    .s_status_bad_frame(tx_fifo_bad_frame),
+    .s_status_good_frame(tx_fifo_good_frame)
+);
+
+axis_async_fifo #(
+    .DEPTH(RX_FIFO_DEPTH),
+    .FRAME_FIFO(RX_FRAME_FIFO),
+    .DROP_OVERSIZE_FRAME(RX_DROP_OVERSIZE_FRAME),
+    .DROP_WHEN_FULL(RX_DROP_WHEN_FULL)
+)
+rx_fifo (
+    .s_clk(rx_clk),
+    .s_rst(rx_rst),
+    .s_axis_tdata(rx_fifo_axis_tdata),
+    .s_axis_tvalid(rx_fifo_axis_tvalid),
+    .s_axis_tready(),
+    .s_axis_tlast(rx_fifo_axis_tlast),
+    .s_axis_tuser(rx_fifo_axis_tuser),
+    .m_clk(logic_clk),
+    .m_rst(logic_rst),
+    .m_axis_tdata(rx_axis_tdata),
+    .m_axis_tvalid(rx_axis_tvalid),
+    .m_axis_tready(rx_axis_tready),
+    .m_axis_tlast(rx_axis_tlast),
+    .m_axis_tuser(rx_axis_tuser),
+    .s_status_overflow(rx_fifo_overflow_int),
+    .s_status_bad_frame(rx_fifo_bad_frame_int),
+    .s_status_good_frame(rx_fifo_good_frame_int)
+);
+
+endmodule
+
+`resetall
+
+@@ mutant rx_error_bad_frame and rx_error_bad_fcs are swapped on their way across
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module eth_mac_1g_fifo #(
+    parameter ENABLE_PADDING = 1,
+    parameter MIN_FRAME_LENGTH = 64,
+    parameter TX_FIFO_DEPTH = 4096,
+    parameter TX_FRAME_FIFO = 1,
+    parameter TX_DROP_OVERSIZE_FRAME = TX_FRAME_FIFO,
+    parameter TX_DROP_WHEN_FULL = 0,
+    parameter RX_FIFO_DEPTH = 4096,
+    parameter RX_FRAME_FIFO = 1,
+    parameter RX_DROP_OVERSIZE_FRAME = RX_FRAME_FIFO,
+    parameter RX_DROP_WHEN_FULL = RX_DROP_OVERSIZE_FRAME
+) (
+    input  wire       rx_clk,
+    input  wire       rx_rst,
+    input  wire       tx_clk,
+    input  wire       tx_rst,
+    input  wire       logic_clk,
+    input  wire       logic_rst,
+
+    input  wire [7:0] tx_axis_tdata,
+    input  wire       tx_axis_tvalid,
+    output wire       tx_axis_tready,
+    input  wire       tx_axis_tlast,
+    input  wire       tx_axis_tuser,
+
+    output wire [7:0] rx_axis_tdata,
+    output wire       rx_axis_tvalid,
+    input  wire       rx_axis_tready,
+    output wire       rx_axis_tlast,
+    output wire       rx_axis_tuser,
+
+    input  wire [7:0] gmii_rxd,
+    input  wire       gmii_rx_dv,
+    input  wire       gmii_rx_er,
+    output wire [7:0] gmii_txd,
+    output wire       gmii_tx_en,
+    output wire       gmii_tx_er,
+
+    output wire       tx_error_underflow,
+    output wire       tx_fifo_overflow,
+    output wire       tx_fifo_bad_frame,
+    output wire       tx_fifo_good_frame,
+    output wire       rx_error_bad_frame,
+    output wire       rx_error_bad_fcs,
+    output wire       rx_fifo_overflow,
+    output wire       rx_fifo_bad_frame,
+    output wire       rx_fifo_good_frame,
+
+    input  wire [7:0] cfg_ifg,
+    input  wire       cfg_tx_enable,
+    input  wire       cfg_rx_enable
+);
+
+wire [7:0] tx_fifo_axis_tdata;
+wire       tx_fifo_axis_tvalid;
+wire       tx_fifo_axis_tready;
+wire       tx_fifo_axis_tlast;
+wire       tx_fifo_axis_tuser;
+
+wire [7:0] rx_fifo_axis_tdata;
+wire       rx_fifo_axis_tvalid;
+wire       rx_fifo_axis_tlast;
+wire       rx_fifo_axis_tuser;
+
+wire       tx_error_underflow_int;
+wire       rx_error_bad_frame_int;
+wire       rx_error_bad_fcs_int;
+wire       rx_fifo_overflow_int;
+wire       rx_fifo_bad_frame_int;
+wire       rx_fifo_good_frame_int;
+
+// status pulses from tx_clk to logic_clk: each pulse flips a bit, the bit crosses, and the
+// flip shows as the difference between the last two stages
+reg [0:0] tx_sync_reg_1 = 1'b0;
+reg [0:0] tx_sync_reg_2 = 1'b0;
+reg [0:0] tx_sync_reg_3 = 1'b0;
+reg [0:0] tx_sync_reg_4 = 1'b0;
+
+assign tx_error_underflow = tx_sync_reg_3[0] ^ tx_sync_reg_4[0];
+
+always @(posedge tx_clk or posedge tx_rst) begin
+    if (tx_rst) begin
+        tx_sync_reg_1 <= 1'b0;
+    end else begin
+        tx_sync_reg_1 <= tx_sync_reg_1 ^ {tx_error_underflow_int};
+    end
+end
+
+always @(posedge logic_clk or posedge logic_rst) begin
+    if (logic_rst) begin
+        tx_sync_reg_2 <= 1'b0;
+        tx_sync_reg_3 <= 1'b0;
+        tx_sync_reg_4 <= 1'b0;
+    end else begin
+        tx_sync_reg_2 <= tx_sync_reg_1;
+        tx_sync_reg_3 <= tx_sync_reg_2;
+        tx_sync_reg_4 <= tx_sync_reg_3;
+    end
+end
+
+// the same from rx_clk: the receiver's two flags and the receive FIFO's three
+reg [4:0] rx_sync_reg_1 = 5'd0;
+reg [4:0] rx_sync_reg_2 = 5'd0;
+reg [4:0] rx_sync_reg_3 = 5'd0;
+reg [4:0] rx_sync_reg_4 = 5'd0;
+
+assign rx_error_bad_frame = rx_sync_reg_3[0] ^ rx_sync_reg_4[0];
+assign rx_error_bad_fcs = rx_sync_reg_3[1] ^ rx_sync_reg_4[1];
+assign rx_fifo_overflow = rx_sync_reg_3[2] ^ rx_sync_reg_4[2];
+assign rx_fifo_bad_frame = rx_sync_reg_3[3] ^ rx_sync_reg_4[3];
+assign rx_fifo_good_frame = rx_sync_reg_3[4] ^ rx_sync_reg_4[4];
+
+always @(posedge rx_clk or posedge rx_rst) begin
+    if (rx_rst) begin
+        rx_sync_reg_1 <= 5'd0;
+    end else begin
+        rx_sync_reg_1 <= rx_sync_reg_1 ^ {rx_fifo_good_frame_int, rx_fifo_bad_frame_int, rx_fifo_overflow_int,
+                                          rx_error_bad_frame_int, rx_error_bad_fcs_int};
+    end
+end
+
+always @(posedge logic_clk or posedge logic_rst) begin
+    if (logic_rst) begin
+        rx_sync_reg_2 <= 5'd0;
+        rx_sync_reg_3 <= 5'd0;
+        rx_sync_reg_4 <= 5'd0;
+    end else begin
+        rx_sync_reg_2 <= rx_sync_reg_1;
+        rx_sync_reg_3 <= rx_sync_reg_2;
+        rx_sync_reg_4 <= rx_sync_reg_3;
+    end
+end
+
+eth_mac_1g #(
+    .ENABLE_PADDING(ENABLE_PADDING),
+    .MIN_FRAME_LENGTH(MIN_FRAME_LENGTH)
+)
+eth_mac_1g_inst (
+    .tx_clk(tx_clk),
+    .tx_rst(tx_rst),
+    .rx_clk(rx_clk),
+    .rx_rst(rx_rst),
+    .tx_axis_tdata(tx_fifo_axis_tdata),
+    .tx_axis_tvalid(tx_fifo_axis_tvalid),
+    .tx_axis_tready(tx_fifo_axis_tready),
+    .tx_axis_tlast(tx_fifo_axis_tlast),
+    .tx_axis_tuser(tx_fifo_axis_tuser),
+    .rx_axis_tdata(rx_fifo_axis_tdata),
+    .rx_axis_tvalid(rx_fifo_axis_tvalid),
+    .rx_axis_tlast(rx_fifo_axis_tlast),
+    .rx_axis_tuser(rx_fifo_axis_tuser),
+    .gmii_rxd(gmii_rxd),
+    .gmii_rx_dv(gmii_rx_dv),
+    .gmii_rx_er(gmii_rx_er),
+    .gmii_txd(gmii_txd),
+    .gmii_tx_en(gmii_tx_en),
+    .gmii_tx_er(gmii_tx_er),
+    .tx_start_packet(),
+    .tx_error_underflow(tx_error_underflow_int),
+    .rx_start_packet(),
+    .rx_error_bad_frame(rx_error_bad_frame_int),
+    .rx_error_bad_fcs(rx_error_bad_fcs_int),
+    .cfg_ifg(cfg_ifg),
+    .cfg_tx_enable(cfg_tx_enable),
+    .cfg_rx_enable(cfg_rx_enable)
+);
+
+axis_async_fifo #(
+    .DEPTH(TX_FIFO_DEPTH),
+    .FRAME_FIFO(TX_FRAME_FIFO),
+    .DROP_OVERSIZE_FRAME(TX_DROP_OVERSIZE_FRAME),
+    .DROP_WHEN_FULL(TX_DROP_WHEN_FULL)
+)
+tx_fifo (
+    .s_clk(logic_clk),
+    .s_rst(logic_rst),
+    .s_axis_tdata(tx_axis_tdata),
+    .s_axis_tvalid(tx_axis_tvalid),
+    .s_axis_tready(tx_axis_tready),
+    .s_axis_tlast(tx_axis_tlast),
+    .s_axis_tuser(tx_axis_tuser),
+    .m_clk(tx_clk),
+    .m_rst(tx_rst),
+    .m_axis_tdata(tx_fifo_axis_tdata),
+    .m_axis_tvalid(tx_fifo_axis_tvalid),
+    .m_axis_tready(tx_fifo_axis_tready),
+    .m_axis_tlast(tx_fifo_axis_tlast),
+    .m_axis_tuser(tx_fifo_axis_tuser),
+    .s_status_overflow(tx_fifo_overflow),
+    .s_status_bad_frame(tx_fifo_bad_frame),
+    .s_status_good_frame(tx_fifo_good_frame)
+);
+
+axis_async_fifo #(
+    .DEPTH(RX_FIFO_DEPTH),
+    .FRAME_FIFO(RX_FRAME_FIFO),
+    .DROP_OVERSIZE_FRAME(RX_DROP_OVERSIZE_FRAME),
+    .DROP_WHEN_FULL(RX_DROP_WHEN_FULL)
+)
+rx_fifo (
+    .s_clk(rx_clk),
+    .s_rst(rx_rst),
+    .s_axis_tdata(rx_fifo_axis_tdata),
+    .s_axis_tvalid(rx_fifo_axis_tvalid),
+    .s_axis_tready(),
+    .s_axis_tlast(rx_fifo_axis_tlast),
+    .s_axis_tuser(rx_fifo_axis_tuser),
+    .m_clk(logic_clk),
+    .m_rst(logic_rst),
+    .m_axis_tdata(rx_axis_tdata),
+    .m_axis_tvalid(rx_axis_tvalid),
+    .m_axis_tready(rx_axis_tready),
+    .m_axis_tlast(rx_axis_tlast),
+    .m_axis_tuser(rx_axis_tuser),
+    .s_status_overflow(rx_fifo_overflow_int),
+    .s_status_bad_frame(rx_fifo_bad_frame_int),
+    .s_status_good_frame(rx_fifo_good_frame_int)
+);
+
+endmodule
+
+`resetall
+
+@@ mutant The receive pulses cross as plain levels, not toggles, so each is counted twice or not at all
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module eth_mac_1g_fifo #(
+    parameter ENABLE_PADDING = 1,
+    parameter MIN_FRAME_LENGTH = 64,
+    parameter TX_FIFO_DEPTH = 4096,
+    parameter TX_FRAME_FIFO = 1,
+    parameter TX_DROP_OVERSIZE_FRAME = TX_FRAME_FIFO,
+    parameter TX_DROP_WHEN_FULL = 0,
+    parameter RX_FIFO_DEPTH = 4096,
+    parameter RX_FRAME_FIFO = 1,
+    parameter RX_DROP_OVERSIZE_FRAME = RX_FRAME_FIFO,
+    parameter RX_DROP_WHEN_FULL = RX_DROP_OVERSIZE_FRAME
+) (
+    input  wire       rx_clk,
+    input  wire       rx_rst,
+    input  wire       tx_clk,
+    input  wire       tx_rst,
+    input  wire       logic_clk,
+    input  wire       logic_rst,
+
+    input  wire [7:0] tx_axis_tdata,
+    input  wire       tx_axis_tvalid,
+    output wire       tx_axis_tready,
+    input  wire       tx_axis_tlast,
+    input  wire       tx_axis_tuser,
+
+    output wire [7:0] rx_axis_tdata,
+    output wire       rx_axis_tvalid,
+    input  wire       rx_axis_tready,
+    output wire       rx_axis_tlast,
+    output wire       rx_axis_tuser,
+
+    input  wire [7:0] gmii_rxd,
+    input  wire       gmii_rx_dv,
+    input  wire       gmii_rx_er,
+    output wire [7:0] gmii_txd,
+    output wire       gmii_tx_en,
+    output wire       gmii_tx_er,
+
+    output wire       tx_error_underflow,
+    output wire       tx_fifo_overflow,
+    output wire       tx_fifo_bad_frame,
+    output wire       tx_fifo_good_frame,
+    output wire       rx_error_bad_frame,
+    output wire       rx_error_bad_fcs,
+    output wire       rx_fifo_overflow,
+    output wire       rx_fifo_bad_frame,
+    output wire       rx_fifo_good_frame,
+
+    input  wire [7:0] cfg_ifg,
+    input  wire       cfg_tx_enable,
+    input  wire       cfg_rx_enable
+);
+
+wire [7:0] tx_fifo_axis_tdata;
+wire       tx_fifo_axis_tvalid;
+wire       tx_fifo_axis_tready;
+wire       tx_fifo_axis_tlast;
+wire       tx_fifo_axis_tuser;
+
+wire [7:0] rx_fifo_axis_tdata;
+wire       rx_fifo_axis_tvalid;
+wire       rx_fifo_axis_tlast;
+wire       rx_fifo_axis_tuser;
+
+wire       tx_error_underflow_int;
+wire       rx_error_bad_frame_int;
+wire       rx_error_bad_fcs_int;
+wire       rx_fifo_overflow_int;
+wire       rx_fifo_bad_frame_int;
+wire       rx_fifo_good_frame_int;
+
+// status pulses from tx_clk to logic_clk: each pulse flips a bit, the bit crosses, and the
+// flip shows as the difference between the last two stages
+reg [0:0] tx_sync_reg_1 = 1'b0;
+reg [0:0] tx_sync_reg_2 = 1'b0;
+reg [0:0] tx_sync_reg_3 = 1'b0;
+reg [0:0] tx_sync_reg_4 = 1'b0;
+
+assign tx_error_underflow = tx_sync_reg_3[0] ^ tx_sync_reg_4[0];
+
+always @(posedge tx_clk or posedge tx_rst) begin
+    if (tx_rst) begin
+        tx_sync_reg_1 <= 1'b0;
+    end else begin
+        tx_sync_reg_1 <= tx_sync_reg_1 ^ {tx_error_underflow_int};
+    end
+end
+
+always @(posedge logic_clk or posedge logic_rst) begin
+    if (logic_rst) begin
+        tx_sync_reg_2 <= 1'b0;
+        tx_sync_reg_3 <= 1'b0;
+        tx_sync_reg_4 <= 1'b0;
+    end else begin
+        tx_sync_reg_2 <= tx_sync_reg_1;
+        tx_sync_reg_3 <= tx_sync_reg_2;
+        tx_sync_reg_4 <= tx_sync_reg_3;
+    end
+end
+
+// the same from rx_clk: the receiver's two flags and the receive FIFO's three
+reg [4:0] rx_sync_reg_1 = 5'd0;
+reg [4:0] rx_sync_reg_2 = 5'd0;
+reg [4:0] rx_sync_reg_3 = 5'd0;
+reg [4:0] rx_sync_reg_4 = 5'd0;
+
+assign rx_error_bad_frame = rx_sync_reg_3[0] ^ rx_sync_reg_4[0];
+assign rx_error_bad_fcs = rx_sync_reg_3[1] ^ rx_sync_reg_4[1];
+assign rx_fifo_overflow = rx_sync_reg_3[2] ^ rx_sync_reg_4[2];
+assign rx_fifo_bad_frame = rx_sync_reg_3[3] ^ rx_sync_reg_4[3];
+assign rx_fifo_good_frame = rx_sync_reg_3[4] ^ rx_sync_reg_4[4];
+
+always @(posedge rx_clk or posedge rx_rst) begin
+    if (rx_rst) begin
+        rx_sync_reg_1 <= 5'd0;
+    end else begin
+        rx_sync_reg_1 <= {rx_fifo_good_frame_int, rx_fifo_bad_frame_int, rx_fifo_overflow_int,
+                                          rx_error_bad_fcs_int, rx_error_bad_frame_int};
+    end
+end
+
+always @(posedge logic_clk or posedge logic_rst) begin
+    if (logic_rst) begin
+        rx_sync_reg_2 <= 5'd0;
+        rx_sync_reg_3 <= 5'd0;
+        rx_sync_reg_4 <= 5'd0;
+    end else begin
+        rx_sync_reg_2 <= rx_sync_reg_1;
+        rx_sync_reg_3 <= rx_sync_reg_2;
+        rx_sync_reg_4 <= rx_sync_reg_3;
+    end
+end
+
+eth_mac_1g #(
+    .ENABLE_PADDING(ENABLE_PADDING),
+    .MIN_FRAME_LENGTH(MIN_FRAME_LENGTH)
+)
+eth_mac_1g_inst (
+    .tx_clk(tx_clk),
+    .tx_rst(tx_rst),
+    .rx_clk(rx_clk),
+    .rx_rst(rx_rst),
+    .tx_axis_tdata(tx_fifo_axis_tdata),
+    .tx_axis_tvalid(tx_fifo_axis_tvalid),
+    .tx_axis_tready(tx_fifo_axis_tready),
+    .tx_axis_tlast(tx_fifo_axis_tlast),
+    .tx_axis_tuser(tx_fifo_axis_tuser),
+    .rx_axis_tdata(rx_fifo_axis_tdata),
+    .rx_axis_tvalid(rx_fifo_axis_tvalid),
+    .rx_axis_tlast(rx_fifo_axis_tlast),
+    .rx_axis_tuser(rx_fifo_axis_tuser),
+    .gmii_rxd(gmii_rxd),
+    .gmii_rx_dv(gmii_rx_dv),
+    .gmii_rx_er(gmii_rx_er),
+    .gmii_txd(gmii_txd),
+    .gmii_tx_en(gmii_tx_en),
+    .gmii_tx_er(gmii_tx_er),
+    .tx_start_packet(),
+    .tx_error_underflow(tx_error_underflow_int),
+    .rx_start_packet(),
+    .rx_error_bad_frame(rx_error_bad_frame_int),
+    .rx_error_bad_fcs(rx_error_bad_fcs_int),
+    .cfg_ifg(cfg_ifg),
+    .cfg_tx_enable(cfg_tx_enable),
+    .cfg_rx_enable(cfg_rx_enable)
+);
+
+axis_async_fifo #(
+    .DEPTH(TX_FIFO_DEPTH),
+    .FRAME_FIFO(TX_FRAME_FIFO),
+    .DROP_OVERSIZE_FRAME(TX_DROP_OVERSIZE_FRAME),
+    .DROP_WHEN_FULL(TX_DROP_WHEN_FULL)
+)
+tx_fifo (
+    .s_clk(logic_clk),
+    .s_rst(logic_rst),
+    .s_axis_tdata(tx_axis_tdata),
+    .s_axis_tvalid(tx_axis_tvalid),
+    .s_axis_tready(tx_axis_tready),
+    .s_axis_tlast(tx_axis_tlast),
+    .s_axis_tuser(tx_axis_tuser),
+    .m_clk(tx_clk),
+    .m_rst(tx_rst),
+    .m_axis_tdata(tx_fifo_axis_tdata),
+    .m_axis_tvalid(tx_fifo_axis_tvalid),
+    .m_axis_tready(tx_fifo_axis_tready),
+    .m_axis_tlast(tx_fifo_axis_tlast),
+    .m_axis_tuser(tx_fifo_axis_tuser),
+    .s_status_overflow(tx_fifo_overflow),
+    .s_status_bad_frame(tx_fifo_bad_frame),
+    .s_status_good_frame(tx_fifo_good_frame)
+);
+
+axis_async_fifo #(
+    .DEPTH(RX_FIFO_DEPTH),
+    .FRAME_FIFO(RX_FRAME_FIFO),
+    .DROP_OVERSIZE_FRAME(RX_DROP_OVERSIZE_FRAME),
+    .DROP_WHEN_FULL(RX_DROP_WHEN_FULL)
+)
+rx_fifo (
+    .s_clk(rx_clk),
+    .s_rst(rx_rst),
+    .s_axis_tdata(rx_fifo_axis_tdata),
+    .s_axis_tvalid(rx_fifo_axis_tvalid),
+    .s_axis_tready(),
+    .s_axis_tlast(rx_fifo_axis_tlast),
+    .s_axis_tuser(rx_fifo_axis_tuser),
+    .m_clk(logic_clk),
+    .m_rst(logic_rst),
+    .m_axis_tdata(rx_axis_tdata),
+    .m_axis_tvalid(rx_axis_tvalid),
+    .m_axis_tready(rx_axis_tready),
+    .m_axis_tlast(rx_axis_tlast),
+    .m_axis_tuser(rx_axis_tuser),
+    .s_status_overflow(rx_fifo_overflow_int),
+    .s_status_bad_frame(rx_fifo_bad_frame_int),
+    .s_status_good_frame(rx_fifo_good_frame_int)
+);
+
+endmodule
+
+`resetall
+
+@@ hint
+Two jobs. Give each FIFO the four parameters of its side, and carry each status pulse across with a bit that flips on every pulse.
+
+@@ hint
+`axis_async_fifo #(.DEPTH(RX_FIFO_DEPTH), .FRAME_FIFO(RX_FRAME_FIFO), .DROP_OVERSIZE_FRAME(RX_DROP_OVERSIZE_FRAME), .DROP_WHEN_FULL(RX_DROP_WHEN_FULL)) rx_fifo (...)`, and the same with `TX_` for `tx_fifo`. On `rx_clk`: `rx_sync_reg_1 <= rx_sync_reg_1 ^ {...}`. On `logic_clk`: stages 2, 3 and 4 follow one another, and each output is the XOR of stages 3 and 4.
+
+For the testbench: make `logic_clk` slower than `rx_clk` and count pulses exactly. Stop reading long enough for frames to be dropped, and feed one frame much slower than the wire.
+
+@@ hint
+```verilog
+always @(posedge tx_clk or posedge tx_rst) begin
+    if (tx_rst) begin
+        tx_sync_reg_1 <= 1'b0;
+    end else begin
+        tx_sync_reg_1 <= tx_sync_reg_1 ^ {tx_error_underflow_int};
+    end
+end
+
+always @(posedge logic_clk or posedge logic_rst) begin
+    if (logic_rst) begin
+        {tx_sync_reg_2, tx_sync_reg_3, tx_sync_reg_4} <= 3'b000;
+    end else begin
+        {tx_sync_reg_2, tx_sync_reg_3, tx_sync_reg_4} <= {tx_sync_reg_1, tx_sync_reg_2, tx_sync_reg_3};
+    end
+end
+```

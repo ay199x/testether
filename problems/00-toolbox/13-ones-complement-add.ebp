@@ -1,0 +1,434 @@
+@@ meta
+title: One's complement addition and the carry that wraps
+top: oc_add16
+clock: none
+source: rtl/ip_eth_tx.v builds the IPv4 header checksum with its function add1c16b: a 17-bit sum, then the carry added back in, and the result inverted.
+
+@@ lesson
+## The checksum in every IP header
+
+Every IPv4 header carries a 16-bit **checksum**, and so does every UDP datagram. A router that finds a header whose checksum does not match drops the packet without a word. Your UDP echo server will have to produce correct checksums on every reply, so the arithmetic behind them goes in the toolbox now.
+
+The rule sounds simple: split the header into 16-bit words, add them up in **one's complement** arithmetic, and invert the result. The interesting part is "one's complement arithmetic", and before that, a question Verilog makes harder than it looks: how wide is `a + b`?
+
+## How wide is a + b?
+
+Add two 16-bit numbers and the true result can need 17 bits: `FFFF + 0001` is `10000`. Whether you keep that seventeenth bit depends on where the result goes:
+
+```verilog
+wire [15:0] s = a + b;   // the carry is dropped, silently
+wire [16:0] t = a + b;   // the carry is kept in t[16]
+```
+
+Verilog works out the width of an expression from its operands *and* from the place the result is assigned to, and uses the widest. In the first line everything is 16 bits, so the addition is done in 16 bits and the carry never exists. In the second line the destination is 17 bits wide, so the addition is done in 17 bits. Same expression, different hardware.
+
+## Wrap the carry around
+
+One's complement addition keeps the carry and adds it back in at the bottom. That is the **end-around carry**. Here it is in 4 bits, by hand:
+
+| Step | Value |
+|---|---|
+| `1101 + 0110` | `1 0011`: the carry is 1 |
+| `0011 + 1` | `0100` |
+
+Why add the carry back? One's complement arithmetic counts modulo 2^n - 1 instead of 2^n: in 4 bits, modulo 15 instead of 16. A carry out of the top is worth 16, which is 15 + 1, and 15 is nothing modulo 15. So the carry is worth exactly 1. Check it: 13 + 6 = 19, and 19 modulo 15 is 4, which is `0100`.
+
+In Verilog:
+
+```verilog
+wire [16:0] t = a + b;           // keep the carry
+
+assign sum = t[15:0] + t[16];    // and add it back in
+```
+
+Can the second addition carry again? No. If `t[16]` is 1, then `t[15:0]` is at most `FFFE`, because the largest possible sum is `FFFF + FFFF = 1FFFE`. Adding 1 to at most `FFFE` cannot overflow. One wrap is always enough.
+
+## Two zeros
+
+In one's complement there are two ways to write zero: `0000` and `FFFF`, which is "minus zero". The sum can produce either. `FFFF + 0000` is `FFFF`, and that is correct: leave it alone. It is tempting to "tidy" `FFFF` into `0000`, but that changes the checksum, and a receiver that adds up the header and its checksum expects `FFFF` exactly.
+
+> **Key insight:** the end-around carry is not a correction. It *is* the arithmetic: addition modulo 65535 done with an ordinary 16-bit adder.
+
+## Where it stops working
+
+Here is a one-line version that looks right:
+
+```verilog
+assign sum = a + b + ((a + b) >> 16);   // sum is 16 bits wide
+```
+
+It never adds the carry. The destination is 16 bits and so are `a` and `b`, so the whole expression, the inner `a + b` included, is worked out in 16 bits. The carry is gone before the shift can find it, and `(a + b) >> 16` is always 0. Spell out the 17-bit wire, and the width is in your hands.
+
+## Why not just add everything up in 32 bits?
+
+You can, and the result is the same: add all the words into a wide register and fold the high half back into the low half at the end, as many times as it carries. The real modules do something in between, folding as they go. The 16-bit adder with the end-around carry is the piece every one of those versions is built from.
+
+## Testing an adder you cannot test completely
+
+Two 16-bit inputs give over four billion pairs, too many to try. So aim. Pick sums with no carry, with a carry, with bit 15 set in the result, with `FFFF` and with `0000`. Then check random pairs against a model that uses a different route, plain modular arithmetic:
+
+```verilog
+// one's complement sum = (a + b) modulo 65535, with FFFF for a nonzero multiple of 65535
+total = a + b;                                  // an integer, no width trouble
+expected = (total == 0) ? 0 : (total - 1) % 65535 + 1;
+```
+
+Best of all, use a value somebody else worked out. A well-known IPv4 header has the checksum `B861`. Feed its words through your adder one at a time, starting from 0, invert the result, and compare:
+
+```verilog
+sum_in = 16'h0000;
+for (k = 0; k < 10; k = k + 1) begin
+    a = sum_in; b = header[k];   // the checksum word itself counts as 0
+    #1 sum_in = sum;
+end
+if (~sum_in !== 16'hB861) errors = errors + 1;
+```
+
+**The plan for your testbench.** From the shell: one adder and no clock. A task sets `a` and `b`, waits `#1`, and compares `sum` with the expected value you pass in. Directed pairs first, each with its result worked out by hand: no carry, a carry with bit 15 clear in the 16-bit sum, a carry with bit 15 set, and `0000` and `FFFF` each added to themselves. Then random pairs against the modular model, and last the IPv4 header with its published `B861`.
+
+## Summary
+
+- Verilog sizes `a + b` from its operands and its destination; a 16-bit destination drops the carry.
+- One's complement addition adds the carry back in at the bottom.
+- That is addition modulo 2^16 - 1, and one wrap is always enough.
+- `FFFF` and `0000` are both zero; do not convert one into the other.
+- Test the corners, random pairs against modular arithmetic, and a header with a known checksum.
+
+:::quiz
+What is the one's complement sum of `8000` and `8000`?
+:::answer
+`0001`. The 17-bit sum is `10000`; the carry is added back in: `0000 + 1 = 0001`. In modular terms, 65536 modulo 65535 is 1.
+:::
+
+:::quiz
+Why does `assign sum = a + b + ((a + b) >> 16);` never add the carry?
+:::answer
+The destination and both operands are 16 bits, so the whole expression is evaluated in 16 bits. The inner `a + b` has no seventeenth bit, and shifting it right by 16 gives 0.
+:::
+
+@@ task
+Build `oc_add16`, the one's complement sum of two 16-bit words.
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `a` | input | 16 | first word |
+| `b` | input | 16 | second word |
+| `sum` | output | 16 | their one's complement sum |
+
+1. `sum` is `a + b` with the carry out of bit 15 added back in at bit 0.
+2. Both zeros are kept as they come: `FFFF + 0000` is `FFFF`, and `0000 + 0000` is `0000`.
+3. There is no clock: `sum` follows the inputs.
+
+Why this module: the IPv4 header checksum and the UDP checksum of the echo server are built from this addition.
+
+## The testbench
+
+Your part of the design is only two lines, so the weight of this problem is on the testbench. Module `tb`. Test sums with and without a carry, `FFFF`, `0000`, results with bit 15 set, random pairs, and a known IPv4 header. The planted bugs are:
+
+- an adder that drops the carry
+- an adder that adds 1 to every sum instead of adding the carry
+- an adder that turns `FFFF` into `0000`
+- an adder that takes the carry from bit 15 instead of bit 16
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module oc_add16 (
+    input  wire [15:0] a,
+    input  wire [15:0] b,
+    output wire [15:0] sum
+);
+
+// Your code here: keep the carry of a + b, and add it back in.
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module oc_add16 (
+    input  wire [15:0] a,
+    input  wire [15:0] b,
+    output wire [15:0] sum
+);
+
+// seventeen bits, so that the carry is kept
+wire [16:0] t = a + b;
+
+// the end-around carry: one wrap is always enough
+assign sum = t[15:0] + t[16];
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg  [15:0] a = 16'h0000;
+reg  [15:0] b = 16'h0000;
+wire [15:0] sum;
+
+integer errors = 0;
+integer k;
+reg  [15:0] running;
+reg  [15:0] header [0:9];
+
+oc_add16 dut (.a(a), .b(b), .sum(sum));
+
+task check;
+    input [15:0] x;
+    input [15:0] y;
+    input [15:0] expected;
+    begin
+        a = x;
+        b = y;
+        #1;
+        if (sum !== expected) begin
+            $display("t=%0d ns: %h + %h = %h, expected %h", $time, x, y, sum, expected);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    // no carry: an adder that adds 1 every time gets this wrong
+    check(16'h1234, 16'h0101, 16'h1335);
+    // a carry with bit 15 clear in the 16-bit sum: the carry must come from bit 16
+    check(16'h8000, 16'h8000, 16'h0001);
+    // a carry with bit 15 set: an adder that drops the carry gives 8000
+    check(16'hFFFF, 16'h8001, 16'h8001);
+    // minus zero stays minus zero, plus zero stays plus zero
+    check(16'hFFFF, 16'h0000, 16'hFFFF);
+    check(16'h0000, 16'h0000, 16'h0000);
+
+    // a real IPv4 header: 4500 0073 0000 4000 4011 [checksum] c0a8 0001 c0a8 00c7.
+    // With the checksum field taken as 0, the inverted sum must be the published b861.
+    header[0] = 16'h4500; header[1] = 16'h0073; header[2] = 16'h0000; header[3] = 16'h4000;
+    header[4] = 16'h4011; header[5] = 16'h0000; header[6] = 16'hC0A8; header[7] = 16'h0001;
+    header[8] = 16'hC0A8; header[9] = 16'h00C7;
+    running = 16'h0000;
+    for (k = 0; k < 10; k = k + 1) begin
+        a = running;
+        b = header[k];
+        #1 running = sum;
+    end
+    if (~running !== 16'hB861) begin
+        $display("IPv4 header checksum %h, expected b861", ~running);
+        errors = errors + 1;
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+Two lines: a 17-bit wire so that the addition keeps its carry, and a second addition that puts the carry back in at the bottom. The second addition cannot carry again, as the lesson shows, so no third step is needed. This is `add1c16b` from `rtl/ip_eth_tx.v` written as a module.
+
+The model testbench is a handful of chosen sums and one real header:
+
+- **`1234 + 0101`** has no carry, so an adder that adds 1 every time is off by one.
+- **`8000 + 8000`** carries, and its 16-bit sum `0000` has bit 15 clear: an adder that takes the carry from bit 15 gives `0000` instead of `0001`.
+- **`FFFF + 8001`** carries with bit 15 set; an adder that drops the carry gives `8000`.
+- **`FFFF + 0000`** must stay `FFFF`, which catches the adder that turns minus zero into `0000`.
+- **The header** with the published checksum `B861` checks the whole chain against a value worked out by somebody else.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg  [15:0] a = 16'h0000;
+reg  [15:0] b = 16'h0000;
+wire [15:0] sum;
+
+integer errors = 0;
+integer checks = 0;
+integer i, k;
+integer seed = 13;
+integer total;
+reg  [15:0] expected;
+reg  [15:0] running;
+reg  [15:0] words [0:9];
+
+oc_add16 dut (.a(a), .b(b), .sum(sum));
+
+// model by modular arithmetic: the one's complement sum is (a + b) modulo 65535,
+// written FFFF when a nonzero total is a multiple of 65535, and 0000 only for 0 + 0
+task check;
+    begin
+        total = a + b;
+        expected = (total == 0) ? 16'h0000 : (total - 1) % 65535 + 1;
+        #1;
+        checks = checks + 1;
+        if (sum !== expected) begin
+            if (errors < 6)
+                $display("t=%0d ns: a = %h, b = %h: sum = %h, expected %h", $time, a, b, sum, expected);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    // directed: zeros, minus zero, the largest sums, carries with bit 15 set and clear
+    a = 16'h0000; b = 16'h0000; check;
+    a = 16'hFFFF; b = 16'h0000; check;
+    a = 16'h0000; b = 16'hFFFF; check;
+    a = 16'hFFFF; b = 16'hFFFF; check;
+    a = 16'h8000; b = 16'h8000; check;
+    a = 16'hFFFF; b = 16'h8001; check;
+    a = 16'hFFFF; b = 16'h0001; check;
+    a = 16'h7FFF; b = 16'h0001; check;
+    a = 16'h1234; b = 16'h0101; check;
+    a = 16'hC000; b = 16'h4000; check;
+    a = 16'h0001; b = 16'hFFFE; check;
+
+    // directed: every power of two plus every power of two
+    for (i = 0; i < 16; i = i + 1)
+        for (k = 0; k < 16; k = k + 1) begin
+            a = 16'h0001 << i;
+            b = 16'h0001 << k;
+            check;
+        end
+
+    // known answer: the IPv4 header with the published checksum b861
+    words[0] = 16'h4500; words[1] = 16'h0073; words[2] = 16'h0000; words[3] = 16'h4000;
+    words[4] = 16'h4011; words[5] = 16'h0000; words[6] = 16'hC0A8; words[7] = 16'h0001;
+    words[8] = 16'hC0A8; words[9] = 16'h00C7;
+    running = 16'h0000;
+    for (k = 0; k < 10; k = k + 1) begin
+        a = running;
+        b = words[k];
+        check;
+        running = sum;
+    end
+    checks = checks + 1;
+    if (~running !== 16'hB861) begin
+        $display("IPv4 header checksum %h, expected b861", ~running);
+        errors = errors + 1;
+    end
+
+    // random: uniform pairs, and pairs near the top where the carries are
+    for (i = 0; i < 20000; i = i + 1) begin
+        a = $random(seed);
+        b = $random(seed);
+        if (i % 4 == 0) begin
+            a = a | 16'hF000;
+            b = b | 16'hF000;
+        end
+        check;
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches in %0d checks", errors, checks);
+    $finish;
+end
+
+endmodule
+
+@@ mutant Drops the carry: a + b is worked out in 16 bits
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module oc_add16 (
+    input  wire [15:0] a,
+    input  wire [15:0] b,
+    output wire [15:0] sum
+);
+
+assign sum = a + b;
+
+endmodule
+
+`resetall
+
+@@ mutant Adds 1 to every sum instead of adding the carry
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module oc_add16 (
+    input  wire [15:0] a,
+    input  wire [15:0] b,
+    output wire [15:0] sum
+);
+
+assign sum = a + b + 16'd1;
+
+endmodule
+
+`resetall
+
+@@ mutant Turns minus zero into plus zero: a sum of FFFF comes out as 0000
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module oc_add16 (
+    input  wire [15:0] a,
+    input  wire [15:0] b,
+    output wire [15:0] sum
+);
+
+wire [16:0] t = a + b;
+wire [15:0] s = t[15:0] + t[16];
+
+assign sum = (s == 16'hFFFF) ? 16'h0000 : s;
+
+endmodule
+
+`resetall
+
+@@ mutant Takes the carry from bit 15 of the 16-bit sum instead of from bit 16
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module oc_add16 (
+    input  wire [15:0] a,
+    input  wire [15:0] b,
+    output wire [15:0] sum
+);
+
+wire [15:0] t = a + b;
+
+assign sum = t + t[15];
+
+endmodule
+
+`resetall
+
+@@ hint
+A wire wide enough to hold the carry, and one more addition.
+
+@@ hint
+Declare `wire [16:0] t = a + b;` so that the addition is done in 17 bits, then add `t[16]` back onto `t[15:0]`. For the testbench: try `8000 + 8000` (a carry whose 16-bit sum has bit 15 clear), `FFFF + 8001`, `FFFF + 0000`, a sum with no carry, and the IPv4 header whose checksum is `B861`.
+
+@@ hint
+```verilog
+wire [16:0] t = a + b;
+assign sum = t[15:0] + t[16];
+```

@@ -1,0 +1,6700 @@
+{
+ "design": "baseline",
+ "title": "Stage 10 core (store and forward), fpga_core",
+ "top": "fpga_core",
+ "generated": "2026-11-19 02:45",
+ "vivado": "2025.1.1",
+ "sources": "d410954ee612a9cd",
+ "instances": [
+  {
+   "path": "eth_axis_rx_inst",
+   "module": "eth_axis_rx",
+   "parent": "",
+   "logic": 210,
+   "frame": false
+  },
+  {
+   "path": "eth_axis_tx_inst",
+   "module": "eth_axis_tx",
+   "parent": "",
+   "logic": 208,
+   "frame": false
+  },
+  {
+   "path": "eth_mac_inst",
+   "module": "eth_mac_1g_rgmii_fifo",
+   "parent": "",
+   "logic": 2,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst",
+   "module": "udp_complete",
+   "parent": "",
+   "logic": 26,
+   "frame": false
+  },
+  {
+   "path": "udp_echo_inst",
+   "module": "udp_echo",
+   "parent": "",
+   "logic": 22,
+   "frame": false
+  },
+  {
+   "path": "eth_mac_inst.eth_mac_1g_fifo_inst",
+   "module": "eth_mac_1g_fifo",
+   "parent": "eth_mac_inst",
+   "logic": 32,
+   "frame": false
+  },
+  {
+   "path": "eth_mac_inst.rgmii_phy_if_inst",
+   "module": "rgmii_phy_if",
+   "parent": "eth_mac_inst",
+   "logic": 12,
+   "frame": false
+  },
+  {
+   "path": "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst",
+   "module": "eth_mac_1g",
+   "parent": "eth_mac_inst.eth_mac_1g_fifo_inst",
+   "logic": 0,
+   "frame": false
+  },
+  {
+   "path": "eth_mac_inst.eth_mac_1g_fifo_inst.rx_fifo",
+   "module": "axis_async_fifo",
+   "parent": "eth_mac_inst.eth_mac_1g_fifo_inst",
+   "logic": 200,
+   "frame": true
+  },
+  {
+   "path": "eth_mac_inst.eth_mac_1g_fifo_inst.tx_fifo",
+   "module": "axis_async_fifo",
+   "parent": "eth_mac_inst.eth_mac_1g_fifo_inst",
+   "logic": 202,
+   "frame": true
+  },
+  {
+   "path": "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_rx_inst",
+   "module": "axis_gmii_rx",
+   "parent": "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst",
+   "logic": 141,
+   "frame": false
+  },
+  {
+   "path": "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_tx_inst",
+   "module": "axis_gmii_tx",
+   "parent": "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst",
+   "logic": 136,
+   "frame": false
+  },
+  {
+   "path": "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_rx_inst.eth_crc_8",
+   "module": "lfsr",
+   "parent": "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_rx_inst",
+   "logic": 80,
+   "frame": false
+  },
+  {
+   "path": "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_tx_inst.eth_crc_8",
+   "module": "lfsr",
+   "parent": "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_tx_inst",
+   "logic": 80,
+   "frame": false
+  },
+  {
+   "path": "eth_mac_inst.rgmii_phy_if_inst.clk_oddr_inst",
+   "module": "oddr",
+   "parent": "eth_mac_inst.rgmii_phy_if_inst",
+   "logic": 3,
+   "frame": false
+  },
+  {
+   "path": "eth_mac_inst.rgmii_phy_if_inst.data_iddr_inst",
+   "module": "iddr",
+   "parent": "eth_mac_inst.rgmii_phy_if_inst",
+   "logic": 20,
+   "frame": false
+  },
+  {
+   "path": "eth_mac_inst.rgmii_phy_if_inst.data_oddr_inst",
+   "module": "oddr",
+   "parent": "eth_mac_inst.rgmii_phy_if_inst",
+   "logic": 15,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst.ip_arb_mux_inst",
+   "module": "ip_arb_mux",
+   "parent": "udp_complete_inst",
+   "logic": 371,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst.ip_complete_inst",
+   "module": "ip_complete",
+   "parent": "udp_complete_inst",
+   "logic": 0,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst.udp_inst",
+   "module": "udp",
+   "parent": "udp_complete_inst",
+   "logic": 2,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst.ip_arb_mux_inst.arb_inst",
+   "module": "arbiter",
+   "parent": "udp_complete_inst.ip_arb_mux_inst",
+   "logic": 19,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst.ip_arb_mux_inst.arb_inst.priority_encoder_inst",
+   "module": "priority_encoder",
+   "parent": "udp_complete_inst.ip_arb_mux_inst.arb_inst",
+   "logic": 5,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst.ip_arb_mux_inst.arb_inst.priority_encoder_masked",
+   "module": "priority_encoder",
+   "parent": "udp_complete_inst.ip_arb_mux_inst.arb_inst",
+   "logic": 5,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst.ip_complete_inst.arp_inst",
+   "module": "arp",
+   "parent": "udp_complete_inst.ip_complete_inst",
+   "logic": 549,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst.ip_complete_inst.eth_arb_mux_inst",
+   "module": "eth_arb_mux",
+   "parent": "udp_complete_inst.ip_complete_inst",
+   "logic": 192,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst.ip_complete_inst.eth_demux2_inst",
+   "module": "eth_demux2",
+   "parent": "udp_complete_inst.ip_complete_inst",
+   "logic": 34,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst.ip_complete_inst.ip_inst",
+   "module": "ip",
+   "parent": "udp_complete_inst.ip_complete_inst",
+   "logic": 80,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst.ip_complete_inst.arp_inst.arp_cache_inst",
+   "module": "arp_cache",
+   "parent": "udp_complete_inst.ip_complete_inst.arp_inst",
+   "logic": 216,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst.ip_complete_inst.arp_inst.arp_eth_rx_inst",
+   "module": "arp_eth_rx",
+   "parent": "udp_complete_inst.ip_complete_inst.arp_inst",
+   "logic": 423,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst.ip_complete_inst.arp_inst.arp_eth_tx_inst",
+   "module": "arp_eth_tx",
+   "parent": "udp_complete_inst.ip_complete_inst.arp_inst",
+   "logic": 397,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst.ip_complete_inst.arp_inst.arp_cache_inst.rd_hash",
+   "module": "lfsr",
+   "parent": "udp_complete_inst.ip_complete_inst.arp_inst.arp_cache_inst",
+   "logic": 128,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst.ip_complete_inst.arp_inst.arp_cache_inst.wr_hash",
+   "module": "lfsr",
+   "parent": "udp_complete_inst.ip_complete_inst.arp_inst.arp_cache_inst",
+   "logic": 128,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst.ip_complete_inst.eth_arb_mux_inst.arb_inst",
+   "module": "arbiter",
+   "parent": "udp_complete_inst.ip_complete_inst.eth_arb_mux_inst",
+   "logic": 19,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst.ip_complete_inst.eth_arb_mux_inst.arb_inst.priority_encoder_inst",
+   "module": "priority_encoder",
+   "parent": "udp_complete_inst.ip_complete_inst.eth_arb_mux_inst.arb_inst",
+   "logic": 5,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst.ip_complete_inst.eth_arb_mux_inst.arb_inst.priority_encoder_masked",
+   "module": "priority_encoder",
+   "parent": "udp_complete_inst.ip_complete_inst.eth_arb_mux_inst.arb_inst",
+   "logic": 5,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst.ip_complete_inst.ip_inst.ip_eth_rx_inst",
+   "module": "ip_eth_rx",
+   "parent": "udp_complete_inst.ip_complete_inst.ip_inst",
+   "logic": 516,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst.ip_complete_inst.ip_inst.ip_eth_tx_inst",
+   "module": "ip_eth_tx",
+   "parent": "udp_complete_inst.ip_complete_inst.ip_inst",
+   "logic": 418,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst.ip_complete_inst.ip_inst.ip_eth_rx_inst.hdr_sum_inst",
+   "module": "oc_add16",
+   "parent": "udp_complete_inst.ip_complete_inst.ip_inst.ip_eth_rx_inst",
+   "logic": 2,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst.ip_complete_inst.ip_inst.ip_eth_tx_inst.hdr_sum_inst",
+   "module": "oc_add16",
+   "parent": "udp_complete_inst.ip_complete_inst.ip_inst.ip_eth_tx_inst",
+   "logic": 2,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst.udp_inst.gen_checksum.udp_checksum_gen_inst",
+   "module": "udp_checksum_gen",
+   "parent": "udp_complete_inst.udp_inst",
+   "logic": 707,
+   "frame": true
+  },
+  {
+   "path": "udp_complete_inst.udp_inst.udp_ip_rx_inst",
+   "module": "udp_ip_rx",
+   "parent": "udp_complete_inst.udp_inst",
+   "logic": 503,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst.udp_inst.udp_ip_tx_inst",
+   "module": "udp_ip_tx",
+   "parent": "udp_complete_inst.udp_inst",
+   "logic": 480,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst.udp_inst.gen_checksum.udp_checksum_gen_inst.payload_fifo",
+   "module": "axis_fifo",
+   "parent": "udp_complete_inst.udp_inst.gen_checksum.udp_checksum_gen_inst",
+   "logic": 9,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst.udp_inst.gen_checksum.udp_checksum_gen_inst.payload_fifo.fifo_inst",
+   "module": "fifo_sync",
+   "parent": "udp_complete_inst.udp_inst.gen_checksum.udp_checksum_gen_inst.payload_fifo",
+   "logic": 35,
+   "frame": false
+  },
+  {
+   "path": "udp_complete_inst.udp_inst.gen_checksum.udp_checksum_gen_inst.payload_fifo.fifo_inst.ram_inst",
+   "module": "ram_sdp",
+   "parent": "udp_complete_inst.udp_inst.gen_checksum.udp_checksum_gen_inst.payload_fifo.fifo_inst",
+   "logic": 11,
+   "frame": false
+  },
+  {
+   "path": "udp_echo_inst.udp_payload_fifo",
+   "module": "axis_fifo",
+   "parent": "udp_echo_inst",
+   "logic": 9,
+   "frame": false
+  },
+  {
+   "path": "udp_echo_inst.udp_payload_fifo.fifo_inst",
+   "module": "fifo_sync",
+   "parent": "udp_echo_inst.udp_payload_fifo",
+   "logic": 39,
+   "frame": false
+  },
+  {
+   "path": "udp_echo_inst.udp_payload_fifo.fifo_inst.ram_inst",
+   "module": "ram_sdp",
+   "parent": "udp_echo_inst.udp_payload_fifo.fifo_inst",
+   "logic": 11,
+   "frame": false
+  }
+ ],
+ "top_logic": 16,
+ "modules": {
+  "eth_axis_rx": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "",
+     "rst"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_axis_tdata"
+    ],
+    [
+     "input",
+     "",
+     "s_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "s_axis_tready"
+    ],
+    [
+     "input",
+     "",
+     "s_axis_tlast"
+    ],
+    [
+     "input",
+     "",
+     "s_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_hdr_valid"
+    ],
+    [
+     "input",
+     "",
+     "m_eth_hdr_ready"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_dest_mac"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_src_mac"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_eth_type"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_eth_payload_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_payload_axis_tvalid"
+    ],
+    [
+     "input",
+     "",
+     "m_eth_payload_axis_tready"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_payload_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "busy"
+    ],
+    [
+     "output",
+     "",
+     "error_header_early_termination"
+    ]
+   ],
+   "file": "rtl/eth_axis_rx.v",
+   "problem": {
+    "id": "01-eth-axis-rx",
+    "number": 61,
+    "title": "Peeling off the Ethernet header"
+   }
+  },
+  "eth_axis_tx": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "",
+     "rst"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_hdr_valid"
+    ],
+    [
+     "output",
+     "",
+     "s_eth_hdr_ready"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_eth_dest_mac"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_eth_src_mac"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_eth_type"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_eth_payload_axis_tdata"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_payload_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "s_eth_payload_axis_tready"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_payload_axis_tlast"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "m_axis_tvalid"
+    ],
+    [
+     "input",
+     "",
+     "m_axis_tready"
+    ],
+    [
+     "output",
+     "",
+     "m_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "m_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "busy"
+    ]
+   ],
+   "file": "rtl/eth_axis_tx.v",
+   "problem": {
+    "id": "02-eth-axis-tx",
+    "number": 62,
+    "title": "Putting the header back"
+   }
+  },
+  "eth_mac_1g_rgmii_fifo": {
+   "ports": [
+    [
+     "input",
+     "",
+     "gtx_clk"
+    ],
+    [
+     "input",
+     "",
+     "gtx_clk90"
+    ],
+    [
+     "input",
+     "",
+     "gtx_rst"
+    ],
+    [
+     "input",
+     "",
+     "logic_clk"
+    ],
+    [
+     "input",
+     "",
+     "logic_rst"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "tx_axis_tdata"
+    ],
+    [
+     "input",
+     "",
+     "tx_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "tx_axis_tready"
+    ],
+    [
+     "input",
+     "",
+     "tx_axis_tlast"
+    ],
+    [
+     "input",
+     "",
+     "tx_axis_tuser"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "rx_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "rx_axis_tvalid"
+    ],
+    [
+     "input",
+     "",
+     "rx_axis_tready"
+    ],
+    [
+     "output",
+     "",
+     "rx_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "rx_axis_tuser"
+    ],
+    [
+     "input",
+     "",
+     "rgmii_rx_clk"
+    ],
+    [
+     "input",
+     "[3:0]",
+     "rgmii_rxd"
+    ],
+    [
+     "input",
+     "",
+     "rgmii_rx_ctl"
+    ],
+    [
+     "output",
+     "",
+     "rgmii_tx_clk"
+    ],
+    [
+     "output",
+     "[3:0]",
+     "rgmii_txd"
+    ],
+    [
+     "output",
+     "",
+     "rgmii_tx_ctl"
+    ],
+    [
+     "output",
+     "",
+     "tx_error_underflow"
+    ],
+    [
+     "output",
+     "",
+     "tx_fifo_overflow"
+    ],
+    [
+     "output",
+     "",
+     "tx_fifo_bad_frame"
+    ],
+    [
+     "output",
+     "",
+     "tx_fifo_good_frame"
+    ],
+    [
+     "output",
+     "",
+     "rx_error_bad_frame"
+    ],
+    [
+     "output",
+     "",
+     "rx_error_bad_fcs"
+    ],
+    [
+     "output",
+     "",
+     "rx_fifo_overflow"
+    ],
+    [
+     "output",
+     "",
+     "rx_fifo_bad_frame"
+    ],
+    [
+     "output",
+     "",
+     "rx_fifo_good_frame"
+    ],
+    [
+     "output",
+     "[1:0]",
+     "speed"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "cfg_ifg"
+    ],
+    [
+     "input",
+     "",
+     "cfg_tx_enable"
+    ],
+    [
+     "input",
+     "",
+     "cfg_rx_enable"
+    ]
+   ],
+   "file": "rtl/eth_mac_1g_rgmii_fifo.v",
+   "problem": {
+    "id": "05-rgmii-phy-if",
+    "number": 59,
+    "title": "rgmii_phy_if and the MAC at the pins"
+   }
+  },
+  "udp_complete": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "",
+     "rst"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_hdr_valid"
+    ],
+    [
+     "output",
+     "",
+     "s_eth_hdr_ready"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_eth_dest_mac"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_eth_src_mac"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_eth_type"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_eth_payload_axis_tdata"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_payload_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "s_eth_payload_axis_tready"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_payload_axis_tlast"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_hdr_valid"
+    ],
+    [
+     "input",
+     "",
+     "m_eth_hdr_ready"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_dest_mac"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_src_mac"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_eth_type"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_eth_payload_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_payload_axis_tvalid"
+    ],
+    [
+     "input",
+     "",
+     "m_eth_payload_axis_tready"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_payload_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_payload_axis_tuser"
+    ],
+    [
+     "input",
+     "",
+     "s_ip_hdr_valid"
+    ],
+    [
+     "output",
+     "",
+     "s_ip_hdr_ready"
+    ],
+    [
+     "input",
+     "[5:0]",
+     "s_ip_dscp"
+    ],
+    [
+     "input",
+     "[1:0]",
+     "s_ip_ecn"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_ip_length"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_ip_ttl"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_ip_protocol"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "s_ip_source_ip"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "s_ip_dest_ip"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_ip_payload_axis_tdata"
+    ],
+    [
+     "input",
+     "",
+     "s_ip_payload_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "s_ip_payload_axis_tready"
+    ],
+    [
+     "input",
+     "",
+     "s_ip_payload_axis_tlast"
+    ],
+    [
+     "input",
+     "",
+     "s_ip_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_hdr_valid"
+    ],
+    [
+     "input",
+     "",
+     "m_ip_hdr_ready"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_ip_eth_dest_mac"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_ip_eth_src_mac"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_eth_type"
+    ],
+    [
+     "output",
+     "[3:0]",
+     "m_ip_version"
+    ],
+    [
+     "output",
+     "[3:0]",
+     "m_ip_ihl"
+    ],
+    [
+     "output",
+     "[5:0]",
+     "m_ip_dscp"
+    ],
+    [
+     "output",
+     "[1:0]",
+     "m_ip_ecn"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_length"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_identification"
+    ],
+    [
+     "output",
+     "[2:0]",
+     "m_ip_flags"
+    ],
+    [
+     "output",
+     "[12:0]",
+     "m_ip_fragment_offset"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_ip_ttl"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_ip_protocol"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_header_checksum"
+    ],
+    [
+     "output",
+     "[31:0]",
+     "m_ip_source_ip"
+    ],
+    [
+     "output",
+     "[31:0]",
+     "m_ip_dest_ip"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_ip_payload_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_payload_axis_tvalid"
+    ],
+    [
+     "input",
+     "",
+     "m_ip_payload_axis_tready"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_payload_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_payload_axis_tuser"
+    ],
+    [
+     "input",
+     "",
+     "s_udp_hdr_valid"
+    ],
+    [
+     "output",
+     "",
+     "s_udp_hdr_ready"
+    ],
+    [
+     "input",
+     "[5:0]",
+     "s_udp_ip_dscp"
+    ],
+    [
+     "input",
+     "[1:0]",
+     "s_udp_ip_ecn"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_udp_ip_ttl"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "s_udp_ip_source_ip"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "s_udp_ip_dest_ip"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_udp_source_port"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_udp_dest_port"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_udp_length"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_udp_checksum"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_udp_payload_axis_tdata"
+    ],
+    [
+     "input",
+     "",
+     "s_udp_payload_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "s_udp_payload_axis_tready"
+    ],
+    [
+     "input",
+     "",
+     "s_udp_payload_axis_tlast"
+    ],
+    [
+     "input",
+     "",
+     "s_udp_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "m_udp_hdr_valid"
+    ],
+    [
+     "input",
+     "",
+     "m_udp_hdr_ready"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_udp_eth_dest_mac"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_udp_eth_src_mac"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_eth_type"
+    ],
+    [
+     "output",
+     "[3:0]",
+     "m_udp_ip_version"
+    ],
+    [
+     "output",
+     "[3:0]",
+     "m_udp_ip_ihl"
+    ],
+    [
+     "output",
+     "[5:0]",
+     "m_udp_ip_dscp"
+    ],
+    [
+     "output",
+     "[1:0]",
+     "m_udp_ip_ecn"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_ip_length"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_ip_identification"
+    ],
+    [
+     "output",
+     "[2:0]",
+     "m_udp_ip_flags"
+    ],
+    [
+     "output",
+     "[12:0]",
+     "m_udp_ip_fragment_offset"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_udp_ip_ttl"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_udp_ip_protocol"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_ip_header_checksum"
+    ],
+    [
+     "output",
+     "[31:0]",
+     "m_udp_ip_source_ip"
+    ],
+    [
+     "output",
+     "[31:0]",
+     "m_udp_ip_dest_ip"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_source_port"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_dest_port"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_length"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_checksum"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_udp_payload_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "m_udp_payload_axis_tvalid"
+    ],
+    [
+     "input",
+     "",
+     "m_udp_payload_axis_tready"
+    ],
+    [
+     "output",
+     "",
+     "m_udp_payload_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "m_udp_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "ip_rx_busy"
+    ],
+    [
+     "output",
+     "",
+     "ip_tx_busy"
+    ],
+    [
+     "output",
+     "",
+     "udp_rx_busy"
+    ],
+    [
+     "output",
+     "",
+     "udp_tx_busy"
+    ],
+    [
+     "output",
+     "",
+     "ip_rx_error_header_early_termination"
+    ],
+    [
+     "output",
+     "",
+     "ip_rx_error_payload_early_termination"
+    ],
+    [
+     "output",
+     "",
+     "ip_rx_error_invalid_header"
+    ],
+    [
+     "output",
+     "",
+     "ip_rx_error_invalid_checksum"
+    ],
+    [
+     "output",
+     "",
+     "ip_tx_error_payload_early_termination"
+    ],
+    [
+     "output",
+     "",
+     "ip_tx_error_arp_failed"
+    ],
+    [
+     "output",
+     "",
+     "udp_rx_error_header_early_termination"
+    ],
+    [
+     "output",
+     "",
+     "udp_rx_error_payload_early_termination"
+    ],
+    [
+     "output",
+     "",
+     "udp_tx_error_payload_early_termination"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "local_mac"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "local_ip"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "gateway_ip"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "subnet_mask"
+    ],
+    [
+     "input",
+     "",
+     "clear_arp_cache"
+    ]
+   ],
+   "file": "rtl/udp_complete.v",
+   "problem": {
+    "id": "07-udp-complete",
+    "number": 87,
+    "title": "The UDP/IPv4 stack, complete"
+   }
+  },
+  "udp_echo": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "",
+     "rst"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "local_ip"
+    ],
+    [
+     "input",
+     "",
+     "s_udp_hdr_valid"
+    ],
+    [
+     "output",
+     "",
+     "s_udp_hdr_ready"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "s_udp_ip_source_ip"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_udp_source_port"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_udp_dest_port"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_udp_length"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_udp_payload_axis_tdata"
+    ],
+    [
+     "input",
+     "",
+     "s_udp_payload_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "s_udp_payload_axis_tready"
+    ],
+    [
+     "input",
+     "",
+     "s_udp_payload_axis_tlast"
+    ],
+    [
+     "input",
+     "",
+     "s_udp_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "m_udp_hdr_valid"
+    ],
+    [
+     "input",
+     "",
+     "m_udp_hdr_ready"
+    ],
+    [
+     "output",
+     "[5:0]",
+     "m_udp_ip_dscp"
+    ],
+    [
+     "output",
+     "[1:0]",
+     "m_udp_ip_ecn"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_udp_ip_ttl"
+    ],
+    [
+     "output",
+     "[31:0]",
+     "m_udp_ip_source_ip"
+    ],
+    [
+     "output",
+     "[31:0]",
+     "m_udp_ip_dest_ip"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_source_port"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_dest_port"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_length"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_checksum"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_udp_payload_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "m_udp_payload_axis_tvalid"
+    ],
+    [
+     "input",
+     "",
+     "m_udp_payload_axis_tready"
+    ],
+    [
+     "output",
+     "",
+     "m_udp_payload_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "m_udp_payload_axis_tuser"
+    ]
+   ],
+   "file": "none: a module of the course's own",
+   "problem": {
+    "id": "01-udp-echo",
+    "number": 88,
+    "title": "UDP echo: turning a datagram around"
+   }
+  },
+  "eth_mac_1g_fifo": {
+   "ports": [
+    [
+     "input",
+     "",
+     "rx_clk"
+    ],
+    [
+     "input",
+     "",
+     "rx_rst"
+    ],
+    [
+     "input",
+     "",
+     "tx_clk"
+    ],
+    [
+     "input",
+     "",
+     "tx_rst"
+    ],
+    [
+     "input",
+     "",
+     "logic_clk"
+    ],
+    [
+     "input",
+     "",
+     "logic_rst"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "tx_axis_tdata"
+    ],
+    [
+     "input",
+     "",
+     "tx_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "tx_axis_tready"
+    ],
+    [
+     "input",
+     "",
+     "tx_axis_tlast"
+    ],
+    [
+     "input",
+     "",
+     "tx_axis_tuser"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "rx_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "rx_axis_tvalid"
+    ],
+    [
+     "input",
+     "",
+     "rx_axis_tready"
+    ],
+    [
+     "output",
+     "",
+     "rx_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "rx_axis_tuser"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "gmii_rxd"
+    ],
+    [
+     "input",
+     "",
+     "gmii_rx_dv"
+    ],
+    [
+     "input",
+     "",
+     "gmii_rx_er"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "gmii_txd"
+    ],
+    [
+     "output",
+     "",
+     "gmii_tx_en"
+    ],
+    [
+     "output",
+     "",
+     "gmii_tx_er"
+    ],
+    [
+     "output",
+     "",
+     "tx_error_underflow"
+    ],
+    [
+     "output",
+     "",
+     "tx_fifo_overflow"
+    ],
+    [
+     "output",
+     "",
+     "tx_fifo_bad_frame"
+    ],
+    [
+     "output",
+     "",
+     "tx_fifo_good_frame"
+    ],
+    [
+     "output",
+     "",
+     "rx_error_bad_frame"
+    ],
+    [
+     "output",
+     "",
+     "rx_error_bad_fcs"
+    ],
+    [
+     "output",
+     "",
+     "rx_fifo_overflow"
+    ],
+    [
+     "output",
+     "",
+     "rx_fifo_bad_frame"
+    ],
+    [
+     "output",
+     "",
+     "rx_fifo_good_frame"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "cfg_ifg"
+    ],
+    [
+     "input",
+     "",
+     "cfg_tx_enable"
+    ],
+    [
+     "input",
+     "",
+     "cfg_rx_enable"
+    ]
+   ],
+   "file": "rtl/eth_mac_1g_fifo.v",
+   "problem": {
+    "id": "08-eth-mac-1g-fifo",
+    "number": 53,
+    "title": "eth_mac_1g_fifo: three clocks"
+   }
+  },
+  "rgmii_phy_if": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "",
+     "clk90"
+    ],
+    [
+     "input",
+     "",
+     "rst"
+    ],
+    [
+     "output",
+     "",
+     "mac_gmii_rx_clk"
+    ],
+    [
+     "output",
+     "",
+     "mac_gmii_rx_rst"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "mac_gmii_rxd"
+    ],
+    [
+     "output",
+     "",
+     "mac_gmii_rx_dv"
+    ],
+    [
+     "output",
+     "",
+     "mac_gmii_rx_er"
+    ],
+    [
+     "output",
+     "",
+     "mac_gmii_tx_clk"
+    ],
+    [
+     "output",
+     "",
+     "mac_gmii_tx_rst"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "mac_gmii_txd"
+    ],
+    [
+     "input",
+     "",
+     "mac_gmii_tx_en"
+    ],
+    [
+     "input",
+     "",
+     "mac_gmii_tx_er"
+    ],
+    [
+     "input",
+     "",
+     "phy_rgmii_rx_clk"
+    ],
+    [
+     "input",
+     "[3:0]",
+     "phy_rgmii_rxd"
+    ],
+    [
+     "input",
+     "",
+     "phy_rgmii_rx_ctl"
+    ],
+    [
+     "output",
+     "",
+     "phy_rgmii_tx_clk"
+    ],
+    [
+     "output",
+     "[3:0]",
+     "phy_rgmii_txd"
+    ],
+    [
+     "output",
+     "",
+     "phy_rgmii_tx_ctl"
+    ]
+   ],
+   "file": "rtl/rgmii_phy_if.v",
+   "problem": {
+    "id": "05-rgmii-phy-if",
+    "number": 59,
+    "title": "rgmii_phy_if and the MAC at the pins"
+   }
+  },
+  "eth_mac_1g": {
+   "ports": [
+    [
+     "input",
+     "",
+     "rx_clk"
+    ],
+    [
+     "input",
+     "",
+     "rx_rst"
+    ],
+    [
+     "input",
+     "",
+     "tx_clk"
+    ],
+    [
+     "input",
+     "",
+     "tx_rst"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "tx_axis_tdata"
+    ],
+    [
+     "input",
+     "",
+     "tx_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "tx_axis_tready"
+    ],
+    [
+     "input",
+     "",
+     "tx_axis_tlast"
+    ],
+    [
+     "input",
+     "",
+     "tx_axis_tuser"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "rx_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "rx_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "rx_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "rx_axis_tuser"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "gmii_rxd"
+    ],
+    [
+     "input",
+     "",
+     "gmii_rx_dv"
+    ],
+    [
+     "input",
+     "",
+     "gmii_rx_er"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "gmii_txd"
+    ],
+    [
+     "output",
+     "",
+     "gmii_tx_en"
+    ],
+    [
+     "output",
+     "",
+     "gmii_tx_er"
+    ],
+    [
+     "output",
+     "",
+     "tx_start_packet"
+    ],
+    [
+     "output",
+     "",
+     "tx_error_underflow"
+    ],
+    [
+     "output",
+     "",
+     "rx_start_packet"
+    ],
+    [
+     "output",
+     "",
+     "rx_error_bad_frame"
+    ],
+    [
+     "output",
+     "",
+     "rx_error_bad_fcs"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "cfg_ifg"
+    ],
+    [
+     "input",
+     "",
+     "cfg_tx_enable"
+    ],
+    [
+     "input",
+     "",
+     "cfg_rx_enable"
+    ]
+   ],
+   "file": "rtl/eth_mac_1g.v",
+   "problem": {
+    "id": "09-tb-uvm-mac",
+    "number": 54,
+    "title": "A UVM testbench for the MAC"
+   }
+  },
+  "axis_async_fifo": {
+   "ports": [
+    [
+     "input",
+     "",
+     "s_clk"
+    ],
+    [
+     "input",
+     "",
+     "s_rst"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_axis_tdata"
+    ],
+    [
+     "input",
+     "",
+     "s_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "s_axis_tready"
+    ],
+    [
+     "input",
+     "",
+     "s_axis_tlast"
+    ],
+    [
+     "input",
+     "",
+     "s_axis_tuser"
+    ],
+    [
+     "input",
+     "",
+     "m_clk"
+    ],
+    [
+     "input",
+     "",
+     "m_rst"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "m_axis_tvalid"
+    ],
+    [
+     "input",
+     "",
+     "m_axis_tready"
+    ],
+    [
+     "output",
+     "",
+     "m_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "m_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "s_status_overflow"
+    ],
+    [
+     "output",
+     "",
+     "s_status_bad_frame"
+    ],
+    [
+     "output",
+     "",
+     "s_status_good_frame"
+    ]
+   ],
+   "file": "lib/axis/rtl/axis_async_fifo.v",
+   "problem": {
+    "id": "07-async-fifo-drop",
+    "number": 52,
+    "title": "A FIFO that drops instead of waiting"
+   }
+  },
+  "axis_gmii_rx": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "",
+     "rst"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "gmii_rxd"
+    ],
+    [
+     "input",
+     "",
+     "gmii_rx_dv"
+    ],
+    [
+     "input",
+     "",
+     "gmii_rx_er"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "m_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "m_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "m_axis_tuser"
+    ],
+    [
+     "input",
+     "",
+     "cfg_rx_enable"
+    ],
+    [
+     "output",
+     "",
+     "start_packet"
+    ],
+    [
+     "output",
+     "",
+     "error_bad_frame"
+    ],
+    [
+     "output",
+     "",
+     "error_bad_fcs"
+    ]
+   ],
+   "file": "rtl/axis_gmii_rx.v",
+   "problem": {
+    "id": "05-axis-gmii-rx",
+    "number": 50,
+    "title": "axis_gmii_rx, the whole receiver"
+   }
+  },
+  "axis_gmii_tx": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "",
+     "rst"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_axis_tdata"
+    ],
+    [
+     "input",
+     "",
+     "s_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "s_axis_tready"
+    ],
+    [
+     "input",
+     "",
+     "s_axis_tlast"
+    ],
+    [
+     "input",
+     "",
+     "s_axis_tuser"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "gmii_txd"
+    ],
+    [
+     "output",
+     "",
+     "gmii_tx_en"
+    ],
+    [
+     "output",
+     "",
+     "gmii_tx_er"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "cfg_ifg"
+    ],
+    [
+     "input",
+     "",
+     "cfg_tx_enable"
+    ],
+    [
+     "output",
+     "",
+     "start_packet"
+    ],
+    [
+     "output",
+     "",
+     "error_underflow"
+    ]
+   ],
+   "file": "rtl/axis_gmii_tx.v",
+   "problem": {
+    "id": "08-tb-sv-queues",
+    "number": 45,
+    "title": "A SystemVerilog testbench: queues"
+   }
+  },
+  "lfsr": {
+   "ports": [
+    [
+     "input",
+     "[DATA_WIDTH-1:0]",
+     "data_in"
+    ],
+    [
+     "input",
+     "[LFSR_WIDTH-1:0]",
+     "state_in"
+    ],
+    [
+     "output",
+     "[DATA_WIDTH-1:0]",
+     "data_out"
+    ],
+    [
+     "output",
+     "[LFSR_WIDTH-1:0]",
+     "state_out"
+    ]
+   ],
+   "file": "rtl/lfsr.v",
+   "problem": {
+    "id": "09-lfsr-full",
+    "number": 35,
+    "title": "The whole lfsr: Fibonacci, feed forward and the bits shifted out"
+   }
+  },
+  "oddr": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "[WIDTH-1:0]",
+     "d1"
+    ],
+    [
+     "input",
+     "[WIDTH-1:0]",
+     "d2"
+    ],
+    [
+     "output",
+     "[WIDTH-1:0]",
+     "q"
+    ]
+   ],
+   "file": "rtl/oddr.v",
+   "problem": {
+    "id": "01-ddr-basics",
+    "number": 55,
+    "title": "Data on both clock edges"
+   }
+  },
+  "iddr": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "[WIDTH-1:0]",
+     "d"
+    ],
+    [
+     "output",
+     "[WIDTH-1:0]",
+     "q1"
+    ],
+    [
+     "output",
+     "[WIDTH-1:0]",
+     "q2"
+    ]
+   ],
+   "file": "rtl/iddr.v",
+   "problem": {
+    "id": "04-vendor-primitives",
+    "number": 58,
+    "title": "Vendor primitives behind a parameter"
+   }
+  },
+  "ip_arb_mux": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "",
+     "rst"
+    ],
+    [
+     "input",
+     "[S_COUNT-1:0]",
+     "s_ip_hdr_valid"
+    ],
+    [
+     "output",
+     "[S_COUNT-1:0]",
+     "s_ip_hdr_ready"
+    ],
+    [
+     "input",
+     "[S_COUNT*48-1:0]",
+     "s_eth_dest_mac"
+    ],
+    [
+     "input",
+     "[S_COUNT*48-1:0]",
+     "s_eth_src_mac"
+    ],
+    [
+     "input",
+     "[S_COUNT*16-1:0]",
+     "s_eth_type"
+    ],
+    [
+     "input",
+     "[S_COUNT*4-1:0]",
+     "s_ip_version"
+    ],
+    [
+     "input",
+     "[S_COUNT*4-1:0]",
+     "s_ip_ihl"
+    ],
+    [
+     "input",
+     "[S_COUNT*6-1:0]",
+     "s_ip_dscp"
+    ],
+    [
+     "input",
+     "[S_COUNT*2-1:0]",
+     "s_ip_ecn"
+    ],
+    [
+     "input",
+     "[S_COUNT*16-1:0]",
+     "s_ip_length"
+    ],
+    [
+     "input",
+     "[S_COUNT*16-1:0]",
+     "s_ip_identification"
+    ],
+    [
+     "input",
+     "[S_COUNT*3-1:0]",
+     "s_ip_flags"
+    ],
+    [
+     "input",
+     "[S_COUNT*13-1:0]",
+     "s_ip_fragment_offset"
+    ],
+    [
+     "input",
+     "[S_COUNT*8-1:0]",
+     "s_ip_ttl"
+    ],
+    [
+     "input",
+     "[S_COUNT*8-1:0]",
+     "s_ip_protocol"
+    ],
+    [
+     "input",
+     "[S_COUNT*16-1:0]",
+     "s_ip_header_checksum"
+    ],
+    [
+     "input",
+     "[S_COUNT*32-1:0]",
+     "s_ip_source_ip"
+    ],
+    [
+     "input",
+     "[S_COUNT*32-1:0]",
+     "s_ip_dest_ip"
+    ],
+    [
+     "input",
+     "[S_COUNT*8-1:0]",
+     "s_ip_payload_axis_tdata"
+    ],
+    [
+     "input",
+     "[S_COUNT-1:0]",
+     "s_ip_payload_axis_tvalid"
+    ],
+    [
+     "output",
+     "[S_COUNT-1:0]",
+     "s_ip_payload_axis_tready"
+    ],
+    [
+     "input",
+     "[S_COUNT-1:0]",
+     "s_ip_payload_axis_tlast"
+    ],
+    [
+     "input",
+     "[S_COUNT-1:0]",
+     "s_ip_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_hdr_valid"
+    ],
+    [
+     "input",
+     "",
+     "m_ip_hdr_ready"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_dest_mac"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_src_mac"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_eth_type"
+    ],
+    [
+     "output",
+     "[3:0]",
+     "m_ip_version"
+    ],
+    [
+     "output",
+     "[3:0]",
+     "m_ip_ihl"
+    ],
+    [
+     "output",
+     "[5:0]",
+     "m_ip_dscp"
+    ],
+    [
+     "output",
+     "[1:0]",
+     "m_ip_ecn"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_length"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_identification"
+    ],
+    [
+     "output",
+     "[2:0]",
+     "m_ip_flags"
+    ],
+    [
+     "output",
+     "[12:0]",
+     "m_ip_fragment_offset"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_ip_ttl"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_ip_protocol"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_header_checksum"
+    ],
+    [
+     "output",
+     "[31:0]",
+     "m_ip_source_ip"
+    ],
+    [
+     "output",
+     "[31:0]",
+     "m_ip_dest_ip"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_ip_payload_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_payload_axis_tvalid"
+    ],
+    [
+     "input",
+     "",
+     "m_ip_payload_axis_tready"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_payload_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_payload_axis_tuser"
+    ]
+   ],
+   "file": "rtl/ip_arb_mux.v",
+   "problem": {
+    "id": "07-udp-complete",
+    "number": 87,
+    "title": "The UDP/IPv4 stack, complete"
+   }
+  },
+  "ip_complete": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "",
+     "rst"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_hdr_valid"
+    ],
+    [
+     "output",
+     "",
+     "s_eth_hdr_ready"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_eth_dest_mac"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_eth_src_mac"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_eth_type"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_eth_payload_axis_tdata"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_payload_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "s_eth_payload_axis_tready"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_payload_axis_tlast"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_hdr_valid"
+    ],
+    [
+     "input",
+     "",
+     "m_eth_hdr_ready"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_dest_mac"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_src_mac"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_eth_type"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_eth_payload_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_payload_axis_tvalid"
+    ],
+    [
+     "input",
+     "",
+     "m_eth_payload_axis_tready"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_payload_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_payload_axis_tuser"
+    ],
+    [
+     "input",
+     "",
+     "s_ip_hdr_valid"
+    ],
+    [
+     "output",
+     "",
+     "s_ip_hdr_ready"
+    ],
+    [
+     "input",
+     "[5:0]",
+     "s_ip_dscp"
+    ],
+    [
+     "input",
+     "[1:0]",
+     "s_ip_ecn"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_ip_length"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_ip_ttl"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_ip_protocol"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "s_ip_source_ip"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "s_ip_dest_ip"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_ip_payload_axis_tdata"
+    ],
+    [
+     "input",
+     "",
+     "s_ip_payload_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "s_ip_payload_axis_tready"
+    ],
+    [
+     "input",
+     "",
+     "s_ip_payload_axis_tlast"
+    ],
+    [
+     "input",
+     "",
+     "s_ip_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_hdr_valid"
+    ],
+    [
+     "input",
+     "",
+     "m_ip_hdr_ready"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_ip_eth_dest_mac"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_ip_eth_src_mac"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_eth_type"
+    ],
+    [
+     "output",
+     "[3:0]",
+     "m_ip_version"
+    ],
+    [
+     "output",
+     "[3:0]",
+     "m_ip_ihl"
+    ],
+    [
+     "output",
+     "[5:0]",
+     "m_ip_dscp"
+    ],
+    [
+     "output",
+     "[1:0]",
+     "m_ip_ecn"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_length"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_identification"
+    ],
+    [
+     "output",
+     "[2:0]",
+     "m_ip_flags"
+    ],
+    [
+     "output",
+     "[12:0]",
+     "m_ip_fragment_offset"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_ip_ttl"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_ip_protocol"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_header_checksum"
+    ],
+    [
+     "output",
+     "[31:0]",
+     "m_ip_source_ip"
+    ],
+    [
+     "output",
+     "[31:0]",
+     "m_ip_dest_ip"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_ip_payload_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_payload_axis_tvalid"
+    ],
+    [
+     "input",
+     "",
+     "m_ip_payload_axis_tready"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_payload_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "rx_busy"
+    ],
+    [
+     "output",
+     "",
+     "tx_busy"
+    ],
+    [
+     "output",
+     "",
+     "rx_error_header_early_termination"
+    ],
+    [
+     "output",
+     "",
+     "rx_error_payload_early_termination"
+    ],
+    [
+     "output",
+     "",
+     "rx_error_invalid_header"
+    ],
+    [
+     "output",
+     "",
+     "rx_error_invalid_checksum"
+    ],
+    [
+     "output",
+     "",
+     "tx_error_payload_early_termination"
+    ],
+    [
+     "output",
+     "",
+     "tx_error_arp_failed"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "local_mac"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "local_ip"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "gateway_ip"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "subnet_mask"
+    ],
+    [
+     "input",
+     "",
+     "clear_arp_cache"
+    ]
+   ],
+   "file": "rtl/ip_complete.v",
+   "problem": {
+    "id": "08-ip-complete",
+    "number": 80,
+    "title": "The IPv4 layer, complete"
+   }
+  },
+  "udp": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "",
+     "rst"
+    ],
+    [
+     "input",
+     "",
+     "s_ip_hdr_valid"
+    ],
+    [
+     "output",
+     "",
+     "s_ip_hdr_ready"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_ip_eth_dest_mac"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_ip_eth_src_mac"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_ip_eth_type"
+    ],
+    [
+     "input",
+     "[3:0]",
+     "s_ip_version"
+    ],
+    [
+     "input",
+     "[3:0]",
+     "s_ip_ihl"
+    ],
+    [
+     "input",
+     "[5:0]",
+     "s_ip_dscp"
+    ],
+    [
+     "input",
+     "[1:0]",
+     "s_ip_ecn"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_ip_length"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_ip_identification"
+    ],
+    [
+     "input",
+     "[2:0]",
+     "s_ip_flags"
+    ],
+    [
+     "input",
+     "[12:0]",
+     "s_ip_fragment_offset"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_ip_ttl"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_ip_protocol"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_ip_header_checksum"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "s_ip_source_ip"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "s_ip_dest_ip"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_ip_payload_axis_tdata"
+    ],
+    [
+     "input",
+     "",
+     "s_ip_payload_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "s_ip_payload_axis_tready"
+    ],
+    [
+     "input",
+     "",
+     "s_ip_payload_axis_tlast"
+    ],
+    [
+     "input",
+     "",
+     "s_ip_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_hdr_valid"
+    ],
+    [
+     "input",
+     "",
+     "m_ip_hdr_ready"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_ip_eth_dest_mac"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_ip_eth_src_mac"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_eth_type"
+    ],
+    [
+     "output",
+     "[3:0]",
+     "m_ip_version"
+    ],
+    [
+     "output",
+     "[3:0]",
+     "m_ip_ihl"
+    ],
+    [
+     "output",
+     "[5:0]",
+     "m_ip_dscp"
+    ],
+    [
+     "output",
+     "[1:0]",
+     "m_ip_ecn"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_length"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_identification"
+    ],
+    [
+     "output",
+     "[2:0]",
+     "m_ip_flags"
+    ],
+    [
+     "output",
+     "[12:0]",
+     "m_ip_fragment_offset"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_ip_ttl"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_ip_protocol"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_header_checksum"
+    ],
+    [
+     "output",
+     "[31:0]",
+     "m_ip_source_ip"
+    ],
+    [
+     "output",
+     "[31:0]",
+     "m_ip_dest_ip"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_ip_payload_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_payload_axis_tvalid"
+    ],
+    [
+     "input",
+     "",
+     "m_ip_payload_axis_tready"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_payload_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_payload_axis_tuser"
+    ],
+    [
+     "input",
+     "",
+     "s_udp_hdr_valid"
+    ],
+    [
+     "output",
+     "",
+     "s_udp_hdr_ready"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_udp_eth_dest_mac"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_udp_eth_src_mac"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_udp_eth_type"
+    ],
+    [
+     "input",
+     "[3:0]",
+     "s_udp_ip_version"
+    ],
+    [
+     "input",
+     "[3:0]",
+     "s_udp_ip_ihl"
+    ],
+    [
+     "input",
+     "[5:0]",
+     "s_udp_ip_dscp"
+    ],
+    [
+     "input",
+     "[1:0]",
+     "s_udp_ip_ecn"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_udp_ip_identification"
+    ],
+    [
+     "input",
+     "[2:0]",
+     "s_udp_ip_flags"
+    ],
+    [
+     "input",
+     "[12:0]",
+     "s_udp_ip_fragment_offset"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_udp_ip_ttl"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_udp_ip_header_checksum"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "s_udp_ip_source_ip"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "s_udp_ip_dest_ip"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_udp_source_port"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_udp_dest_port"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_udp_length"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_udp_checksum"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_udp_payload_axis_tdata"
+    ],
+    [
+     "input",
+     "",
+     "s_udp_payload_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "s_udp_payload_axis_tready"
+    ],
+    [
+     "input",
+     "",
+     "s_udp_payload_axis_tlast"
+    ],
+    [
+     "input",
+     "",
+     "s_udp_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "m_udp_hdr_valid"
+    ],
+    [
+     "input",
+     "",
+     "m_udp_hdr_ready"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_udp_eth_dest_mac"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_udp_eth_src_mac"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_eth_type"
+    ],
+    [
+     "output",
+     "[3:0]",
+     "m_udp_ip_version"
+    ],
+    [
+     "output",
+     "[3:0]",
+     "m_udp_ip_ihl"
+    ],
+    [
+     "output",
+     "[5:0]",
+     "m_udp_ip_dscp"
+    ],
+    [
+     "output",
+     "[1:0]",
+     "m_udp_ip_ecn"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_ip_length"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_ip_identification"
+    ],
+    [
+     "output",
+     "[2:0]",
+     "m_udp_ip_flags"
+    ],
+    [
+     "output",
+     "[12:0]",
+     "m_udp_ip_fragment_offset"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_udp_ip_ttl"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_udp_ip_protocol"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_ip_header_checksum"
+    ],
+    [
+     "output",
+     "[31:0]",
+     "m_udp_ip_source_ip"
+    ],
+    [
+     "output",
+     "[31:0]",
+     "m_udp_ip_dest_ip"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_source_port"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_dest_port"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_length"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_checksum"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_udp_payload_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "m_udp_payload_axis_tvalid"
+    ],
+    [
+     "input",
+     "",
+     "m_udp_payload_axis_tready"
+    ],
+    [
+     "output",
+     "",
+     "m_udp_payload_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "m_udp_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "rx_busy"
+    ],
+    [
+     "output",
+     "",
+     "tx_busy"
+    ],
+    [
+     "output",
+     "",
+     "rx_error_header_early_termination"
+    ],
+    [
+     "output",
+     "",
+     "rx_error_payload_early_termination"
+    ],
+    [
+     "output",
+     "",
+     "tx_error_payload_early_termination"
+    ]
+   ],
+   "file": "rtl/udp.v",
+   "problem": {
+    "id": "06-udp",
+    "number": 86,
+    "title": "The UDP layer, and a choice"
+   }
+  },
+  "arbiter": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "",
+     "rst"
+    ],
+    [
+     "input",
+     "[PORTS-1:0]",
+     "request"
+    ],
+    [
+     "input",
+     "[PORTS-1:0]",
+     "acknowledge"
+    ],
+    [
+     "output",
+     "[PORTS-1:0]",
+     "grant"
+    ],
+    [
+     "output",
+     "",
+     "grant_valid"
+    ],
+    [
+     "output",
+     "[$clog2(PORTS)-1:0]",
+     "grant_encoded"
+    ]
+   ],
+   "file": "lib/axis/rtl/arbiter.v",
+   "problem": {
+    "id": "12-arbiter-block",
+    "number": 12,
+    "title": "Arbiters that hold the grant"
+   }
+  },
+  "priority_encoder": {
+   "ports": [
+    [
+     "input",
+     "[WIDTH-1:0]",
+     "input_unencoded"
+    ],
+    [
+     "output",
+     "",
+     "output_valid"
+    ],
+    [
+     "output",
+     "[$clog2(WIDTH)-1:0]",
+     "output_encoded"
+    ],
+    [
+     "output",
+     "[WIDTH-1:0]",
+     "output_unencoded"
+    ]
+   ],
+   "file": "lib/axis/rtl/priority_encoder.v",
+   "problem": {
+    "id": "10-priority-encoder",
+    "number": 10,
+    "title": "Priority encoders: casez and loops"
+   }
+  },
+  "arp": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "",
+     "rst"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_hdr_valid"
+    ],
+    [
+     "output",
+     "",
+     "s_eth_hdr_ready"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_eth_dest_mac"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_eth_src_mac"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_eth_type"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_eth_payload_axis_tdata"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_payload_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "s_eth_payload_axis_tready"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_payload_axis_tlast"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_hdr_valid"
+    ],
+    [
+     "input",
+     "",
+     "m_eth_hdr_ready"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_dest_mac"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_src_mac"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_eth_type"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_eth_payload_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_payload_axis_tvalid"
+    ],
+    [
+     "input",
+     "",
+     "m_eth_payload_axis_tready"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_payload_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_payload_axis_tuser"
+    ],
+    [
+     "input",
+     "",
+     "arp_request_valid"
+    ],
+    [
+     "output",
+     "",
+     "arp_request_ready"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "arp_request_ip"
+    ],
+    [
+     "output",
+     "",
+     "arp_response_valid"
+    ],
+    [
+     "input",
+     "",
+     "arp_response_ready"
+    ],
+    [
+     "output",
+     "",
+     "arp_response_error"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "arp_response_mac"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "local_mac"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "local_ip"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "gateway_ip"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "subnet_mask"
+    ],
+    [
+     "input",
+     "",
+     "clear_cache"
+    ]
+   ],
+   "file": "rtl/arp.v",
+   "problem": {
+    "id": "07-gateway",
+    "number": 79,
+    "title": "The subnet and the gateway"
+   }
+  },
+  "eth_arb_mux": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "",
+     "rst"
+    ],
+    [
+     "input",
+     "[S_COUNT-1:0]",
+     "s_eth_hdr_valid"
+    ],
+    [
+     "output",
+     "[S_COUNT-1:0]",
+     "s_eth_hdr_ready"
+    ],
+    [
+     "input",
+     "[S_COUNT*48-1:0]",
+     "s_eth_dest_mac"
+    ],
+    [
+     "input",
+     "[S_COUNT*48-1:0]",
+     "s_eth_src_mac"
+    ],
+    [
+     "input",
+     "[S_COUNT*16-1:0]",
+     "s_eth_type"
+    ],
+    [
+     "input",
+     "[S_COUNT*8-1:0]",
+     "s_eth_payload_axis_tdata"
+    ],
+    [
+     "input",
+     "[S_COUNT-1:0]",
+     "s_eth_payload_axis_tvalid"
+    ],
+    [
+     "output",
+     "[S_COUNT-1:0]",
+     "s_eth_payload_axis_tready"
+    ],
+    [
+     "input",
+     "[S_COUNT-1:0]",
+     "s_eth_payload_axis_tlast"
+    ],
+    [
+     "input",
+     "[S_COUNT-1:0]",
+     "s_eth_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_hdr_valid"
+    ],
+    [
+     "input",
+     "",
+     "m_eth_hdr_ready"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_dest_mac"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_src_mac"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_eth_type"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_eth_payload_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_payload_axis_tvalid"
+    ],
+    [
+     "input",
+     "",
+     "m_eth_payload_axis_tready"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_payload_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_payload_axis_tuser"
+    ]
+   ],
+   "file": "rtl/eth_arb_mux.v",
+   "problem": {
+    "id": "04-eth-arb-mux",
+    "number": 64,
+    "title": "Two senders, one frame at a time"
+   }
+  },
+  "eth_demux2": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "",
+     "rst"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_hdr_valid"
+    ],
+    [
+     "output",
+     "",
+     "s_eth_hdr_ready"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_eth_dest_mac"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_eth_src_mac"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_eth_type"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_eth_payload_axis_tdata"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_payload_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "s_eth_payload_axis_tready"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_payload_axis_tlast"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_eth_hdr_valid"
+    ],
+    [
+     "input",
+     "",
+     "m_ip_eth_hdr_ready"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_ip_eth_dest_mac"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_ip_eth_src_mac"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_eth_type"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_ip_eth_payload_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_eth_payload_axis_tvalid"
+    ],
+    [
+     "input",
+     "",
+     "m_ip_eth_payload_axis_tready"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_eth_payload_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_eth_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "m_arp_eth_hdr_valid"
+    ],
+    [
+     "input",
+     "",
+     "m_arp_eth_hdr_ready"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_arp_eth_dest_mac"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_arp_eth_src_mac"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_arp_eth_type"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_arp_eth_payload_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "m_arp_eth_payload_axis_tvalid"
+    ],
+    [
+     "input",
+     "",
+     "m_arp_eth_payload_axis_tready"
+    ],
+    [
+     "output",
+     "",
+     "m_arp_eth_payload_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "m_arp_eth_payload_axis_tuser"
+    ]
+   ],
+   "file": "none: a module of the course's own",
+   "problem": {
+    "id": "03-ethertype-demux",
+    "number": 63,
+    "title": "IPv4 or ARP: choosing by type"
+   }
+  },
+  "ip": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "",
+     "rst"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_hdr_valid"
+    ],
+    [
+     "output",
+     "",
+     "s_eth_hdr_ready"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_eth_dest_mac"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_eth_src_mac"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_eth_type"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_eth_payload_axis_tdata"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_payload_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "s_eth_payload_axis_tready"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_payload_axis_tlast"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_hdr_valid"
+    ],
+    [
+     "input",
+     "",
+     "m_eth_hdr_ready"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_dest_mac"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_src_mac"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_eth_type"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_eth_payload_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_payload_axis_tvalid"
+    ],
+    [
+     "input",
+     "",
+     "m_eth_payload_axis_tready"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_payload_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "arp_request_valid"
+    ],
+    [
+     "input",
+     "",
+     "arp_request_ready"
+    ],
+    [
+     "output",
+     "[31:0]",
+     "arp_request_ip"
+    ],
+    [
+     "input",
+     "",
+     "arp_response_valid"
+    ],
+    [
+     "output",
+     "",
+     "arp_response_ready"
+    ],
+    [
+     "input",
+     "",
+     "arp_response_error"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "arp_response_mac"
+    ],
+    [
+     "input",
+     "",
+     "s_ip_hdr_valid"
+    ],
+    [
+     "output",
+     "",
+     "s_ip_hdr_ready"
+    ],
+    [
+     "input",
+     "[5:0]",
+     "s_ip_dscp"
+    ],
+    [
+     "input",
+     "[1:0]",
+     "s_ip_ecn"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_ip_length"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_ip_ttl"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_ip_protocol"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "s_ip_source_ip"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "s_ip_dest_ip"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_ip_payload_axis_tdata"
+    ],
+    [
+     "input",
+     "",
+     "s_ip_payload_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "s_ip_payload_axis_tready"
+    ],
+    [
+     "input",
+     "",
+     "s_ip_payload_axis_tlast"
+    ],
+    [
+     "input",
+     "",
+     "s_ip_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_hdr_valid"
+    ],
+    [
+     "input",
+     "",
+     "m_ip_hdr_ready"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_ip_eth_dest_mac"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_ip_eth_src_mac"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_eth_type"
+    ],
+    [
+     "output",
+     "[3:0]",
+     "m_ip_version"
+    ],
+    [
+     "output",
+     "[3:0]",
+     "m_ip_ihl"
+    ],
+    [
+     "output",
+     "[5:0]",
+     "m_ip_dscp"
+    ],
+    [
+     "output",
+     "[1:0]",
+     "m_ip_ecn"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_length"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_identification"
+    ],
+    [
+     "output",
+     "[2:0]",
+     "m_ip_flags"
+    ],
+    [
+     "output",
+     "[12:0]",
+     "m_ip_fragment_offset"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_ip_ttl"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_ip_protocol"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_header_checksum"
+    ],
+    [
+     "output",
+     "[31:0]",
+     "m_ip_source_ip"
+    ],
+    [
+     "output",
+     "[31:0]",
+     "m_ip_dest_ip"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_ip_payload_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_payload_axis_tvalid"
+    ],
+    [
+     "input",
+     "",
+     "m_ip_payload_axis_tready"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_payload_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "rx_busy"
+    ],
+    [
+     "output",
+     "",
+     "tx_busy"
+    ],
+    [
+     "output",
+     "",
+     "rx_error_header_early_termination"
+    ],
+    [
+     "output",
+     "",
+     "rx_error_payload_early_termination"
+    ],
+    [
+     "output",
+     "",
+     "rx_error_invalid_header"
+    ],
+    [
+     "output",
+     "",
+     "rx_error_invalid_checksum"
+    ],
+    [
+     "output",
+     "",
+     "tx_error_payload_early_termination"
+    ],
+    [
+     "output",
+     "",
+     "tx_error_arp_failed"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "local_mac"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "local_ip"
+    ]
+   ],
+   "file": "rtl/ip.v",
+   "problem": {
+    "id": "06-ip",
+    "number": 78,
+    "title": "Ask ARP before sending"
+   }
+  },
+  "arp_cache": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "",
+     "rst"
+    ],
+    [
+     "input",
+     "",
+     "query_request_valid"
+    ],
+    [
+     "output",
+     "",
+     "query_request_ready"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "query_request_ip"
+    ],
+    [
+     "output",
+     "",
+     "query_response_valid"
+    ],
+    [
+     "input",
+     "",
+     "query_response_ready"
+    ],
+    [
+     "output",
+     "",
+     "query_response_error"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "query_response_mac"
+    ],
+    [
+     "input",
+     "",
+     "write_request_valid"
+    ],
+    [
+     "output",
+     "",
+     "write_request_ready"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "write_request_ip"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "write_request_mac"
+    ],
+    [
+     "input",
+     "",
+     "clear_cache"
+    ]
+   ],
+   "file": "rtl/arp_cache.v",
+   "problem": {
+    "id": "04-arp-cache",
+    "number": 69,
+    "title": "The ARP cache: a hashed table"
+   }
+  },
+  "arp_eth_rx": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "",
+     "rst"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_hdr_valid"
+    ],
+    [
+     "output",
+     "",
+     "s_eth_hdr_ready"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_eth_dest_mac"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_eth_src_mac"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_eth_type"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_eth_payload_axis_tdata"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_payload_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "s_eth_payload_axis_tready"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_payload_axis_tlast"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "m_frame_valid"
+    ],
+    [
+     "input",
+     "",
+     "m_frame_ready"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_dest_mac"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_src_mac"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_eth_type"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_arp_htype"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_arp_ptype"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_arp_hlen"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_arp_plen"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_arp_oper"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_arp_sha"
+    ],
+    [
+     "output",
+     "[31:0]",
+     "m_arp_spa"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_arp_tha"
+    ],
+    [
+     "output",
+     "[31:0]",
+     "m_arp_tpa"
+    ],
+    [
+     "output",
+     "",
+     "busy"
+    ],
+    [
+     "output",
+     "",
+     "error_header_early_termination"
+    ],
+    [
+     "output",
+     "",
+     "error_invalid_header"
+    ]
+   ],
+   "file": "rtl/arp_eth_rx.v",
+   "problem": {
+    "id": "02-arp-eth-rx",
+    "number": 67,
+    "title": "Receiving an ARP packet"
+   }
+  },
+  "arp_eth_tx": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "",
+     "rst"
+    ],
+    [
+     "input",
+     "",
+     "s_frame_valid"
+    ],
+    [
+     "output",
+     "",
+     "s_frame_ready"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_eth_dest_mac"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_eth_src_mac"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_eth_type"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_arp_htype"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_arp_ptype"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_arp_oper"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_arp_sha"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "s_arp_spa"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_arp_tha"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "s_arp_tpa"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_hdr_valid"
+    ],
+    [
+     "input",
+     "",
+     "m_eth_hdr_ready"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_dest_mac"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_src_mac"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_eth_type"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_eth_payload_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_payload_axis_tvalid"
+    ],
+    [
+     "input",
+     "",
+     "m_eth_payload_axis_tready"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_payload_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "busy"
+    ]
+   ],
+   "file": "rtl/arp_eth_tx.v",
+   "problem": {
+    "id": "03-arp-eth-tx",
+    "number": 68,
+    "title": "Sending an ARP packet"
+   }
+  },
+  "ip_eth_rx": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "",
+     "rst"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_hdr_valid"
+    ],
+    [
+     "output",
+     "",
+     "s_eth_hdr_ready"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_eth_dest_mac"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_eth_src_mac"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_eth_type"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_eth_payload_axis_tdata"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_payload_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "s_eth_payload_axis_tready"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_payload_axis_tlast"
+    ],
+    [
+     "input",
+     "",
+     "s_eth_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_hdr_valid"
+    ],
+    [
+     "input",
+     "",
+     "m_ip_hdr_ready"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_dest_mac"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_src_mac"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_eth_type"
+    ],
+    [
+     "output",
+     "[3:0]",
+     "m_ip_version"
+    ],
+    [
+     "output",
+     "[3:0]",
+     "m_ip_ihl"
+    ],
+    [
+     "output",
+     "[5:0]",
+     "m_ip_dscp"
+    ],
+    [
+     "output",
+     "[1:0]",
+     "m_ip_ecn"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_length"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_identification"
+    ],
+    [
+     "output",
+     "[2:0]",
+     "m_ip_flags"
+    ],
+    [
+     "output",
+     "[12:0]",
+     "m_ip_fragment_offset"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_ip_ttl"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_ip_protocol"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_header_checksum"
+    ],
+    [
+     "output",
+     "[31:0]",
+     "m_ip_source_ip"
+    ],
+    [
+     "output",
+     "[31:0]",
+     "m_ip_dest_ip"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_ip_payload_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_payload_axis_tvalid"
+    ],
+    [
+     "input",
+     "",
+     "m_ip_payload_axis_tready"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_payload_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "busy"
+    ],
+    [
+     "output",
+     "",
+     "error_header_early_termination"
+    ],
+    [
+     "output",
+     "",
+     "error_payload_early_termination"
+    ],
+    [
+     "output",
+     "",
+     "error_invalid_header"
+    ],
+    [
+     "output",
+     "",
+     "error_invalid_checksum"
+    ]
+   ],
+   "file": "rtl/ip_eth_rx.v",
+   "problem": {
+    "id": "04-ip-eth-rx-checks",
+    "number": 76,
+    "title": "The IPv4 receiver: checks, length, drops"
+   }
+  },
+  "ip_eth_tx": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "",
+     "rst"
+    ],
+    [
+     "input",
+     "",
+     "s_ip_hdr_valid"
+    ],
+    [
+     "output",
+     "",
+     "s_ip_hdr_ready"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_eth_dest_mac"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_eth_src_mac"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_eth_type"
+    ],
+    [
+     "input",
+     "[5:0]",
+     "s_ip_dscp"
+    ],
+    [
+     "input",
+     "[1:0]",
+     "s_ip_ecn"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_ip_length"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_ip_identification"
+    ],
+    [
+     "input",
+     "[2:0]",
+     "s_ip_flags"
+    ],
+    [
+     "input",
+     "[12:0]",
+     "s_ip_fragment_offset"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_ip_ttl"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_ip_protocol"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "s_ip_source_ip"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "s_ip_dest_ip"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_ip_payload_axis_tdata"
+    ],
+    [
+     "input",
+     "",
+     "s_ip_payload_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "s_ip_payload_axis_tready"
+    ],
+    [
+     "input",
+     "",
+     "s_ip_payload_axis_tlast"
+    ],
+    [
+     "input",
+     "",
+     "s_ip_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_hdr_valid"
+    ],
+    [
+     "input",
+     "",
+     "m_eth_hdr_ready"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_dest_mac"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_src_mac"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_eth_type"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_eth_payload_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_payload_axis_tvalid"
+    ],
+    [
+     "input",
+     "",
+     "m_eth_payload_axis_tready"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_payload_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "m_eth_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "busy"
+    ],
+    [
+     "output",
+     "",
+     "error_payload_early_termination"
+    ]
+   ],
+   "file": "rtl/ip_eth_tx.v",
+   "problem": {
+    "id": "05-ip-eth-tx",
+    "number": 77,
+    "title": "The IPv4 transmitter: a header built on the fly"
+   }
+  },
+  "oc_add16": {
+   "ports": [
+    [
+     "input",
+     "[15:0]",
+     "a"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "b"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "sum"
+    ]
+   ],
+   "file": "none: a module of the course's own",
+   "problem": {
+    "id": "13-ones-complement-add",
+    "number": 13,
+    "title": "One's complement addition and the carry that wraps"
+   }
+  },
+  "udp_checksum_gen": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "",
+     "rst"
+    ],
+    [
+     "input",
+     "",
+     "s_udp_hdr_valid"
+    ],
+    [
+     "output",
+     "",
+     "s_udp_hdr_ready"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_eth_dest_mac"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_eth_src_mac"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_eth_type"
+    ],
+    [
+     "input",
+     "[3:0]",
+     "s_ip_version"
+    ],
+    [
+     "input",
+     "[3:0]",
+     "s_ip_ihl"
+    ],
+    [
+     "input",
+     "[5:0]",
+     "s_ip_dscp"
+    ],
+    [
+     "input",
+     "[1:0]",
+     "s_ip_ecn"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_ip_identification"
+    ],
+    [
+     "input",
+     "[2:0]",
+     "s_ip_flags"
+    ],
+    [
+     "input",
+     "[12:0]",
+     "s_ip_fragment_offset"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_ip_ttl"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_ip_header_checksum"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "s_ip_source_ip"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "s_ip_dest_ip"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_udp_source_port"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_udp_dest_port"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_udp_payload_axis_tdata"
+    ],
+    [
+     "input",
+     "",
+     "s_udp_payload_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "s_udp_payload_axis_tready"
+    ],
+    [
+     "input",
+     "",
+     "s_udp_payload_axis_tlast"
+    ],
+    [
+     "input",
+     "",
+     "s_udp_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "m_udp_hdr_valid"
+    ],
+    [
+     "input",
+     "",
+     "m_udp_hdr_ready"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_dest_mac"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_src_mac"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_eth_type"
+    ],
+    [
+     "output",
+     "[3:0]",
+     "m_ip_version"
+    ],
+    [
+     "output",
+     "[3:0]",
+     "m_ip_ihl"
+    ],
+    [
+     "output",
+     "[5:0]",
+     "m_ip_dscp"
+    ],
+    [
+     "output",
+     "[1:0]",
+     "m_ip_ecn"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_length"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_identification"
+    ],
+    [
+     "output",
+     "[2:0]",
+     "m_ip_flags"
+    ],
+    [
+     "output",
+     "[12:0]",
+     "m_ip_fragment_offset"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_ip_ttl"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_ip_protocol"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_header_checksum"
+    ],
+    [
+     "output",
+     "[31:0]",
+     "m_ip_source_ip"
+    ],
+    [
+     "output",
+     "[31:0]",
+     "m_ip_dest_ip"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_source_port"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_dest_port"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_length"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_checksum"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_udp_payload_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "m_udp_payload_axis_tvalid"
+    ],
+    [
+     "input",
+     "",
+     "m_udp_payload_axis_tready"
+    ],
+    [
+     "output",
+     "",
+     "m_udp_payload_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "m_udp_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "busy"
+    ]
+   ],
+   "file": "rtl/udp_checksum_gen.v",
+   "problem": {
+    "id": "05-udp-checksum-gen",
+    "number": 85,
+    "title": "Store, sum, forward"
+   }
+  },
+  "udp_ip_rx": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "",
+     "rst"
+    ],
+    [
+     "input",
+     "",
+     "s_ip_hdr_valid"
+    ],
+    [
+     "output",
+     "",
+     "s_ip_hdr_ready"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_eth_dest_mac"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_eth_src_mac"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_eth_type"
+    ],
+    [
+     "input",
+     "[3:0]",
+     "s_ip_version"
+    ],
+    [
+     "input",
+     "[3:0]",
+     "s_ip_ihl"
+    ],
+    [
+     "input",
+     "[5:0]",
+     "s_ip_dscp"
+    ],
+    [
+     "input",
+     "[1:0]",
+     "s_ip_ecn"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_ip_length"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_ip_identification"
+    ],
+    [
+     "input",
+     "[2:0]",
+     "s_ip_flags"
+    ],
+    [
+     "input",
+     "[12:0]",
+     "s_ip_fragment_offset"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_ip_ttl"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_ip_protocol"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_ip_header_checksum"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "s_ip_source_ip"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "s_ip_dest_ip"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_ip_payload_axis_tdata"
+    ],
+    [
+     "input",
+     "",
+     "s_ip_payload_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "s_ip_payload_axis_tready"
+    ],
+    [
+     "input",
+     "",
+     "s_ip_payload_axis_tlast"
+    ],
+    [
+     "input",
+     "",
+     "s_ip_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "m_udp_hdr_valid"
+    ],
+    [
+     "input",
+     "",
+     "m_udp_hdr_ready"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_dest_mac"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_src_mac"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_eth_type"
+    ],
+    [
+     "output",
+     "[3:0]",
+     "m_ip_version"
+    ],
+    [
+     "output",
+     "[3:0]",
+     "m_ip_ihl"
+    ],
+    [
+     "output",
+     "[5:0]",
+     "m_ip_dscp"
+    ],
+    [
+     "output",
+     "[1:0]",
+     "m_ip_ecn"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_length"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_identification"
+    ],
+    [
+     "output",
+     "[2:0]",
+     "m_ip_flags"
+    ],
+    [
+     "output",
+     "[12:0]",
+     "m_ip_fragment_offset"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_ip_ttl"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_ip_protocol"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_header_checksum"
+    ],
+    [
+     "output",
+     "[31:0]",
+     "m_ip_source_ip"
+    ],
+    [
+     "output",
+     "[31:0]",
+     "m_ip_dest_ip"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_source_port"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_dest_port"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_length"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_udp_checksum"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_udp_payload_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "m_udp_payload_axis_tvalid"
+    ],
+    [
+     "input",
+     "",
+     "m_udp_payload_axis_tready"
+    ],
+    [
+     "output",
+     "",
+     "m_udp_payload_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "m_udp_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "busy"
+    ],
+    [
+     "output",
+     "",
+     "error_header_early_termination"
+    ],
+    [
+     "output",
+     "",
+     "error_payload_early_termination"
+    ]
+   ],
+   "file": "rtl/udp_ip_rx.v",
+   "problem": {
+    "id": "02-udp-ip-rx",
+    "number": 82,
+    "title": "The UDP receiver"
+   }
+  },
+  "udp_ip_tx": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "",
+     "rst"
+    ],
+    [
+     "input",
+     "",
+     "s_udp_hdr_valid"
+    ],
+    [
+     "output",
+     "",
+     "s_udp_hdr_ready"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_eth_dest_mac"
+    ],
+    [
+     "input",
+     "[47:0]",
+     "s_eth_src_mac"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_eth_type"
+    ],
+    [
+     "input",
+     "[3:0]",
+     "s_ip_version"
+    ],
+    [
+     "input",
+     "[3:0]",
+     "s_ip_ihl"
+    ],
+    [
+     "input",
+     "[5:0]",
+     "s_ip_dscp"
+    ],
+    [
+     "input",
+     "[1:0]",
+     "s_ip_ecn"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_ip_identification"
+    ],
+    [
+     "input",
+     "[2:0]",
+     "s_ip_flags"
+    ],
+    [
+     "input",
+     "[12:0]",
+     "s_ip_fragment_offset"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_ip_ttl"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_ip_protocol"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_ip_header_checksum"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "s_ip_source_ip"
+    ],
+    [
+     "input",
+     "[31:0]",
+     "s_ip_dest_ip"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_udp_source_port"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_udp_dest_port"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_udp_length"
+    ],
+    [
+     "input",
+     "[15:0]",
+     "s_udp_checksum"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_udp_payload_axis_tdata"
+    ],
+    [
+     "input",
+     "",
+     "s_udp_payload_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "s_udp_payload_axis_tready"
+    ],
+    [
+     "input",
+     "",
+     "s_udp_payload_axis_tlast"
+    ],
+    [
+     "input",
+     "",
+     "s_udp_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_hdr_valid"
+    ],
+    [
+     "input",
+     "",
+     "m_ip_hdr_ready"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_dest_mac"
+    ],
+    [
+     "output",
+     "[47:0]",
+     "m_eth_src_mac"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_eth_type"
+    ],
+    [
+     "output",
+     "[3:0]",
+     "m_ip_version"
+    ],
+    [
+     "output",
+     "[3:0]",
+     "m_ip_ihl"
+    ],
+    [
+     "output",
+     "[5:0]",
+     "m_ip_dscp"
+    ],
+    [
+     "output",
+     "[1:0]",
+     "m_ip_ecn"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_length"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_identification"
+    ],
+    [
+     "output",
+     "[2:0]",
+     "m_ip_flags"
+    ],
+    [
+     "output",
+     "[12:0]",
+     "m_ip_fragment_offset"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_ip_ttl"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_ip_protocol"
+    ],
+    [
+     "output",
+     "[15:0]",
+     "m_ip_header_checksum"
+    ],
+    [
+     "output",
+     "[31:0]",
+     "m_ip_source_ip"
+    ],
+    [
+     "output",
+     "[31:0]",
+     "m_ip_dest_ip"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_ip_payload_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_payload_axis_tvalid"
+    ],
+    [
+     "input",
+     "",
+     "m_ip_payload_axis_tready"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_payload_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "m_ip_payload_axis_tuser"
+    ],
+    [
+     "output",
+     "",
+     "busy"
+    ],
+    [
+     "output",
+     "",
+     "error_payload_early_termination"
+    ]
+   ],
+   "file": "rtl/udp_ip_tx.v",
+   "problem": {
+    "id": "03-udp-ip-tx",
+    "number": 83,
+    "title": "The UDP transmitter"
+   }
+  },
+  "axis_fifo": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "",
+     "rst"
+    ],
+    [
+     "input",
+     "[7:0]",
+     "s_axis_tdata"
+    ],
+    [
+     "input",
+     "",
+     "s_axis_tvalid"
+    ],
+    [
+     "output",
+     "",
+     "s_axis_tready"
+    ],
+    [
+     "input",
+     "",
+     "s_axis_tlast"
+    ],
+    [
+     "input",
+     "",
+     "s_axis_tuser"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "m_axis_tdata"
+    ],
+    [
+     "output",
+     "",
+     "m_axis_tvalid"
+    ],
+    [
+     "input",
+     "",
+     "m_axis_tready"
+    ],
+    [
+     "output",
+     "",
+     "m_axis_tlast"
+    ],
+    [
+     "output",
+     "",
+     "m_axis_tuser"
+    ]
+   ],
+   "file": "lib/axis/rtl/axis_fifo.v",
+   "problem": {
+    "id": "07-axis-fifo",
+    "number": 20,
+    "title": "A FIFO with stream ports"
+   }
+  },
+  "fifo_sync": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "",
+     "rst"
+    ],
+    [
+     "input",
+     "",
+     "wr_en"
+    ],
+    [
+     "input",
+     "[DATA_WIDTH-1:0]",
+     "wr_data"
+    ],
+    [
+     "output",
+     "",
+     "full"
+    ],
+    [
+     "input",
+     "",
+     "rd_en"
+    ],
+    [
+     "output",
+     "[DATA_WIDTH-1:0]",
+     "rd_data"
+    ],
+    [
+     "output",
+     "",
+     "empty"
+    ]
+   ],
+   "file": "none: a module of the course's own",
+   "problem": {
+    "id": "06-sync-fifo",
+    "number": 19,
+    "title": "A FIFO: pointers one bit wider"
+   }
+  },
+  "ram_sdp": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "",
+     "wr_en"
+    ],
+    [
+     "input",
+     "[ADDR_WIDTH-1:0]",
+     "wr_addr"
+    ],
+    [
+     "input",
+     "[DATA_WIDTH-1:0]",
+     "wr_data"
+    ],
+    [
+     "input",
+     "",
+     "rd_en"
+    ],
+    [
+     "input",
+     "[ADDR_WIDTH-1:0]",
+     "rd_addr"
+    ],
+    [
+     "output",
+     "[DATA_WIDTH-1:0]",
+     "rd_data"
+    ]
+   ],
+   "file": "none: a module of the course's own",
+   "problem": {
+    "id": "07-memories",
+    "number": 7,
+    "title": "Memories: an array of registers"
+   }
+  },
+  "fpga_core": {
+   "ports": [
+    [
+     "input",
+     "",
+     "clk"
+    ],
+    [
+     "input",
+     "",
+     "clk90"
+    ],
+    [
+     "input",
+     "",
+     "rst"
+    ],
+    [
+     "output",
+     "[7:0]",
+     "led"
+    ],
+    [
+     "input",
+     "",
+     "phy_rx_clk"
+    ],
+    [
+     "input",
+     "[3:0]",
+     "phy_rxd"
+    ],
+    [
+     "input",
+     "",
+     "phy_rx_ctl"
+    ],
+    [
+     "output",
+     "",
+     "phy_tx_clk"
+    ],
+    [
+     "output",
+     "[3:0]",
+     "phy_txd"
+    ],
+    [
+     "output",
+     "",
+     "phy_tx_ctl"
+    ],
+    [
+     "output",
+     "",
+     "phy_reset_n"
+    ]
+   ],
+   "file": "example/KC705/fpga_rgmii/rtl/fpga_core.v",
+   "problem": {
+    "id": "04-checksum-shortcut",
+    "number": 97,
+    "title": "The checksum shortcut: an echo's checksum is its request's"
+   }
+  }
+ },
+ "links": [
+  {
+   "id": "gmii_rx",
+   "from": "rgmii_phy_if",
+   "to": "axis_gmii_rx",
+   "net": "eth_mac_inst.mac_gmii_rx_dv",
+   "found": true,
+   "pins": [
+    "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_rx_inst.error_bad_fcs_next_i__0.S",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_rx_inst.gmii_rx_dv",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_rx_inst.gmii_rx_dv_d0_reg.D",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_rx_inst.gmii_rx_dv_d10_i.I1",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_rx_inst.gmii_rx_dv_d20_i.I1",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_rx_inst.gmii_rx_dv_d30_i.I1",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_rx_inst.gmii_rx_dv_d40_i.I1",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_rx_inst.in_frame_i.I0",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_rx_inst.m_axis_tlast_next_i.S",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_rx_inst.m_axis_tuser_next_i__1.S",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_rx_inst.start_packet_int_reg0_i.I0",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_rx_inst.state_next_i.I1",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_rx_inst.state_next_i__0.S",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.gmii_rx_dv",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.gmii_rx_dv",
+    "eth_mac_inst.rgmii_phy_if_inst.data_iddr_inst.q1[0]",
+    "eth_mac_inst.rgmii_phy_if_inst.data_iddr_inst.q_reg_1_reg[0].Q",
+    "eth_mac_inst.rgmii_phy_if_inst.mac_gmii_rx_dv",
+    "eth_mac_inst.rgmii_phy_if_inst.mac_gmii_rx_er_i.I0"
+   ],
+   "alias": null,
+   "from_ok": true,
+   "to_ok": true
+  },
+  {
+   "id": "mac_rx",
+   "from": "axis_gmii_rx",
+   "to": "rx_fifo",
+   "net": "eth_mac_inst.eth_mac_1g_fifo_inst.rx_fifo_axis_tvalid",
+   "found": true,
+   "pins": [
+    "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_rx_inst.m_axis_tvalid",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_rx_inst.m_axis_tvalid_reg_reg.Q",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.rx_axis_tvalid",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.rx_fifo.RTL_AND.I0",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.rx_fifo.bad_frame_reg_i__0.S",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.rx_fifo.good_frame_reg_i.S",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.rx_fifo.good_frame_reg_i__1.S",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.rx_fifo.s_axis_tvalid",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.rx_fifo.wr_ptr_commit_reg_i.S",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.rx_fifo.wr_ptr_gray_reg_i__2.I1",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.rx_fifo.wr_ptr_reg_i__1.I1",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.rx_fifo.wr_ptr_update_valid_reg1_i__0.I0",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.rx_fifo.wr_ptr_update_valid_reg_i__1.S",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.rx_fifo.wr_ptr_update_valid_reg_i__6.S"
+   ],
+   "alias": null,
+   "from_ok": true,
+   "to_ok": true
+  },
+  {
+   "id": "rx_axis",
+   "from": "rx_fifo",
+   "to": "eth_axis_rx",
+   "net": "rx_axis_tvalid",
+   "found": true,
+   "pins": [
+    "eth_axis_rx_inst.read_eth_header_reg0_i.I1",
+    "eth_axis_rx_inst.s_axis_tvalid",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.rx_axis_tvalid",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.rx_fifo.m_axis_tvalid",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.rx_fifo.m_axis_tvalid_reg_reg.Q",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.rx_fifo.read1_i.I0",
+    "eth_mac_inst.rx_axis_tvalid"
+   ],
+   "alias": null,
+   "from_ok": true,
+   "to_ok": true
+  },
+  {
+   "id": "rx_eth",
+   "from": "eth_axis_rx",
+   "to": "eth_demux2",
+   "net": "rx_eth_payload_axis_tvalid",
+   "found": true,
+   "pins": [
+    "eth_axis_rx_inst.m_eth_payload_axis_tready_int_early1_i.I0",
+    "eth_axis_rx_inst.m_eth_payload_axis_tvalid",
+    "eth_axis_rx_inst.m_eth_payload_axis_tvalid_reg_reg.Q",
+    "udp_complete_inst.ip_complete_inst.eth_demux2_inst.m_arp_eth_payload_axis_tvalid_i.I1",
+    "udp_complete_inst.ip_complete_inst.eth_demux2_inst.m_ip_eth_payload_axis_tvalid_i.I1",
+    "udp_complete_inst.ip_complete_inst.eth_demux2_inst.s_eth_payload_axis_tvalid",
+    "udp_complete_inst.ip_complete_inst.eth_demux2_inst.s_select_arp_reg_i.S",
+    "udp_complete_inst.ip_complete_inst.eth_demux2_inst.s_select_ip_reg_i.S",
+    "udp_complete_inst.ip_complete_inst.eth_demux2_inst.s_select_none_reg_i.S",
+    "udp_complete_inst.ip_complete_inst.s_eth_payload_axis_tvalid",
+    "udp_complete_inst.s_eth_payload_axis_tvalid"
+   ],
+   "alias": null,
+   "from_ok": true,
+   "to_ok": true
+  },
+  {
+   "id": "ip_rx_eth",
+   "from": "eth_demux2",
+   "to": "ip_eth_rx",
+   "net": "udp_complete_inst.ip_complete_inst.ip_rx_eth_payload_axis_tvalid",
+   "found": true,
+   "pins": [
+    "udp_complete_inst.ip_complete_inst.eth_demux2_inst.m_ip_eth_payload_axis_tvalid",
+    "udp_complete_inst.ip_complete_inst.eth_demux2_inst.m_ip_eth_payload_axis_tvalid_i.O",
+    "udp_complete_inst.ip_complete_inst.ip_inst.ip_eth_rx_inst.s_eth_payload_axis_tvalid",
+    "udp_complete_inst.ip_complete_inst.ip_inst.ip_eth_rx_inst.state_next1_i__0.I1",
+    "udp_complete_inst.ip_complete_inst.ip_inst.s_eth_payload_axis_tvalid"
+   ],
+   "alias": null,
+   "from_ok": true,
+   "to_ok": true
+  },
+  {
+   "id": "arp_rx_eth",
+   "from": "eth_demux2",
+   "to": "arp",
+   "net": "udp_complete_inst.ip_complete_inst.arp_rx_eth_payload_axis_tvalid",
+   "found": true,
+   "pins": [
+    "udp_complete_inst.ip_complete_inst.arp_inst.arp_eth_rx_inst.read_eth_header_next1_i__0.I1",
+    "udp_complete_inst.ip_complete_inst.arp_inst.arp_eth_rx_inst.s_eth_payload_axis_tvalid",
+    "udp_complete_inst.ip_complete_inst.arp_inst.s_eth_payload_axis_tvalid",
+    "udp_complete_inst.ip_complete_inst.eth_demux2_inst.m_arp_eth_payload_axis_tvalid",
+    "udp_complete_inst.ip_complete_inst.eth_demux2_inst.m_arp_eth_payload_axis_tvalid_i.O"
+   ],
+   "alias": null,
+   "from_ok": true,
+   "to_ok": true
+  },
+  {
+   "id": "rx_ip",
+   "from": "ip_eth_rx",
+   "to": "udp_ip_rx",
+   "net": "udp_complete_inst.udp_rx_ip_payload_axis_tvalid",
+   "found": true,
+   "pins": [
+    "udp_complete_inst.udp_inst.s_ip_payload_axis_tvalid",
+    "udp_complete_inst.udp_inst.udp_ip_rx_inst.s_ip_payload_axis_tvalid",
+    "udp_complete_inst.udp_inst.udp_ip_rx_inst.state_next1_i.I1",
+    "udp_complete_inst.udp_rx_ip_payload_axis_tvalid_i.O"
+   ],
+   "alias": null,
+   "via": {
+    "inst": "udp_complete_inst",
+    "net": "udp_complete_inst.ip_rx_ip_payload_axis_tvalid",
+    "found": true,
+    "pins": [
+     "udp_complete_inst.ip_complete_inst.ip_inst.ip_eth_rx_inst.m_ip_payload_axis_tready_int_early1_i.I0",
+     "udp_complete_inst.ip_complete_inst.ip_inst.ip_eth_rx_inst.m_ip_payload_axis_tvalid",
+     "udp_complete_inst.ip_complete_inst.ip_inst.ip_eth_rx_inst.m_ip_payload_axis_tvalid_reg_reg.Q",
+     "udp_complete_inst.ip_complete_inst.ip_inst.m_ip_payload_axis_tvalid",
+     "udp_complete_inst.ip_complete_inst.m_ip_payload_axis_tvalid",
+     "udp_complete_inst.m_ip_payload_axis_tvalid_i.I1",
+     "udp_complete_inst.s_select_ip_reg_i.S",
+     "udp_complete_inst.s_select_udp_reg_i.S",
+     "udp_complete_inst.udp_rx_ip_payload_axis_tvalid_i.I1"
+    ]
+   },
+   "from_ok": true,
+   "to_ok": true
+  },
+  {
+   "id": "rx_udp",
+   "from": "udp_ip_rx",
+   "to": "udp_echo",
+   "net": "rx_udp_payload_axis_tvalid",
+   "found": true,
+   "pins": [
+    "udp_complete_inst.m_udp_payload_axis_tvalid",
+    "udp_complete_inst.udp_inst.m_udp_payload_axis_tvalid",
+    "udp_complete_inst.udp_inst.udp_ip_rx_inst.m_udp_payload_axis_tready_int_early1_i.I0",
+    "udp_complete_inst.udp_inst.udp_ip_rx_inst.m_udp_payload_axis_tvalid",
+    "udp_complete_inst.udp_inst.udp_ip_rx_inst.m_udp_payload_axis_tvalid_reg_reg.Q",
+    "udp_echo_inst.match_cond_next_i.S",
+    "udp_echo_inst.no_match_next_i.S",
+    "udp_echo_inst.s_axis_tvalid0_i.I0",
+    "udp_echo_inst.s_udp_payload_axis_tvalid"
+   ],
+   "alias": null,
+   "from_ok": true,
+   "to_ok": true
+  },
+  {
+   "id": "tx_udp",
+   "from": "udp_echo",
+   "to": "udp_checksum_gen",
+   "net": "tx_udp_payload_axis_tvalid",
+   "found": true,
+   "pins": [
+    "led_reg1_i.I0",
+    "udp_complete_inst.s_udp_payload_axis_tvalid",
+    "udp_complete_inst.udp_inst.gen_checksum.udp_checksum_gen_inst.s_axis_tvalid0_i.I0",
+    "udp_complete_inst.udp_inst.gen_checksum.udp_checksum_gen_inst.s_udp_payload_axis_tvalid",
+    "udp_complete_inst.udp_inst.gen_checksum.udp_checksum_gen_inst.state_next1_i.I1",
+    "udp_complete_inst.udp_inst.s_udp_payload_axis_tvalid",
+    "udp_echo_inst.m_udp_payload_axis_tvalid",
+    "udp_echo_inst.udp_payload_fifo.m_axis_tvalid",
+    "udp_echo_inst.udp_payload_fifo.m_axis_tvalid_reg_reg.Q",
+    "udp_echo_inst.udp_payload_fifo.read1_i.I0"
+   ],
+   "alias": null,
+   "from_ok": true,
+   "to_ok": true
+  },
+  {
+   "id": "gen_udp",
+   "from": "udp_checksum_gen",
+   "to": "udp_ip_tx",
+   "net": "udp_complete_inst.udp_inst.tx_udp_payload_axis_tvalid",
+   "found": true,
+   "pins": [
+    "udp_complete_inst.udp_inst.gen_checksum.udp_checksum_gen_inst.m_udp_payload_axis_tvalid",
+    "udp_complete_inst.udp_inst.gen_checksum.udp_checksum_gen_inst.payload_fifo.m_axis_tvalid",
+    "udp_complete_inst.udp_inst.gen_checksum.udp_checksum_gen_inst.payload_fifo.m_axis_tvalid_reg_reg.Q",
+    "udp_complete_inst.udp_inst.gen_checksum.udp_checksum_gen_inst.payload_fifo.read1_i.I0",
+    "udp_complete_inst.udp_inst.udp_ip_tx_inst.s_udp_hdr_ready_next_i__2.S",
+    "udp_complete_inst.udp_inst.udp_ip_tx_inst.s_udp_payload_axis_tready_next_i__4.S",
+    "udp_complete_inst.udp_inst.udp_ip_tx_inst.s_udp_payload_axis_tvalid",
+    "udp_complete_inst.udp_inst.udp_ip_tx_inst.state_next1_i.I1",
+    "udp_complete_inst.udp_inst.udp_ip_tx_inst.state_next_i__7.S"
+   ],
+   "alias": null,
+   "from_ok": true,
+   "to_ok": true
+  },
+  {
+   "id": "tx_ip",
+   "from": "udp_ip_tx",
+   "to": "ip_arb_mux",
+   "net": "udp_complete_inst.udp_tx_ip_payload_axis_tvalid",
+   "found": true,
+   "pins": [
+    "udp_complete_inst.ip_arb_mux_inst.acknowledge1_i.I1[0]",
+    "udp_complete_inst.ip_arb_mux_inst.current_s_tvalid_i.I[0]",
+    "udp_complete_inst.ip_arb_mux_inst.s_ip_payload_axis_tvalid[0]",
+    "udp_complete_inst.udp_inst.m_ip_payload_axis_tvalid",
+    "udp_complete_inst.udp_inst.udp_ip_tx_inst.m_ip_payload_axis_tready_int_early1_i.I0",
+    "udp_complete_inst.udp_inst.udp_ip_tx_inst.m_ip_payload_axis_tvalid",
+    "udp_complete_inst.udp_inst.udp_ip_tx_inst.m_ip_payload_axis_tvalid_reg_reg.Q"
+   ],
+   "alias": null,
+   "from_ok": true,
+   "to_ok": true
+  },
+  {
+   "id": "arb_ip",
+   "from": "ip_arb_mux",
+   "to": "ip_eth_tx",
+   "net": "udp_complete_inst.ip_tx_ip_payload_axis_tvalid",
+   "found": true,
+   "pins": [
+    "udp_complete_inst.ip_arb_mux_inst.m_ip_payload_axis_tvalid",
+    "udp_complete_inst.ip_arb_mux_inst.m_ip_payload_axis_tvalid_next1_i__0.I0",
+    "udp_complete_inst.ip_arb_mux_inst.m_ip_payload_axis_tvalid_reg_reg.Q",
+    "udp_complete_inst.ip_complete_inst.ip_inst.ip_eth_tx_inst.s_ip_payload_axis_tvalid",
+    "udp_complete_inst.ip_complete_inst.ip_inst.ip_eth_tx_inst.state_next1_i.I1",
+    "udp_complete_inst.ip_complete_inst.ip_inst.s_ip_payload_axis_tvalid",
+    "udp_complete_inst.ip_complete_inst.ip_inst.state_next1_i.I1",
+    "udp_complete_inst.ip_complete_inst.s_ip_payload_axis_tvalid"
+   ],
+   "alias": null,
+   "from_ok": true,
+   "to_ok": true
+  },
+  {
+   "id": "ip_tx_eth",
+   "from": "ip_eth_tx",
+   "to": "eth_arb_mux",
+   "net": "udp_complete_inst.ip_complete_inst.ip_tx_eth_payload_axis_tvalid",
+   "found": true,
+   "pins": [
+    "udp_complete_inst.ip_complete_inst.eth_arb_mux_inst.acknowledge1_i.I1[1]",
+    "udp_complete_inst.ip_complete_inst.eth_arb_mux_inst.current_s_tvalid_i.I[1]",
+    "udp_complete_inst.ip_complete_inst.eth_arb_mux_inst.s_eth_payload_axis_tvalid[1]",
+    "udp_complete_inst.ip_complete_inst.ip_inst.ip_eth_tx_inst.m_eth_payload_axis_tready_int_early1_i.I0",
+    "udp_complete_inst.ip_complete_inst.ip_inst.ip_eth_tx_inst.m_eth_payload_axis_tvalid",
+    "udp_complete_inst.ip_complete_inst.ip_inst.ip_eth_tx_inst.m_eth_payload_axis_tvalid_reg_reg.Q",
+    "udp_complete_inst.ip_complete_inst.ip_inst.m_eth_payload_axis_tvalid"
+   ],
+   "alias": null,
+   "from_ok": true,
+   "to_ok": true
+  },
+  {
+   "id": "arp_tx_eth",
+   "from": "arp",
+   "to": "eth_arb_mux",
+   "net": "udp_complete_inst.ip_complete_inst.arp_tx_eth_payload_axis_tvalid",
+   "found": true,
+   "pins": [
+    "udp_complete_inst.ip_complete_inst.arp_inst.arp_eth_tx_inst.m_eth_payload_axis_tvalid",
+    "udp_complete_inst.ip_complete_inst.arp_inst.arp_eth_tx_inst.m_eth_payload_axis_tvalid_next1_i.I0",
+    "udp_complete_inst.ip_complete_inst.arp_inst.arp_eth_tx_inst.m_eth_payload_axis_tvalid_reg_reg.Q",
+    "udp_complete_inst.ip_complete_inst.arp_inst.m_eth_payload_axis_tvalid",
+    "udp_complete_inst.ip_complete_inst.eth_arb_mux_inst.acknowledge1_i.I1[0]",
+    "udp_complete_inst.ip_complete_inst.eth_arb_mux_inst.current_s_tvalid_i.I[0]",
+    "udp_complete_inst.ip_complete_inst.eth_arb_mux_inst.s_eth_payload_axis_tvalid[0]"
+   ],
+   "alias": null,
+   "from_ok": true,
+   "to_ok": true
+  },
+  {
+   "id": "tx_eth",
+   "from": "eth_arb_mux",
+   "to": "eth_axis_tx",
+   "net": "tx_eth_payload_axis_tvalid",
+   "found": true,
+   "pins": [
+    "eth_axis_tx_inst.s_eth_payload_axis_tvalid",
+    "eth_axis_tx_inst.send_eth_payload_next1_i.I1",
+    "udp_complete_inst.ip_complete_inst.eth_arb_mux_inst.m_eth_payload_axis_tvalid",
+    "udp_complete_inst.ip_complete_inst.eth_arb_mux_inst.m_eth_payload_axis_tvalid_next1_i__0.I0",
+    "udp_complete_inst.ip_complete_inst.eth_arb_mux_inst.m_eth_payload_axis_tvalid_reg_reg.Q",
+    "udp_complete_inst.ip_complete_inst.m_eth_payload_axis_tvalid",
+    "udp_complete_inst.m_eth_payload_axis_tvalid"
+   ],
+   "alias": null,
+   "from_ok": true,
+   "to_ok": true
+  },
+  {
+   "id": "tx_axis",
+   "from": "eth_axis_tx",
+   "to": "tx_fifo",
+   "net": "tx_axis_tvalid",
+   "found": true,
+   "pins": [
+    "eth_axis_tx_inst.m_axis_tready_int_early1_i.I0",
+    "eth_axis_tx_inst.m_axis_tvalid",
+    "eth_axis_tx_inst.m_axis_tvalid_reg_reg.Q",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.tx_axis_tvalid",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.tx_fifo.s_axis_tvalid",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.tx_fifo.write_i.I0",
+    "eth_mac_inst.tx_axis_tvalid"
+   ],
+   "alias": null,
+   "from_ok": true,
+   "to_ok": true
+  },
+  {
+   "id": "mac_tx",
+   "from": "tx_fifo",
+   "to": "axis_gmii_tx",
+   "net": "eth_mac_inst.eth_mac_1g_fifo_inst.tx_fifo_axis_tvalid",
+   "found": true,
+   "pins": [
+    "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_tx_inst.frame_next1_i.I0",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_tx_inst.s_axis_tvalid",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_tx_inst.state_next0_i.I0",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_tx_inst.state_next1_i.I0",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_tx_inst.state_next2_i.I0",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.tx_axis_tvalid",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.tx_fifo.m_axis_tvalid",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.tx_fifo.m_axis_tvalid_reg_reg.Q",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.tx_fifo.read1_i.I0"
+   ],
+   "alias": null,
+   "from_ok": true,
+   "to_ok": true
+  },
+  {
+   "id": "gmii_tx",
+   "from": "axis_gmii_tx",
+   "to": "rgmii_phy_if",
+   "net": "eth_mac_inst.mac_gmii_tx_en",
+   "found": true,
+   "pins": [
+    "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_tx_inst.gmii_tx_en",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_tx_inst.gmii_tx_en_reg_reg.Q",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.gmii_tx_en",
+    "eth_mac_inst.eth_mac_1g_fifo_inst.gmii_tx_en",
+    "eth_mac_inst.rgmii_phy_if_inst.d20_i.I0",
+    "eth_mac_inst.rgmii_phy_if_inst.data_oddr_inst.d1[0]",
+    "eth_mac_inst.rgmii_phy_if_inst.data_oddr_inst.q_reg_reg__0[0].D",
+    "eth_mac_inst.rgmii_phy_if_inst.mac_gmii_tx_en"
+   ],
+   "alias": null,
+   "from_ok": true,
+   "to_ok": true
+  }
+ ],
+ "stack_modules": [
+  {
+   "module": "udp_echo",
+   "inst": "udp_echo_inst",
+   "found": true
+  },
+  {
+   "module": "udp_ip_rx",
+   "inst": "udp_complete_inst.udp_inst.udp_ip_rx_inst",
+   "found": true
+  },
+  {
+   "module": "udp_checksum_gen",
+   "inst": "udp_complete_inst.udp_inst.gen_checksum.udp_checksum_gen_inst",
+   "found": true
+  },
+  {
+   "module": "ip_eth_rx",
+   "inst": "udp_complete_inst.ip_complete_inst.ip_inst.ip_eth_rx_inst",
+   "found": true
+  },
+  {
+   "module": "udp_ip_tx",
+   "inst": "udp_complete_inst.udp_inst.udp_ip_tx_inst",
+   "found": true
+  },
+  {
+   "module": "ip_arb_mux",
+   "inst": "udp_complete_inst.ip_arb_mux_inst",
+   "found": true
+  },
+  {
+   "module": "arp",
+   "inst": "udp_complete_inst.ip_complete_inst.arp_inst",
+   "found": true
+  },
+  {
+   "module": "ip_eth_tx",
+   "inst": "udp_complete_inst.ip_complete_inst.ip_inst",
+   "found": true
+  },
+  {
+   "module": "eth_demux2",
+   "inst": "udp_complete_inst.ip_complete_inst.eth_demux2_inst",
+   "found": true
+  },
+  {
+   "module": "eth_arb_mux",
+   "inst": "udp_complete_inst.ip_complete_inst.eth_arb_mux_inst",
+   "found": true
+  },
+  {
+   "module": "eth_axis_rx",
+   "inst": "eth_axis_rx_inst",
+   "found": true
+  },
+  {
+   "module": "eth_axis_tx",
+   "inst": "eth_axis_tx_inst",
+   "found": true
+  },
+  {
+   "module": "rx_fifo",
+   "inst": "eth_mac_inst.eth_mac_1g_fifo_inst.rx_fifo",
+   "found": true
+  },
+  {
+   "module": "tx_fifo",
+   "inst": "eth_mac_inst.eth_mac_1g_fifo_inst.tx_fifo",
+   "found": true
+  },
+  {
+   "module": "axis_gmii_rx",
+   "inst": "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_rx_inst",
+   "found": true
+  },
+  {
+   "module": "axis_gmii_tx",
+   "inst": "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_tx_inst",
+   "found": true
+  },
+  {
+   "module": "rgmii_phy_if",
+   "inst": "eth_mac_inst.rgmii_phy_if_inst",
+   "found": true
+  }
+ ],
+ "left_out": [],
+ "wrappers": [
+  "eth_mac_inst",
+  "eth_mac_inst.eth_mac_1g_fifo_inst",
+  "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst",
+  "udp_complete_inst",
+  "udp_complete_inst.ip_complete_inst",
+  "udp_complete_inst.udp_inst"
+ ],
+ "differences": [],
+ "plain_count": 48,
+ "vivado_count": 48
+}

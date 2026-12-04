@@ -1,0 +1,2841 @@
+@@ meta
+title: The UDP layer, and a choice
+top: udp
+clock: clk
+uses: 07-memories, 06-sync-fifo, 07-axis-fifo, 02-udp-ip-rx, 03-udp-ip-tx, 05-udp-checksum-gen
+source: rtl/udp.v: udp_ip_rx, udp_ip_tx with protocol 17, and the generate if on CHECKSUM_GEN_ENABLE that puts udp_checksum_gen in front of the transmitter or connects the source straight through.
+
+@@ lesson
+## The UDP layer in one module
+
+The three UDP pieces fit together in verilog-ethernet's `udp` module: `udp_ip_rx` on the receive side, and on the send side `udp_checksum_gen` in front of `udp_ip_tx`. There is no new logic, but there is a choice the real code leaves to the user, and it is worth a problem: whether to have the checksum generator at all.
+
+The generator costs a FIFO the size of the largest datagram, block RAM on the FPGA, and the store and forward delay. Some designs do not want either: a program that fills in its own checksum, or sends `0000`, which IPv4 allows. So `udp` has a parameter, `CHECKSUM_GEN_ENABLE`, and a **generate** block that builds one of two circuits.
+
+## Generate if
+
+You have used `generate` with a `for` loop to build many copies of a circuit. With an `if`, it builds one circuit or another, decided when the design is elaborated, from parameters only:
+
+```verilog
+generate
+    if (CHECKSUM_GEN_ENABLE) begin : gen_checksum
+        udp_checksum_gen #(...) udp_checksum_gen_inst (...);
+    end else begin : no_checksum
+        assign tx_udp_hdr_valid = s_udp_hdr_valid;
+        ...
+    end
+endgenerate
+```
+
+Only one branch exists in the elaborated design; the other costs nothing, not a single look-up table. With the parameter at 0 the payload FIFO, the only large memory of the UDP layer, is simply not there. The names after `begin :` label the branches, as they labelled the loop bodies, so that tools can name what is inside: `gen_checksum.udp_checksum_gen_inst`.
+
+## The two circuits
+
+Both branches drive the same set of wires, the `tx_udp_*` bundle that feeds `udp_ip_tx`: a header handshake, the Ethernet and IPv4 fields, the four UDP fields, and the payload stream.
+
+With the generator, its outputs drive the bundle: the length and the checksum it worked out, and the payload from its FIFO. The source's own `s_udp_length` and `s_udp_checksum` are not even connected; the generator has no inputs for them.
+
+Without it, the bundle is the source itself, wire for wire, and the source's length and checksum go out as they are. The ready signals go back the other way:
+
+```verilog
+assign tx_udp_length = s_udp_length;
+assign tx_udp_checksum = s_udp_checksum;
+assign s_udp_hdr_ready = tx_udp_hdr_ready;
+assign s_udp_payload_axis_tready = tx_udp_payload_axis_tready;
+```
+
+Getting a direction wrong here is easy: every `assign` of the bundle goes from `s_udp_` to `tx_udp_`, except the two readies, which go from `tx_udp_` to `s_udp_`.
+
+## What `udp` adds itself
+
+One thing, on the send side: the protocol. `udp_ip_tx` has an input for the IPv4 protocol field, and `udp` ties it to 17:
+
+```verilog
+.s_ip_protocol(8'h11),
+```
+
+The receive side passes the protocol through unchanged; `udp_complete`, the module around `udp`, sends it only packets whose protocol is already 17.
+
+> **In the real code:** `rtl/udp.v` has the same three instances, the same `tx_udp_*` bundle, and the same `generate if` on `CHECKSUM_GEN_ENABLE`, with `CHECKSUM_PAYLOAD_FIFO_DEPTH` and `CHECKSUM_HEADER_FIFO_DEPTH` passed to the generator.
+
+## Testing it
+
+A testbench can hold both circuits at once: two instances of `udp`, one with the default parameters and one with the generator left out:
+
+```verilog
+udp g (...);
+udp #(.CHECKSUM_GEN_ENABLE(0)) p (...);
+```
+
+The two are different circuits built from the same source text, which is exactly what the parameter is for. Feed both from the same source signals, and let a flag choose which one takes the datagram by gating its valids:
+
+```verilog
+.s_udp_hdr_valid(s_udp_hdr_valid && g_go),
+...
+.s_udp_payload_axis_tvalid(s_udp_payload_axis_tvalid && g_go),
+```
+
+The length and checksum bytes of what each sends down are bytes 4 to 7 of its IPv4 payload.
+
+**The plan for your testbench.** First send the reply to the running datagram, `hey` from 192.168.1.128 to 192.168.1.100, to the instance with the generator, with length and checksum inputs both 0: one IPv4 header with length 31 and protocol 17, and 11 bytes whose length is 11 and checksum `9099`. Then send it twice in a row to the instance without the generator, with length 11 and checksum `1234`, while that instance's IPv4 header output is held off for 60 cycles, so that the second datagram must wait for the first: two headers, 22 bytes, and the checksum `1234` as given. Last, send the running datagram into the receive side: one UDP header from 192.168.1.100, port 1234, length 11, and three payload bytes.
+
+## Summary
+
+- `udp` holds `udp_ip_rx`, `udp_ip_tx` and, if `CHECKSUM_GEN_ENABLE`, `udp_checksum_gen` in front of the transmitter.
+- `generate if` builds one of two circuits from a parameter; the other does not exist.
+- Without the generator the source's length and checksum are sent as given.
+- `udp` ties the IPv4 protocol of what it sends to 17.
+
+:::quiz
+With `CHECKSUM_GEN_ENABLE` set to 0, what must a program fill in that it did not have to before, and which of its values may it leave as 0?
+:::answer
+The UDP length, which must be right (8 plus the payload), and the checksum, which it may leave as `0000`: in IPv4 that means "no checksum", and the receiver skips the check.
+:::
+
+@@ task
+Finish `udp`. The starter has the ports, the `tx_udp_*` wires, `udp_ip_rx`, `udp_ip_tx`, and the generate block with `udp_checksum_gen` in its first branch. Write the second branch, used when `CHECKSUM_GEN_ENABLE` is 0. Your `udp_ip_rx`, `udp_ip_tx` and `udp_checksum_gen` are compiled with your design.
+
+## The design
+
+Module `udp` (the ports and parameters of `rtl/udp.v`): IPv4 packets in and out (`s_ip_*`, `m_ip_*`, with the Ethernet fields as `s_ip_eth_*` and `m_ip_eth_*`), UDP datagrams in and out (`s_udp_*`, `m_udp_*`, with `s_udp_eth_*`, `s_udp_ip_*`, `m_udp_eth_*`, `m_udp_ip_*`), and the status outputs.
+
+In the `no_checksum` branch:
+
+1. `tx_udp_hdr_valid` from `s_udp_hdr_valid`, and every header field `tx_udp_<field>` from `s_udp_<field>`: the Ethernet fields, the IPv4 fields, the two ports, the length and the checksum.
+2. `tx_udp_payload_axis_tdata`, `_tvalid`, `_tlast` and `_tuser` from the source's.
+3. The two readies the other way: `s_udp_hdr_ready` from `tx_udp_hdr_ready`, `s_udp_payload_axis_tready` from `tx_udp_payload_axis_tready`.
+
+Why this module: it is the UDP layer of the stack; `udp_complete` uses it with the generator on.
+
+## The testbench
+
+Module `tb`. Instantiate `udp` twice, with and without the generator; send the reply to the running datagram through each, and the running datagram into the receive side. The planted bugs are:
+
+- a `udp` that gives what it sends the IPv4 protocol 6 (TCP)
+- a `udp` whose second branch sends a checksum of 0 instead of the source's
+- a `udp` whose generate condition is the wrong way round
+- a `udp` whose second branch tells the source its header was taken when the transmitter was busy
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// UDP over the IPv4 layer: a receiver, a transmitter, and the checksum generator in front of the
+// transmitter unless CHECKSUM_GEN_ENABLE is 0 (then the source's length and checksum are sent)
+module udp #(
+    parameter CHECKSUM_GEN_ENABLE = 1,
+    parameter CHECKSUM_PAYLOAD_FIFO_DEPTH = 2048,
+    parameter CHECKSUM_HEADER_FIFO_DEPTH = 8
+)
+(
+    input  wire        clk,
+    input  wire        rst,
+    
+    // ip frame input
+    input  wire        s_ip_hdr_valid,
+    output wire        s_ip_hdr_ready,
+    input  wire [47:0] s_ip_eth_dest_mac,
+    input  wire [47:0] s_ip_eth_src_mac,
+    input  wire [15:0] s_ip_eth_type,
+    input  wire [3:0]  s_ip_version,
+    input  wire [3:0]  s_ip_ihl,
+    input  wire [5:0]  s_ip_dscp,
+    input  wire [1:0]  s_ip_ecn,
+    input  wire [15:0] s_ip_length,
+    input  wire [15:0] s_ip_identification,
+    input  wire [2:0]  s_ip_flags,
+    input  wire [12:0] s_ip_fragment_offset,
+    input  wire [7:0]  s_ip_ttl,
+    input  wire [7:0]  s_ip_protocol,
+    input  wire [15:0] s_ip_header_checksum,
+    input  wire [31:0] s_ip_source_ip,
+    input  wire [31:0] s_ip_dest_ip,
+    input  wire [7:0]  s_ip_payload_axis_tdata,
+    input  wire        s_ip_payload_axis_tvalid,
+    output wire        s_ip_payload_axis_tready,
+    input  wire        s_ip_payload_axis_tlast,
+    input  wire        s_ip_payload_axis_tuser,
+    
+    // ip frame output
+    output wire        m_ip_hdr_valid,
+    input  wire        m_ip_hdr_ready,
+    output wire [47:0] m_ip_eth_dest_mac,
+    output wire [47:0] m_ip_eth_src_mac,
+    output wire [15:0] m_ip_eth_type,
+    output wire [3:0]  m_ip_version,
+    output wire [3:0]  m_ip_ihl,
+    output wire [5:0]  m_ip_dscp,
+    output wire [1:0]  m_ip_ecn,
+    output wire [15:0] m_ip_length,
+    output wire [15:0] m_ip_identification,
+    output wire [2:0]  m_ip_flags,
+    output wire [12:0] m_ip_fragment_offset,
+    output wire [7:0]  m_ip_ttl,
+    output wire [7:0]  m_ip_protocol,
+    output wire [15:0] m_ip_header_checksum,
+    output wire [31:0] m_ip_source_ip,
+    output wire [31:0] m_ip_dest_ip,
+    output wire [7:0]  m_ip_payload_axis_tdata,
+    output wire        m_ip_payload_axis_tvalid,
+    input  wire        m_ip_payload_axis_tready,
+    output wire        m_ip_payload_axis_tlast,
+    output wire        m_ip_payload_axis_tuser,
+    
+    // udp frame input
+    input  wire        s_udp_hdr_valid,
+    output wire        s_udp_hdr_ready,
+    input  wire [47:0] s_udp_eth_dest_mac,
+    input  wire [47:0] s_udp_eth_src_mac,
+    input  wire [15:0] s_udp_eth_type,
+    input  wire [3:0]  s_udp_ip_version,
+    input  wire [3:0]  s_udp_ip_ihl,
+    input  wire [5:0]  s_udp_ip_dscp,
+    input  wire [1:0]  s_udp_ip_ecn,
+    input  wire [15:0] s_udp_ip_identification,
+    input  wire [2:0]  s_udp_ip_flags,
+    input  wire [12:0] s_udp_ip_fragment_offset,
+    input  wire [7:0]  s_udp_ip_ttl,
+    input  wire [15:0] s_udp_ip_header_checksum,
+    input  wire [31:0] s_udp_ip_source_ip,
+    input  wire [31:0] s_udp_ip_dest_ip,
+    input  wire [15:0] s_udp_source_port,
+    input  wire [15:0] s_udp_dest_port,
+    input  wire [15:0] s_udp_length,
+    input  wire [15:0] s_udp_checksum,
+    input  wire [7:0]  s_udp_payload_axis_tdata,
+    input  wire        s_udp_payload_axis_tvalid,
+    output wire        s_udp_payload_axis_tready,
+    input  wire        s_udp_payload_axis_tlast,
+    input  wire        s_udp_payload_axis_tuser,
+    
+    // udp frame output
+    output wire        m_udp_hdr_valid,
+    input  wire        m_udp_hdr_ready,
+    output wire [47:0] m_udp_eth_dest_mac,
+    output wire [47:0] m_udp_eth_src_mac,
+    output wire [15:0] m_udp_eth_type,
+    output wire [3:0]  m_udp_ip_version,
+    output wire [3:0]  m_udp_ip_ihl,
+    output wire [5:0]  m_udp_ip_dscp,
+    output wire [1:0]  m_udp_ip_ecn,
+    output wire [15:0] m_udp_ip_length,
+    output wire [15:0] m_udp_ip_identification,
+    output wire [2:0]  m_udp_ip_flags,
+    output wire [12:0] m_udp_ip_fragment_offset,
+    output wire [7:0]  m_udp_ip_ttl,
+    output wire [7:0]  m_udp_ip_protocol,
+    output wire [15:0] m_udp_ip_header_checksum,
+    output wire [31:0] m_udp_ip_source_ip,
+    output wire [31:0] m_udp_ip_dest_ip,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum,
+    output wire [7:0]  m_udp_payload_axis_tdata,
+    output wire        m_udp_payload_axis_tvalid,
+    input  wire        m_udp_payload_axis_tready,
+    output wire        m_udp_payload_axis_tlast,
+    output wire        m_udp_payload_axis_tuser,
+    
+    // status signals
+    output wire        rx_busy,
+    output wire        tx_busy,
+    output wire        rx_error_header_early_termination,
+    output wire        rx_error_payload_early_termination,
+    output wire        tx_error_payload_early_termination
+);
+
+// the datagram on its way to the transmitter
+wire        tx_udp_hdr_valid;
+wire        tx_udp_hdr_ready;
+wire [47:0] tx_udp_eth_dest_mac;
+wire [47:0] tx_udp_eth_src_mac;
+wire [15:0] tx_udp_eth_type;
+wire [3:0] tx_udp_ip_version;
+wire [3:0] tx_udp_ip_ihl;
+wire [5:0] tx_udp_ip_dscp;
+wire [1:0] tx_udp_ip_ecn;
+wire [15:0] tx_udp_ip_identification;
+wire [2:0] tx_udp_ip_flags;
+wire [12:0] tx_udp_ip_fragment_offset;
+wire [7:0] tx_udp_ip_ttl;
+wire [15:0] tx_udp_ip_header_checksum;
+wire [31:0] tx_udp_ip_source_ip;
+wire [31:0] tx_udp_ip_dest_ip;
+wire [15:0] tx_udp_source_port;
+wire [15:0] tx_udp_dest_port;
+wire [15:0] tx_udp_length;
+wire [15:0] tx_udp_checksum;
+wire [7:0] tx_udp_payload_axis_tdata;
+wire        tx_udp_payload_axis_tvalid;
+wire        tx_udp_payload_axis_tready;
+wire        tx_udp_payload_axis_tlast;
+wire        tx_udp_payload_axis_tuser;
+
+udp_ip_rx udp_ip_rx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_ip_hdr_valid(s_ip_hdr_valid),
+    .s_ip_hdr_ready(s_ip_hdr_ready),
+    .s_eth_dest_mac(s_ip_eth_dest_mac),
+    .s_eth_src_mac(s_ip_eth_src_mac),
+    .s_eth_type(s_ip_eth_type),
+    .s_ip_version(s_ip_version),
+    .s_ip_ihl(s_ip_ihl),
+    .s_ip_dscp(s_ip_dscp),
+    .s_ip_ecn(s_ip_ecn),
+    .s_ip_length(s_ip_length),
+    .s_ip_identification(s_ip_identification),
+    .s_ip_flags(s_ip_flags),
+    .s_ip_fragment_offset(s_ip_fragment_offset),
+    .s_ip_ttl(s_ip_ttl),
+    .s_ip_protocol(s_ip_protocol),
+    .s_ip_header_checksum(s_ip_header_checksum),
+    .s_ip_source_ip(s_ip_source_ip),
+    .s_ip_dest_ip(s_ip_dest_ip),
+    .s_ip_payload_axis_tdata(s_ip_payload_axis_tdata),
+    .s_ip_payload_axis_tvalid(s_ip_payload_axis_tvalid),
+    .s_ip_payload_axis_tready(s_ip_payload_axis_tready),
+    .s_ip_payload_axis_tlast(s_ip_payload_axis_tlast),
+    .s_ip_payload_axis_tuser(s_ip_payload_axis_tuser),
+    .m_udp_hdr_valid(m_udp_hdr_valid),
+    .m_udp_hdr_ready(m_udp_hdr_ready),
+    .m_eth_dest_mac(m_udp_eth_dest_mac),
+    .m_eth_src_mac(m_udp_eth_src_mac),
+    .m_eth_type(m_udp_eth_type),
+    .m_ip_version(m_udp_ip_version),
+    .m_ip_ihl(m_udp_ip_ihl),
+    .m_ip_dscp(m_udp_ip_dscp),
+    .m_ip_ecn(m_udp_ip_ecn),
+    .m_ip_length(m_udp_ip_length),
+    .m_ip_identification(m_udp_ip_identification),
+    .m_ip_flags(m_udp_ip_flags),
+    .m_ip_fragment_offset(m_udp_ip_fragment_offset),
+    .m_ip_ttl(m_udp_ip_ttl),
+    .m_ip_protocol(m_udp_ip_protocol),
+    .m_ip_header_checksum(m_udp_ip_header_checksum),
+    .m_ip_source_ip(m_udp_ip_source_ip),
+    .m_ip_dest_ip(m_udp_ip_dest_ip),
+    .m_udp_source_port(m_udp_source_port),
+    .m_udp_dest_port(m_udp_dest_port),
+    .m_udp_length(m_udp_length),
+    .m_udp_checksum(m_udp_checksum),
+    .m_udp_payload_axis_tdata(m_udp_payload_axis_tdata),
+    .m_udp_payload_axis_tvalid(m_udp_payload_axis_tvalid),
+    .m_udp_payload_axis_tready(m_udp_payload_axis_tready),
+    .m_udp_payload_axis_tlast(m_udp_payload_axis_tlast),
+    .m_udp_payload_axis_tuser(m_udp_payload_axis_tuser),
+    .busy(rx_busy),
+    .error_header_early_termination(rx_error_header_early_termination),
+    .error_payload_early_termination(rx_error_payload_early_termination)
+);
+
+generate
+    if (CHECKSUM_GEN_ENABLE) begin : gen_checksum
+        udp_checksum_gen #(
+            .PAYLOAD_FIFO_DEPTH(CHECKSUM_PAYLOAD_FIFO_DEPTH),
+            .HEADER_FIFO_DEPTH(CHECKSUM_HEADER_FIFO_DEPTH)
+        ) udp_checksum_gen_inst (
+            .clk(clk),
+            .rst(rst),
+            .s_udp_hdr_valid(s_udp_hdr_valid),
+            .s_udp_hdr_ready(s_udp_hdr_ready),
+            .s_eth_dest_mac(s_udp_eth_dest_mac),
+            .s_eth_src_mac(s_udp_eth_src_mac),
+            .s_eth_type(s_udp_eth_type),
+            .s_ip_version(s_udp_ip_version),
+            .s_ip_ihl(s_udp_ip_ihl),
+            .s_ip_dscp(s_udp_ip_dscp),
+            .s_ip_ecn(s_udp_ip_ecn),
+            .s_ip_identification(s_udp_ip_identification),
+            .s_ip_flags(s_udp_ip_flags),
+            .s_ip_fragment_offset(s_udp_ip_fragment_offset),
+            .s_ip_ttl(s_udp_ip_ttl),
+            .s_ip_header_checksum(s_udp_ip_header_checksum),
+            .s_ip_source_ip(s_udp_ip_source_ip),
+            .s_ip_dest_ip(s_udp_ip_dest_ip),
+            .s_udp_source_port(s_udp_source_port),
+            .s_udp_dest_port(s_udp_dest_port),
+            .s_udp_payload_axis_tdata(s_udp_payload_axis_tdata),
+            .s_udp_payload_axis_tvalid(s_udp_payload_axis_tvalid),
+            .s_udp_payload_axis_tready(s_udp_payload_axis_tready),
+            .s_udp_payload_axis_tlast(s_udp_payload_axis_tlast),
+            .s_udp_payload_axis_tuser(s_udp_payload_axis_tuser),
+            .m_udp_hdr_valid(tx_udp_hdr_valid),
+            .m_udp_hdr_ready(tx_udp_hdr_ready),
+            .m_eth_dest_mac(tx_udp_eth_dest_mac),
+            .m_eth_src_mac(tx_udp_eth_src_mac),
+            .m_eth_type(tx_udp_eth_type),
+            .m_ip_version(tx_udp_ip_version),
+            .m_ip_ihl(tx_udp_ip_ihl),
+            .m_ip_dscp(tx_udp_ip_dscp),
+            .m_ip_ecn(tx_udp_ip_ecn),
+            .m_ip_length(),
+            .m_ip_identification(tx_udp_ip_identification),
+            .m_ip_flags(tx_udp_ip_flags),
+            .m_ip_fragment_offset(tx_udp_ip_fragment_offset),
+            .m_ip_ttl(tx_udp_ip_ttl),
+            .m_ip_protocol(),
+            .m_ip_header_checksum(tx_udp_ip_header_checksum),
+            .m_ip_source_ip(tx_udp_ip_source_ip),
+            .m_ip_dest_ip(tx_udp_ip_dest_ip),
+            .m_udp_source_port(tx_udp_source_port),
+            .m_udp_dest_port(tx_udp_dest_port),
+            .m_udp_length(tx_udp_length),
+            .m_udp_checksum(tx_udp_checksum),
+            .m_udp_payload_axis_tdata(tx_udp_payload_axis_tdata),
+            .m_udp_payload_axis_tvalid(tx_udp_payload_axis_tvalid),
+            .m_udp_payload_axis_tready(tx_udp_payload_axis_tready),
+            .m_udp_payload_axis_tlast(tx_udp_payload_axis_tlast),
+            .m_udp_payload_axis_tuser(tx_udp_payload_axis_tuser),
+            .busy()
+        );
+    end else begin : no_checksum
+        // Your code here: without the generator, every tx_udp_ wire carries its s_udp_ input,
+        // the source's length and checksum included, and the ready goes back the other way.
+    end
+endgenerate
+
+udp_ip_tx udp_ip_tx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_udp_hdr_valid(tx_udp_hdr_valid),
+    .s_udp_hdr_ready(tx_udp_hdr_ready),
+    .s_eth_dest_mac(tx_udp_eth_dest_mac),
+    .s_eth_src_mac(tx_udp_eth_src_mac),
+    .s_eth_type(tx_udp_eth_type),
+    .s_ip_version(tx_udp_ip_version),
+    .s_ip_ihl(tx_udp_ip_ihl),
+    .s_ip_dscp(tx_udp_ip_dscp),
+    .s_ip_ecn(tx_udp_ip_ecn),
+    .s_ip_identification(tx_udp_ip_identification),
+    .s_ip_flags(tx_udp_ip_flags),
+    .s_ip_fragment_offset(tx_udp_ip_fragment_offset),
+    .s_ip_ttl(tx_udp_ip_ttl),
+    .s_ip_protocol(8'h11),
+    .s_ip_header_checksum(tx_udp_ip_header_checksum),
+    .s_ip_source_ip(tx_udp_ip_source_ip),
+    .s_ip_dest_ip(tx_udp_ip_dest_ip),
+    .s_udp_source_port(tx_udp_source_port),
+    .s_udp_dest_port(tx_udp_dest_port),
+    .s_udp_length(tx_udp_length),
+    .s_udp_checksum(tx_udp_checksum),
+    .s_udp_payload_axis_tdata(tx_udp_payload_axis_tdata),
+    .s_udp_payload_axis_tvalid(tx_udp_payload_axis_tvalid),
+    .s_udp_payload_axis_tready(tx_udp_payload_axis_tready),
+    .s_udp_payload_axis_tlast(tx_udp_payload_axis_tlast),
+    .s_udp_payload_axis_tuser(tx_udp_payload_axis_tuser),
+    .m_ip_hdr_valid(m_ip_hdr_valid),
+    .m_ip_hdr_ready(m_ip_hdr_ready),
+    .m_eth_dest_mac(m_ip_eth_dest_mac),
+    .m_eth_src_mac(m_ip_eth_src_mac),
+    .m_eth_type(m_ip_eth_type),
+    .m_ip_version(m_ip_version),
+    .m_ip_ihl(m_ip_ihl),
+    .m_ip_dscp(m_ip_dscp),
+    .m_ip_ecn(m_ip_ecn),
+    .m_ip_length(m_ip_length),
+    .m_ip_identification(m_ip_identification),
+    .m_ip_flags(m_ip_flags),
+    .m_ip_fragment_offset(m_ip_fragment_offset),
+    .m_ip_ttl(m_ip_ttl),
+    .m_ip_protocol(m_ip_protocol),
+    .m_ip_header_checksum(m_ip_header_checksum),
+    .m_ip_source_ip(m_ip_source_ip),
+    .m_ip_dest_ip(m_ip_dest_ip),
+    .m_ip_payload_axis_tdata(m_ip_payload_axis_tdata),
+    .m_ip_payload_axis_tvalid(m_ip_payload_axis_tvalid),
+    .m_ip_payload_axis_tready(m_ip_payload_axis_tready),
+    .m_ip_payload_axis_tlast(m_ip_payload_axis_tlast),
+    .m_ip_payload_axis_tuser(m_ip_payload_axis_tuser),
+    .busy(tx_busy),
+    .error_payload_early_termination(tx_error_payload_early_termination)
+);
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// UDP over the IPv4 layer: a receiver, a transmitter, and the checksum generator in front of the
+// transmitter unless CHECKSUM_GEN_ENABLE is 0 (then the source's length and checksum are sent)
+module udp #(
+    parameter CHECKSUM_GEN_ENABLE = 1,
+    parameter CHECKSUM_PAYLOAD_FIFO_DEPTH = 2048,
+    parameter CHECKSUM_HEADER_FIFO_DEPTH = 8
+)
+(
+    input  wire        clk,
+    input  wire        rst,
+    
+    // ip frame input
+    input  wire        s_ip_hdr_valid,
+    output wire        s_ip_hdr_ready,
+    input  wire [47:0] s_ip_eth_dest_mac,
+    input  wire [47:0] s_ip_eth_src_mac,
+    input  wire [15:0] s_ip_eth_type,
+    input  wire [3:0]  s_ip_version,
+    input  wire [3:0]  s_ip_ihl,
+    input  wire [5:0]  s_ip_dscp,
+    input  wire [1:0]  s_ip_ecn,
+    input  wire [15:0] s_ip_length,
+    input  wire [15:0] s_ip_identification,
+    input  wire [2:0]  s_ip_flags,
+    input  wire [12:0] s_ip_fragment_offset,
+    input  wire [7:0]  s_ip_ttl,
+    input  wire [7:0]  s_ip_protocol,
+    input  wire [15:0] s_ip_header_checksum,
+    input  wire [31:0] s_ip_source_ip,
+    input  wire [31:0] s_ip_dest_ip,
+    input  wire [7:0]  s_ip_payload_axis_tdata,
+    input  wire        s_ip_payload_axis_tvalid,
+    output wire        s_ip_payload_axis_tready,
+    input  wire        s_ip_payload_axis_tlast,
+    input  wire        s_ip_payload_axis_tuser,
+    
+    // ip frame output
+    output wire        m_ip_hdr_valid,
+    input  wire        m_ip_hdr_ready,
+    output wire [47:0] m_ip_eth_dest_mac,
+    output wire [47:0] m_ip_eth_src_mac,
+    output wire [15:0] m_ip_eth_type,
+    output wire [3:0]  m_ip_version,
+    output wire [3:0]  m_ip_ihl,
+    output wire [5:0]  m_ip_dscp,
+    output wire [1:0]  m_ip_ecn,
+    output wire [15:0] m_ip_length,
+    output wire [15:0] m_ip_identification,
+    output wire [2:0]  m_ip_flags,
+    output wire [12:0] m_ip_fragment_offset,
+    output wire [7:0]  m_ip_ttl,
+    output wire [7:0]  m_ip_protocol,
+    output wire [15:0] m_ip_header_checksum,
+    output wire [31:0] m_ip_source_ip,
+    output wire [31:0] m_ip_dest_ip,
+    output wire [7:0]  m_ip_payload_axis_tdata,
+    output wire        m_ip_payload_axis_tvalid,
+    input  wire        m_ip_payload_axis_tready,
+    output wire        m_ip_payload_axis_tlast,
+    output wire        m_ip_payload_axis_tuser,
+    
+    // udp frame input
+    input  wire        s_udp_hdr_valid,
+    output wire        s_udp_hdr_ready,
+    input  wire [47:0] s_udp_eth_dest_mac,
+    input  wire [47:0] s_udp_eth_src_mac,
+    input  wire [15:0] s_udp_eth_type,
+    input  wire [3:0]  s_udp_ip_version,
+    input  wire [3:0]  s_udp_ip_ihl,
+    input  wire [5:0]  s_udp_ip_dscp,
+    input  wire [1:0]  s_udp_ip_ecn,
+    input  wire [15:0] s_udp_ip_identification,
+    input  wire [2:0]  s_udp_ip_flags,
+    input  wire [12:0] s_udp_ip_fragment_offset,
+    input  wire [7:0]  s_udp_ip_ttl,
+    input  wire [15:0] s_udp_ip_header_checksum,
+    input  wire [31:0] s_udp_ip_source_ip,
+    input  wire [31:0] s_udp_ip_dest_ip,
+    input  wire [15:0] s_udp_source_port,
+    input  wire [15:0] s_udp_dest_port,
+    input  wire [15:0] s_udp_length,
+    input  wire [15:0] s_udp_checksum,
+    input  wire [7:0]  s_udp_payload_axis_tdata,
+    input  wire        s_udp_payload_axis_tvalid,
+    output wire        s_udp_payload_axis_tready,
+    input  wire        s_udp_payload_axis_tlast,
+    input  wire        s_udp_payload_axis_tuser,
+    
+    // udp frame output
+    output wire        m_udp_hdr_valid,
+    input  wire        m_udp_hdr_ready,
+    output wire [47:0] m_udp_eth_dest_mac,
+    output wire [47:0] m_udp_eth_src_mac,
+    output wire [15:0] m_udp_eth_type,
+    output wire [3:0]  m_udp_ip_version,
+    output wire [3:0]  m_udp_ip_ihl,
+    output wire [5:0]  m_udp_ip_dscp,
+    output wire [1:0]  m_udp_ip_ecn,
+    output wire [15:0] m_udp_ip_length,
+    output wire [15:0] m_udp_ip_identification,
+    output wire [2:0]  m_udp_ip_flags,
+    output wire [12:0] m_udp_ip_fragment_offset,
+    output wire [7:0]  m_udp_ip_ttl,
+    output wire [7:0]  m_udp_ip_protocol,
+    output wire [15:0] m_udp_ip_header_checksum,
+    output wire [31:0] m_udp_ip_source_ip,
+    output wire [31:0] m_udp_ip_dest_ip,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum,
+    output wire [7:0]  m_udp_payload_axis_tdata,
+    output wire        m_udp_payload_axis_tvalid,
+    input  wire        m_udp_payload_axis_tready,
+    output wire        m_udp_payload_axis_tlast,
+    output wire        m_udp_payload_axis_tuser,
+    
+    // status signals
+    output wire        rx_busy,
+    output wire        tx_busy,
+    output wire        rx_error_header_early_termination,
+    output wire        rx_error_payload_early_termination,
+    output wire        tx_error_payload_early_termination
+);
+
+// the datagram on its way to the transmitter
+wire        tx_udp_hdr_valid;
+wire        tx_udp_hdr_ready;
+wire [47:0] tx_udp_eth_dest_mac;
+wire [47:0] tx_udp_eth_src_mac;
+wire [15:0] tx_udp_eth_type;
+wire [3:0] tx_udp_ip_version;
+wire [3:0] tx_udp_ip_ihl;
+wire [5:0] tx_udp_ip_dscp;
+wire [1:0] tx_udp_ip_ecn;
+wire [15:0] tx_udp_ip_identification;
+wire [2:0] tx_udp_ip_flags;
+wire [12:0] tx_udp_ip_fragment_offset;
+wire [7:0] tx_udp_ip_ttl;
+wire [15:0] tx_udp_ip_header_checksum;
+wire [31:0] tx_udp_ip_source_ip;
+wire [31:0] tx_udp_ip_dest_ip;
+wire [15:0] tx_udp_source_port;
+wire [15:0] tx_udp_dest_port;
+wire [15:0] tx_udp_length;
+wire [15:0] tx_udp_checksum;
+wire [7:0] tx_udp_payload_axis_tdata;
+wire        tx_udp_payload_axis_tvalid;
+wire        tx_udp_payload_axis_tready;
+wire        tx_udp_payload_axis_tlast;
+wire        tx_udp_payload_axis_tuser;
+
+udp_ip_rx udp_ip_rx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_ip_hdr_valid(s_ip_hdr_valid),
+    .s_ip_hdr_ready(s_ip_hdr_ready),
+    .s_eth_dest_mac(s_ip_eth_dest_mac),
+    .s_eth_src_mac(s_ip_eth_src_mac),
+    .s_eth_type(s_ip_eth_type),
+    .s_ip_version(s_ip_version),
+    .s_ip_ihl(s_ip_ihl),
+    .s_ip_dscp(s_ip_dscp),
+    .s_ip_ecn(s_ip_ecn),
+    .s_ip_length(s_ip_length),
+    .s_ip_identification(s_ip_identification),
+    .s_ip_flags(s_ip_flags),
+    .s_ip_fragment_offset(s_ip_fragment_offset),
+    .s_ip_ttl(s_ip_ttl),
+    .s_ip_protocol(s_ip_protocol),
+    .s_ip_header_checksum(s_ip_header_checksum),
+    .s_ip_source_ip(s_ip_source_ip),
+    .s_ip_dest_ip(s_ip_dest_ip),
+    .s_ip_payload_axis_tdata(s_ip_payload_axis_tdata),
+    .s_ip_payload_axis_tvalid(s_ip_payload_axis_tvalid),
+    .s_ip_payload_axis_tready(s_ip_payload_axis_tready),
+    .s_ip_payload_axis_tlast(s_ip_payload_axis_tlast),
+    .s_ip_payload_axis_tuser(s_ip_payload_axis_tuser),
+    .m_udp_hdr_valid(m_udp_hdr_valid),
+    .m_udp_hdr_ready(m_udp_hdr_ready),
+    .m_eth_dest_mac(m_udp_eth_dest_mac),
+    .m_eth_src_mac(m_udp_eth_src_mac),
+    .m_eth_type(m_udp_eth_type),
+    .m_ip_version(m_udp_ip_version),
+    .m_ip_ihl(m_udp_ip_ihl),
+    .m_ip_dscp(m_udp_ip_dscp),
+    .m_ip_ecn(m_udp_ip_ecn),
+    .m_ip_length(m_udp_ip_length),
+    .m_ip_identification(m_udp_ip_identification),
+    .m_ip_flags(m_udp_ip_flags),
+    .m_ip_fragment_offset(m_udp_ip_fragment_offset),
+    .m_ip_ttl(m_udp_ip_ttl),
+    .m_ip_protocol(m_udp_ip_protocol),
+    .m_ip_header_checksum(m_udp_ip_header_checksum),
+    .m_ip_source_ip(m_udp_ip_source_ip),
+    .m_ip_dest_ip(m_udp_ip_dest_ip),
+    .m_udp_source_port(m_udp_source_port),
+    .m_udp_dest_port(m_udp_dest_port),
+    .m_udp_length(m_udp_length),
+    .m_udp_checksum(m_udp_checksum),
+    .m_udp_payload_axis_tdata(m_udp_payload_axis_tdata),
+    .m_udp_payload_axis_tvalid(m_udp_payload_axis_tvalid),
+    .m_udp_payload_axis_tready(m_udp_payload_axis_tready),
+    .m_udp_payload_axis_tlast(m_udp_payload_axis_tlast),
+    .m_udp_payload_axis_tuser(m_udp_payload_axis_tuser),
+    .busy(rx_busy),
+    .error_header_early_termination(rx_error_header_early_termination),
+    .error_payload_early_termination(rx_error_payload_early_termination)
+);
+
+generate
+    if (CHECKSUM_GEN_ENABLE) begin : gen_checksum
+        udp_checksum_gen #(
+            .PAYLOAD_FIFO_DEPTH(CHECKSUM_PAYLOAD_FIFO_DEPTH),
+            .HEADER_FIFO_DEPTH(CHECKSUM_HEADER_FIFO_DEPTH)
+        ) udp_checksum_gen_inst (
+            .clk(clk),
+            .rst(rst),
+            .s_udp_hdr_valid(s_udp_hdr_valid),
+            .s_udp_hdr_ready(s_udp_hdr_ready),
+            .s_eth_dest_mac(s_udp_eth_dest_mac),
+            .s_eth_src_mac(s_udp_eth_src_mac),
+            .s_eth_type(s_udp_eth_type),
+            .s_ip_version(s_udp_ip_version),
+            .s_ip_ihl(s_udp_ip_ihl),
+            .s_ip_dscp(s_udp_ip_dscp),
+            .s_ip_ecn(s_udp_ip_ecn),
+            .s_ip_identification(s_udp_ip_identification),
+            .s_ip_flags(s_udp_ip_flags),
+            .s_ip_fragment_offset(s_udp_ip_fragment_offset),
+            .s_ip_ttl(s_udp_ip_ttl),
+            .s_ip_header_checksum(s_udp_ip_header_checksum),
+            .s_ip_source_ip(s_udp_ip_source_ip),
+            .s_ip_dest_ip(s_udp_ip_dest_ip),
+            .s_udp_source_port(s_udp_source_port),
+            .s_udp_dest_port(s_udp_dest_port),
+            .s_udp_payload_axis_tdata(s_udp_payload_axis_tdata),
+            .s_udp_payload_axis_tvalid(s_udp_payload_axis_tvalid),
+            .s_udp_payload_axis_tready(s_udp_payload_axis_tready),
+            .s_udp_payload_axis_tlast(s_udp_payload_axis_tlast),
+            .s_udp_payload_axis_tuser(s_udp_payload_axis_tuser),
+            .m_udp_hdr_valid(tx_udp_hdr_valid),
+            .m_udp_hdr_ready(tx_udp_hdr_ready),
+            .m_eth_dest_mac(tx_udp_eth_dest_mac),
+            .m_eth_src_mac(tx_udp_eth_src_mac),
+            .m_eth_type(tx_udp_eth_type),
+            .m_ip_version(tx_udp_ip_version),
+            .m_ip_ihl(tx_udp_ip_ihl),
+            .m_ip_dscp(tx_udp_ip_dscp),
+            .m_ip_ecn(tx_udp_ip_ecn),
+            .m_ip_length(),
+            .m_ip_identification(tx_udp_ip_identification),
+            .m_ip_flags(tx_udp_ip_flags),
+            .m_ip_fragment_offset(tx_udp_ip_fragment_offset),
+            .m_ip_ttl(tx_udp_ip_ttl),
+            .m_ip_protocol(),
+            .m_ip_header_checksum(tx_udp_ip_header_checksum),
+            .m_ip_source_ip(tx_udp_ip_source_ip),
+            .m_ip_dest_ip(tx_udp_ip_dest_ip),
+            .m_udp_source_port(tx_udp_source_port),
+            .m_udp_dest_port(tx_udp_dest_port),
+            .m_udp_length(tx_udp_length),
+            .m_udp_checksum(tx_udp_checksum),
+            .m_udp_payload_axis_tdata(tx_udp_payload_axis_tdata),
+            .m_udp_payload_axis_tvalid(tx_udp_payload_axis_tvalid),
+            .m_udp_payload_axis_tready(tx_udp_payload_axis_tready),
+            .m_udp_payload_axis_tlast(tx_udp_payload_axis_tlast),
+            .m_udp_payload_axis_tuser(tx_udp_payload_axis_tuser),
+            .busy()
+        );
+    end else begin : no_checksum
+        assign tx_udp_hdr_valid = s_udp_hdr_valid;
+        assign s_udp_hdr_ready = tx_udp_hdr_ready;
+        assign tx_udp_eth_dest_mac = s_udp_eth_dest_mac;
+        assign tx_udp_eth_src_mac = s_udp_eth_src_mac;
+        assign tx_udp_eth_type = s_udp_eth_type;
+        assign tx_udp_ip_version = s_udp_ip_version;
+        assign tx_udp_ip_ihl = s_udp_ip_ihl;
+        assign tx_udp_ip_dscp = s_udp_ip_dscp;
+        assign tx_udp_ip_ecn = s_udp_ip_ecn;
+        assign tx_udp_ip_identification = s_udp_ip_identification;
+        assign tx_udp_ip_flags = s_udp_ip_flags;
+        assign tx_udp_ip_fragment_offset = s_udp_ip_fragment_offset;
+        assign tx_udp_ip_ttl = s_udp_ip_ttl;
+        assign tx_udp_ip_header_checksum = s_udp_ip_header_checksum;
+        assign tx_udp_ip_source_ip = s_udp_ip_source_ip;
+        assign tx_udp_ip_dest_ip = s_udp_ip_dest_ip;
+        assign tx_udp_source_port = s_udp_source_port;
+        assign tx_udp_dest_port = s_udp_dest_port;
+        assign tx_udp_length = s_udp_length;
+        assign tx_udp_checksum = s_udp_checksum;
+        assign tx_udp_payload_axis_tdata = s_udp_payload_axis_tdata;
+        assign tx_udp_payload_axis_tvalid = s_udp_payload_axis_tvalid;
+        assign s_udp_payload_axis_tready = tx_udp_payload_axis_tready;
+        assign tx_udp_payload_axis_tlast = s_udp_payload_axis_tlast;
+        assign tx_udp_payload_axis_tuser = s_udp_payload_axis_tuser;
+    end
+endgenerate
+
+udp_ip_tx udp_ip_tx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_udp_hdr_valid(tx_udp_hdr_valid),
+    .s_udp_hdr_ready(tx_udp_hdr_ready),
+    .s_eth_dest_mac(tx_udp_eth_dest_mac),
+    .s_eth_src_mac(tx_udp_eth_src_mac),
+    .s_eth_type(tx_udp_eth_type),
+    .s_ip_version(tx_udp_ip_version),
+    .s_ip_ihl(tx_udp_ip_ihl),
+    .s_ip_dscp(tx_udp_ip_dscp),
+    .s_ip_ecn(tx_udp_ip_ecn),
+    .s_ip_identification(tx_udp_ip_identification),
+    .s_ip_flags(tx_udp_ip_flags),
+    .s_ip_fragment_offset(tx_udp_ip_fragment_offset),
+    .s_ip_ttl(tx_udp_ip_ttl),
+    .s_ip_protocol(8'h11),
+    .s_ip_header_checksum(tx_udp_ip_header_checksum),
+    .s_ip_source_ip(tx_udp_ip_source_ip),
+    .s_ip_dest_ip(tx_udp_ip_dest_ip),
+    .s_udp_source_port(tx_udp_source_port),
+    .s_udp_dest_port(tx_udp_dest_port),
+    .s_udp_length(tx_udp_length),
+    .s_udp_checksum(tx_udp_checksum),
+    .s_udp_payload_axis_tdata(tx_udp_payload_axis_tdata),
+    .s_udp_payload_axis_tvalid(tx_udp_payload_axis_tvalid),
+    .s_udp_payload_axis_tready(tx_udp_payload_axis_tready),
+    .s_udp_payload_axis_tlast(tx_udp_payload_axis_tlast),
+    .s_udp_payload_axis_tuser(tx_udp_payload_axis_tuser),
+    .m_ip_hdr_valid(m_ip_hdr_valid),
+    .m_ip_hdr_ready(m_ip_hdr_ready),
+    .m_eth_dest_mac(m_ip_eth_dest_mac),
+    .m_eth_src_mac(m_ip_eth_src_mac),
+    .m_eth_type(m_ip_eth_type),
+    .m_ip_version(m_ip_version),
+    .m_ip_ihl(m_ip_ihl),
+    .m_ip_dscp(m_ip_dscp),
+    .m_ip_ecn(m_ip_ecn),
+    .m_ip_length(m_ip_length),
+    .m_ip_identification(m_ip_identification),
+    .m_ip_flags(m_ip_flags),
+    .m_ip_fragment_offset(m_ip_fragment_offset),
+    .m_ip_ttl(m_ip_ttl),
+    .m_ip_protocol(m_ip_protocol),
+    .m_ip_header_checksum(m_ip_header_checksum),
+    .m_ip_source_ip(m_ip_source_ip),
+    .m_ip_dest_ip(m_ip_dest_ip),
+    .m_ip_payload_axis_tdata(m_ip_payload_axis_tdata),
+    .m_ip_payload_axis_tvalid(m_ip_payload_axis_tvalid),
+    .m_ip_payload_axis_tready(m_ip_payload_axis_tready),
+    .m_ip_payload_axis_tlast(m_ip_payload_axis_tlast),
+    .m_ip_payload_axis_tuser(m_ip_payload_axis_tuser),
+    .busy(tx_busy),
+    .error_payload_early_termination(tx_error_payload_early_termination)
+);
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+
+// one udp with the checksum generator (g_) and one without (p_), fed the same datagrams
+reg         s_udp_hdr_valid = 1'b0;
+reg  [15:0] s_udp_length = 16'd0, s_udp_checksum = 16'd0;
+reg  [7:0]  s_udp_payload_axis_tdata = 8'd0;
+reg         s_udp_payload_axis_tvalid = 1'b0;
+reg         s_udp_payload_axis_tlast = 1'b0;
+wire        g_hdr_ready, g_pay_ready, p_hdr_ready, p_pay_ready;
+wire        g_ip_hdr_valid, p_ip_hdr_valid;
+wire [15:0] g_ip_length, p_ip_length;
+wire [7:0]  g_ip_protocol, p_ip_protocol;
+wire [7:0]  g_ip_payload_axis_tdata, p_ip_payload_axis_tdata;
+wire        g_ip_payload_axis_tvalid, p_ip_payload_axis_tvalid, g_ip_payload_axis_tlast, p_ip_payload_axis_tlast;
+// the receive side of g_
+reg         s_ip_hdr_valid = 1'b0;
+wire        s_ip_hdr_ready;
+reg  [7:0]  s_ip_payload_axis_tdata = 8'd0;
+reg         s_ip_payload_axis_tvalid = 1'b0;
+wire        s_ip_payload_axis_tready;
+reg         s_ip_payload_axis_tlast = 1'b0;
+wire        m_udp_hdr_valid;
+wire [15:0] m_udp_source_port, m_udp_length;
+wire [31:0] m_udp_ip_source_ip;
+wire [7:0]  m_udp_payload_axis_tdata;
+wire        m_udp_payload_axis_tvalid, m_udp_payload_axis_tlast;
+
+reg         g_go = 1'b0, p_go = 1'b0;     // which of the two takes the datagram now
+reg         p_ip_hdr_ready = 1'b1;        // the bypass instance's IPv4 header output may be held off
+
+udp g (
+    .clk(clk), .rst(rst),
+    .s_ip_hdr_valid(s_ip_hdr_valid), .s_ip_hdr_ready(s_ip_hdr_ready),
+    .s_ip_eth_dest_mac(48'h020000000000), .s_ip_eth_src_mac(48'h020000000001), .s_ip_eth_type(16'h0800),
+    .s_ip_version(4'd4), .s_ip_ihl(4'd5), .s_ip_dscp(6'd0), .s_ip_ecn(2'd0), .s_ip_length(16'd31),
+    .s_ip_identification(16'd0), .s_ip_flags(3'b010), .s_ip_fragment_offset(13'd0), .s_ip_ttl(8'd64),
+    .s_ip_protocol(8'h11), .s_ip_header_checksum(16'hB699), .s_ip_source_ip(32'hC0A80164), .s_ip_dest_ip(32'hC0A80180),
+    .s_ip_payload_axis_tdata(s_ip_payload_axis_tdata), .s_ip_payload_axis_tvalid(s_ip_payload_axis_tvalid),
+    .s_ip_payload_axis_tready(s_ip_payload_axis_tready), .s_ip_payload_axis_tlast(s_ip_payload_axis_tlast),
+    .s_ip_payload_axis_tuser(1'b0),
+    .m_ip_hdr_valid(g_ip_hdr_valid), .m_ip_hdr_ready(1'b1), .m_ip_eth_dest_mac(), .m_ip_eth_src_mac(), .m_ip_eth_type(),
+    .m_ip_version(), .m_ip_ihl(), .m_ip_dscp(), .m_ip_ecn(), .m_ip_length(g_ip_length), .m_ip_identification(),
+    .m_ip_flags(), .m_ip_fragment_offset(), .m_ip_ttl(), .m_ip_protocol(g_ip_protocol), .m_ip_header_checksum(),
+    .m_ip_source_ip(), .m_ip_dest_ip(),
+    .m_ip_payload_axis_tdata(g_ip_payload_axis_tdata), .m_ip_payload_axis_tvalid(g_ip_payload_axis_tvalid),
+    .m_ip_payload_axis_tready(1'b1), .m_ip_payload_axis_tlast(g_ip_payload_axis_tlast), .m_ip_payload_axis_tuser(),
+    .s_udp_hdr_valid(s_udp_hdr_valid && g_go), .s_udp_hdr_ready(g_hdr_ready),
+    .s_udp_eth_dest_mac(48'h020000000001), .s_udp_eth_src_mac(48'h020000000000), .s_udp_eth_type(16'h0800),
+    .s_udp_ip_version(4'd4), .s_udp_ip_ihl(4'd5), .s_udp_ip_dscp(6'd0), .s_udp_ip_ecn(2'd0),
+    .s_udp_ip_identification(16'd0), .s_udp_ip_flags(3'b010), .s_udp_ip_fragment_offset(13'd0), .s_udp_ip_ttl(8'd64),
+    .s_udp_ip_header_checksum(16'd0), .s_udp_ip_source_ip(32'hC0A80180), .s_udp_ip_dest_ip(32'hC0A80164),
+    .s_udp_source_port(16'd1234), .s_udp_dest_port(16'd1234), .s_udp_length(s_udp_length), .s_udp_checksum(s_udp_checksum),
+    .s_udp_payload_axis_tdata(s_udp_payload_axis_tdata), .s_udp_payload_axis_tvalid(s_udp_payload_axis_tvalid && g_go),
+    .s_udp_payload_axis_tready(g_pay_ready), .s_udp_payload_axis_tlast(s_udp_payload_axis_tlast),
+    .s_udp_payload_axis_tuser(1'b0),
+    .m_udp_hdr_valid(m_udp_hdr_valid), .m_udp_hdr_ready(1'b1), .m_udp_eth_dest_mac(), .m_udp_eth_src_mac(),
+    .m_udp_eth_type(), .m_udp_ip_version(), .m_udp_ip_ihl(), .m_udp_ip_dscp(), .m_udp_ip_ecn(), .m_udp_ip_length(),
+    .m_udp_ip_identification(), .m_udp_ip_flags(), .m_udp_ip_fragment_offset(), .m_udp_ip_ttl(), .m_udp_ip_protocol(),
+    .m_udp_ip_header_checksum(), .m_udp_ip_source_ip(m_udp_ip_source_ip), .m_udp_ip_dest_ip(),
+    .m_udp_source_port(m_udp_source_port), .m_udp_dest_port(), .m_udp_length(m_udp_length), .m_udp_checksum(),
+    .m_udp_payload_axis_tdata(m_udp_payload_axis_tdata), .m_udp_payload_axis_tvalid(m_udp_payload_axis_tvalid),
+    .m_udp_payload_axis_tready(1'b1), .m_udp_payload_axis_tlast(m_udp_payload_axis_tlast), .m_udp_payload_axis_tuser(),
+    .rx_busy(), .tx_busy(), .rx_error_header_early_termination(), .rx_error_payload_early_termination(),
+    .tx_error_payload_early_termination()
+);
+
+udp #(.CHECKSUM_GEN_ENABLE(0)) p (
+    .clk(clk), .rst(rst),
+    .s_ip_hdr_valid(1'b0), .s_ip_hdr_ready(),
+    .s_ip_eth_dest_mac(48'd0), .s_ip_eth_src_mac(48'd0), .s_ip_eth_type(16'd0), .s_ip_version(4'd0), .s_ip_ihl(4'd0),
+    .s_ip_dscp(6'd0), .s_ip_ecn(2'd0), .s_ip_length(16'd0), .s_ip_identification(16'd0), .s_ip_flags(3'd0),
+    .s_ip_fragment_offset(13'd0), .s_ip_ttl(8'd0), .s_ip_protocol(8'd0), .s_ip_header_checksum(16'd0),
+    .s_ip_source_ip(32'd0), .s_ip_dest_ip(32'd0),
+    .s_ip_payload_axis_tdata(8'd0), .s_ip_payload_axis_tvalid(1'b0), .s_ip_payload_axis_tready(),
+    .s_ip_payload_axis_tlast(1'b0), .s_ip_payload_axis_tuser(1'b0),
+    .m_ip_hdr_valid(p_ip_hdr_valid), .m_ip_hdr_ready(p_ip_hdr_ready), .m_ip_eth_dest_mac(), .m_ip_eth_src_mac(), .m_ip_eth_type(),
+    .m_ip_version(), .m_ip_ihl(), .m_ip_dscp(), .m_ip_ecn(), .m_ip_length(p_ip_length), .m_ip_identification(),
+    .m_ip_flags(), .m_ip_fragment_offset(), .m_ip_ttl(), .m_ip_protocol(p_ip_protocol), .m_ip_header_checksum(),
+    .m_ip_source_ip(), .m_ip_dest_ip(),
+    .m_ip_payload_axis_tdata(p_ip_payload_axis_tdata), .m_ip_payload_axis_tvalid(p_ip_payload_axis_tvalid),
+    .m_ip_payload_axis_tready(1'b1), .m_ip_payload_axis_tlast(p_ip_payload_axis_tlast), .m_ip_payload_axis_tuser(),
+    .s_udp_hdr_valid(s_udp_hdr_valid && p_go), .s_udp_hdr_ready(p_hdr_ready),
+    .s_udp_eth_dest_mac(48'h020000000001), .s_udp_eth_src_mac(48'h020000000000), .s_udp_eth_type(16'h0800),
+    .s_udp_ip_version(4'd4), .s_udp_ip_ihl(4'd5), .s_udp_ip_dscp(6'd0), .s_udp_ip_ecn(2'd0),
+    .s_udp_ip_identification(16'd0), .s_udp_ip_flags(3'b010), .s_udp_ip_fragment_offset(13'd0), .s_udp_ip_ttl(8'd64),
+    .s_udp_ip_header_checksum(16'd0), .s_udp_ip_source_ip(32'hC0A80180), .s_udp_ip_dest_ip(32'hC0A80164),
+    .s_udp_source_port(16'd1234), .s_udp_dest_port(16'd1234), .s_udp_length(s_udp_length), .s_udp_checksum(s_udp_checksum),
+    .s_udp_payload_axis_tdata(s_udp_payload_axis_tdata), .s_udp_payload_axis_tvalid(s_udp_payload_axis_tvalid && p_go),
+    .s_udp_payload_axis_tready(p_pay_ready), .s_udp_payload_axis_tlast(s_udp_payload_axis_tlast),
+    .s_udp_payload_axis_tuser(1'b0),
+    .m_udp_hdr_valid(), .m_udp_hdr_ready(1'b1), .m_udp_eth_dest_mac(), .m_udp_eth_src_mac(), .m_udp_eth_type(),
+    .m_udp_ip_version(), .m_udp_ip_ihl(), .m_udp_ip_dscp(), .m_udp_ip_ecn(), .m_udp_ip_length(),
+    .m_udp_ip_identification(), .m_udp_ip_flags(), .m_udp_ip_fragment_offset(), .m_udp_ip_ttl(), .m_udp_ip_protocol(),
+    .m_udp_ip_header_checksum(), .m_udp_ip_source_ip(), .m_udp_ip_dest_ip(), .m_udp_source_port(), .m_udp_dest_port(),
+    .m_udp_length(), .m_udp_checksum(), .m_udp_payload_axis_tdata(), .m_udp_payload_axis_tvalid(),
+    .m_udp_payload_axis_tready(1'b1), .m_udp_payload_axis_tlast(), .m_udp_payload_axis_tuser(),
+    .rx_busy(), .tx_busy(), .rx_error_header_early_termination(), .rx_error_payload_early_termination(),
+    .tx_error_payload_early_termination()
+);
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer k, n;
+reg [7:0]  pay [0:63];
+
+// what each one sent down: IPv4 headers, and the datagram bytes
+integer    g_hdr = 0, p_hdr = 0, g_n = 0, p_n = 0, up_hdr = 0, up_n = 0;
+reg [7:0]  g_out [0:255];
+reg [7:0]  p_out [0:255];
+reg [15:0] g_len = 16'd0, p_len = 16'd0, up_len = 16'd0, up_port = 16'd0;
+reg [7:0]  g_proto = 8'd0, p_proto = 8'd0;
+reg [31:0] up_src = 32'd0;
+
+always @(posedge clk) begin
+    if (g_ip_hdr_valid) begin g_hdr = g_hdr + 1; g_len = g_ip_length; g_proto = g_ip_protocol; end
+    if (p_ip_hdr_valid && p_ip_hdr_ready) begin p_hdr = p_hdr + 1; p_len = p_ip_length; p_proto = p_ip_protocol; end
+    if (g_ip_payload_axis_tvalid) begin g_out[g_n] = g_ip_payload_axis_tdata; g_n = g_n + 1; end
+    if (p_ip_payload_axis_tvalid) begin p_out[p_n] = p_ip_payload_axis_tdata; p_n = p_n + 1; end
+    if (m_udp_hdr_valid) begin up_hdr = up_hdr + 1; up_len = m_udp_length; up_port = m_udp_source_port; up_src = m_udp_ip_source_ip; end
+    if (m_udp_payload_axis_tvalid) up_n = up_n + 1;
+end
+
+// a datagram to the udp chosen by g_go or p_go: header, then pay[0..n-1]
+task send;
+    begin
+        @(negedge clk);
+        s_udp_hdr_valid = 1'b1;
+        @(posedge clk);
+        while (!((g_go && g_hdr_ready) || (p_go && p_hdr_ready))) @(posedge clk);
+        @(negedge clk);
+        s_udp_hdr_valid = 1'b0;
+        for (k = 0; k < n; k = k + 1) begin
+            s_udp_payload_axis_tvalid = 1'b1;
+            s_udp_payload_axis_tdata = pay[k];
+            s_udp_payload_axis_tlast = (k == n - 1);
+            @(posedge clk);
+            while (!((g_go && g_pay_ready) || (p_go && p_pay_ready))) @(posedge clk);
+            @(negedge clk);
+        end
+        s_udp_payload_axis_tvalid = 1'b0;
+        s_udp_payload_axis_tlast = 1'b0;
+    end
+endtask
+
+task fail_if;
+    input bad;
+    input [8*60-1:0] what;
+    begin
+        if (bad) begin
+            errors = errors + 1;
+            $display("t=%0d ns: %0s", $time, what);
+        end
+    end
+endtask
+
+initial begin
+    #100000;
+    $display("TEST FAILED: timed out");
+    $finish;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    pay[0] = 8'h68; pay[1] = 8'h65; pay[2] = 8'h79;
+    n = 3;
+    repeat (4) @(posedge clk);
+    @(negedge clk) rst = 1'b0;
+
+    // 1. with the generator: the length and the checksum are filled in, 11 and 9099
+    g_go = 1'b1;
+    s_udp_length = 16'd0; s_udp_checksum = 16'd0;
+    send;
+    g_go = 1'b0;
+    repeat (40) @(posedge clk);
+    fail_if(g_hdr != 1 || g_len !== 16'd31 || g_proto !== 8'd17, "generator: one IPv4 header, length 31, UDP");
+    fail_if(g_n != 11 || {g_out[4], g_out[5]} !== 16'd11 || {g_out[6], g_out[7]} !== 16'h9099, "generator: length 11, checksum 9099");
+
+    // 2. without it: the source's length and checksum go out as they are; two datagrams in a row
+    //    while the IPv4 header output is held off, so that the second must wait for the first
+    p_go = 1'b1;
+    s_udp_length = 16'd11; s_udp_checksum = 16'h1234;
+    p_ip_hdr_ready = 1'b0;
+    fork
+        begin
+            send;
+            send;
+        end
+        begin
+            repeat (60) @(negedge clk);
+            p_ip_hdr_ready = 1'b1;
+        end
+    join
+    p_go = 1'b0;
+    repeat (40) @(posedge clk);
+    fail_if(p_hdr != 2 || p_len !== 16'd31 || p_proto !== 8'd17, "bypass: two IPv4 headers, length 31, UDP");
+    fail_if(p_n != 22 || {p_out[17], p_out[18]} !== 16'h1234, "bypass: the given checksum, 1234");
+
+    // 3. the receive side: the running datagram comes up with its header
+    @(negedge clk);
+    s_ip_hdr_valid = 1'b1;
+    @(posedge clk);
+    while (!s_ip_hdr_ready) @(posedge clk);
+    @(negedge clk);
+    s_ip_hdr_valid = 1'b0;
+    pay[0] = 8'h04; pay[1] = 8'hD2; pay[2] = 8'h04; pay[3] = 8'hD2; pay[4] = 8'h00; pay[5] = 8'h0B;
+    pay[6] = 8'h90; pay[7] = 8'h99; pay[8] = 8'h68; pay[9] = 8'h65; pay[10] = 8'h79;
+    for (k = 0; k < 11; k = k + 1) begin
+        s_ip_payload_axis_tvalid = 1'b1;
+        s_ip_payload_axis_tdata = pay[k];
+        s_ip_payload_axis_tlast = (k == 10);
+        @(posedge clk);
+        while (!s_ip_payload_axis_tready) @(posedge clk);
+        @(negedge clk);
+    end
+    s_ip_payload_axis_tvalid = 1'b0;
+    s_ip_payload_axis_tlast = 1'b0;
+    repeat (20) @(posedge clk);
+    fail_if(up_hdr != 1 || up_port !== 16'd1234 || up_len !== 16'd11 || up_src !== 32'hC0A80164, "receive: the header");
+    fail_if(up_n != 3, "receive: hey");
+
+    if (errors == 0) $display("TEST PASSED");
+    else $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+Twenty-five assignments, all one direction but two. The interesting decision is in the parameter: the same source either gets its length and checksum computed or must provide them, and a testbench should hold both circuits to see the difference.
+
+- **The reply through the generator** catches the protocol 6 and the inverted condition: with it, the instance meant to compute sends the source's zeros (`0000` for the length and the checksum).
+- **The two replies through the other instance** catch the checksum tied to 0 (`1234` was given) and the ready that does not wait: the second header is accepted while `udp_ip_tx` is still sending the first, and is lost.
+- **The receive side** shows that `udp_ip_rx` is connected.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+
+// one udp with the checksum generator (g_) and one without (p_), fed the same datagrams
+reg         s_udp_hdr_valid = 1'b0;
+reg  [15:0] s_udp_length = 16'd0, s_udp_checksum = 16'd0;
+reg  [7:0]  s_udp_payload_axis_tdata = 8'd0;
+reg         s_udp_payload_axis_tvalid = 1'b0;
+reg         s_udp_payload_axis_tlast = 1'b0;
+wire        g_hdr_ready, g_pay_ready, p_hdr_ready, p_pay_ready;
+wire        g_ip_hdr_valid, p_ip_hdr_valid;
+wire [15:0] g_ip_length, p_ip_length;
+wire [7:0]  g_ip_protocol, p_ip_protocol;
+wire [7:0]  g_ip_payload_axis_tdata, p_ip_payload_axis_tdata;
+wire        g_ip_payload_axis_tvalid, p_ip_payload_axis_tvalid, g_ip_payload_axis_tlast, p_ip_payload_axis_tlast;
+// the receive side of g_
+reg         s_ip_hdr_valid = 1'b0;
+wire        s_ip_hdr_ready;
+reg  [7:0]  s_ip_payload_axis_tdata = 8'd0;
+reg         s_ip_payload_axis_tvalid = 1'b0;
+wire        s_ip_payload_axis_tready;
+reg         s_ip_payload_axis_tlast = 1'b0;
+wire        m_udp_hdr_valid;
+wire [15:0] m_udp_source_port, m_udp_length;
+wire [31:0] m_udp_ip_source_ip;
+wire [7:0]  m_udp_payload_axis_tdata;
+wire        m_udp_payload_axis_tvalid, m_udp_payload_axis_tlast;
+
+reg         g_go = 1'b0, p_go = 1'b0;     // which of the two takes the datagram now
+reg         p_ip_hdr_ready = 1'b1;        // the bypass instance's IPv4 header output may be held off
+
+udp dut (
+    .clk(clk), .rst(rst),
+    .s_ip_hdr_valid(s_ip_hdr_valid), .s_ip_hdr_ready(s_ip_hdr_ready),
+    .s_ip_eth_dest_mac(48'h020000000000), .s_ip_eth_src_mac(48'h020000000001), .s_ip_eth_type(16'h0800),
+    .s_ip_version(4'd4), .s_ip_ihl(4'd5), .s_ip_dscp(6'd0), .s_ip_ecn(2'd0), .s_ip_length(16'd31),
+    .s_ip_identification(16'd0), .s_ip_flags(3'b010), .s_ip_fragment_offset(13'd0), .s_ip_ttl(8'd64),
+    .s_ip_protocol(8'h11), .s_ip_header_checksum(16'hB699), .s_ip_source_ip(32'hC0A80164), .s_ip_dest_ip(32'hC0A80180),
+    .s_ip_payload_axis_tdata(s_ip_payload_axis_tdata), .s_ip_payload_axis_tvalid(s_ip_payload_axis_tvalid),
+    .s_ip_payload_axis_tready(s_ip_payload_axis_tready), .s_ip_payload_axis_tlast(s_ip_payload_axis_tlast),
+    .s_ip_payload_axis_tuser(1'b0),
+    .m_ip_hdr_valid(g_ip_hdr_valid), .m_ip_hdr_ready(1'b1), .m_ip_eth_dest_mac(), .m_ip_eth_src_mac(), .m_ip_eth_type(),
+    .m_ip_version(), .m_ip_ihl(), .m_ip_dscp(), .m_ip_ecn(), .m_ip_length(g_ip_length), .m_ip_identification(),
+    .m_ip_flags(), .m_ip_fragment_offset(), .m_ip_ttl(), .m_ip_protocol(g_ip_protocol), .m_ip_header_checksum(),
+    .m_ip_source_ip(), .m_ip_dest_ip(),
+    .m_ip_payload_axis_tdata(g_ip_payload_axis_tdata), .m_ip_payload_axis_tvalid(g_ip_payload_axis_tvalid),
+    .m_ip_payload_axis_tready(1'b1), .m_ip_payload_axis_tlast(g_ip_payload_axis_tlast), .m_ip_payload_axis_tuser(),
+    .s_udp_hdr_valid(s_udp_hdr_valid && g_go), .s_udp_hdr_ready(g_hdr_ready),
+    .s_udp_eth_dest_mac(48'h020000000001), .s_udp_eth_src_mac(48'h020000000000), .s_udp_eth_type(16'h0800),
+    .s_udp_ip_version(4'd4), .s_udp_ip_ihl(4'd5), .s_udp_ip_dscp(6'd0), .s_udp_ip_ecn(2'd0),
+    .s_udp_ip_identification(16'd0), .s_udp_ip_flags(3'b010), .s_udp_ip_fragment_offset(13'd0), .s_udp_ip_ttl(8'd64),
+    .s_udp_ip_header_checksum(16'd0), .s_udp_ip_source_ip(32'hC0A80180), .s_udp_ip_dest_ip(32'hC0A80164),
+    .s_udp_source_port(16'd1234), .s_udp_dest_port(16'd1234), .s_udp_length(s_udp_length), .s_udp_checksum(s_udp_checksum),
+    .s_udp_payload_axis_tdata(s_udp_payload_axis_tdata), .s_udp_payload_axis_tvalid(s_udp_payload_axis_tvalid && g_go),
+    .s_udp_payload_axis_tready(g_pay_ready), .s_udp_payload_axis_tlast(s_udp_payload_axis_tlast),
+    .s_udp_payload_axis_tuser(1'b0),
+    .m_udp_hdr_valid(m_udp_hdr_valid), .m_udp_hdr_ready(1'b1), .m_udp_eth_dest_mac(), .m_udp_eth_src_mac(),
+    .m_udp_eth_type(), .m_udp_ip_version(), .m_udp_ip_ihl(), .m_udp_ip_dscp(), .m_udp_ip_ecn(), .m_udp_ip_length(),
+    .m_udp_ip_identification(), .m_udp_ip_flags(), .m_udp_ip_fragment_offset(), .m_udp_ip_ttl(), .m_udp_ip_protocol(),
+    .m_udp_ip_header_checksum(), .m_udp_ip_source_ip(m_udp_ip_source_ip), .m_udp_ip_dest_ip(),
+    .m_udp_source_port(m_udp_source_port), .m_udp_dest_port(), .m_udp_length(m_udp_length), .m_udp_checksum(),
+    .m_udp_payload_axis_tdata(m_udp_payload_axis_tdata), .m_udp_payload_axis_tvalid(m_udp_payload_axis_tvalid),
+    .m_udp_payload_axis_tready(1'b1), .m_udp_payload_axis_tlast(m_udp_payload_axis_tlast), .m_udp_payload_axis_tuser(),
+    .rx_busy(), .tx_busy(), .rx_error_header_early_termination(), .rx_error_payload_early_termination(),
+    .tx_error_payload_early_termination()
+);
+
+udp #(.CHECKSUM_GEN_ENABLE(0)) p (
+    .clk(clk), .rst(rst),
+    .s_ip_hdr_valid(1'b0), .s_ip_hdr_ready(),
+    .s_ip_eth_dest_mac(48'd0), .s_ip_eth_src_mac(48'd0), .s_ip_eth_type(16'd0), .s_ip_version(4'd0), .s_ip_ihl(4'd0),
+    .s_ip_dscp(6'd0), .s_ip_ecn(2'd0), .s_ip_length(16'd0), .s_ip_identification(16'd0), .s_ip_flags(3'd0),
+    .s_ip_fragment_offset(13'd0), .s_ip_ttl(8'd0), .s_ip_protocol(8'd0), .s_ip_header_checksum(16'd0),
+    .s_ip_source_ip(32'd0), .s_ip_dest_ip(32'd0),
+    .s_ip_payload_axis_tdata(8'd0), .s_ip_payload_axis_tvalid(1'b0), .s_ip_payload_axis_tready(),
+    .s_ip_payload_axis_tlast(1'b0), .s_ip_payload_axis_tuser(1'b0),
+    .m_ip_hdr_valid(p_ip_hdr_valid), .m_ip_hdr_ready(p_ip_hdr_ready), .m_ip_eth_dest_mac(), .m_ip_eth_src_mac(), .m_ip_eth_type(),
+    .m_ip_version(), .m_ip_ihl(), .m_ip_dscp(), .m_ip_ecn(), .m_ip_length(p_ip_length), .m_ip_identification(),
+    .m_ip_flags(), .m_ip_fragment_offset(), .m_ip_ttl(), .m_ip_protocol(p_ip_protocol), .m_ip_header_checksum(),
+    .m_ip_source_ip(), .m_ip_dest_ip(),
+    .m_ip_payload_axis_tdata(p_ip_payload_axis_tdata), .m_ip_payload_axis_tvalid(p_ip_payload_axis_tvalid),
+    .m_ip_payload_axis_tready(1'b1), .m_ip_payload_axis_tlast(p_ip_payload_axis_tlast), .m_ip_payload_axis_tuser(),
+    .s_udp_hdr_valid(s_udp_hdr_valid && p_go), .s_udp_hdr_ready(p_hdr_ready),
+    .s_udp_eth_dest_mac(48'h020000000001), .s_udp_eth_src_mac(48'h020000000000), .s_udp_eth_type(16'h0800),
+    .s_udp_ip_version(4'd4), .s_udp_ip_ihl(4'd5), .s_udp_ip_dscp(6'd0), .s_udp_ip_ecn(2'd0),
+    .s_udp_ip_identification(16'd0), .s_udp_ip_flags(3'b010), .s_udp_ip_fragment_offset(13'd0), .s_udp_ip_ttl(8'd64),
+    .s_udp_ip_header_checksum(16'd0), .s_udp_ip_source_ip(32'hC0A80180), .s_udp_ip_dest_ip(32'hC0A80164),
+    .s_udp_source_port(16'd1234), .s_udp_dest_port(16'd1234), .s_udp_length(s_udp_length), .s_udp_checksum(s_udp_checksum),
+    .s_udp_payload_axis_tdata(s_udp_payload_axis_tdata), .s_udp_payload_axis_tvalid(s_udp_payload_axis_tvalid && p_go),
+    .s_udp_payload_axis_tready(p_pay_ready), .s_udp_payload_axis_tlast(s_udp_payload_axis_tlast),
+    .s_udp_payload_axis_tuser(1'b0),
+    .m_udp_hdr_valid(), .m_udp_hdr_ready(1'b1), .m_udp_eth_dest_mac(), .m_udp_eth_src_mac(), .m_udp_eth_type(),
+    .m_udp_ip_version(), .m_udp_ip_ihl(), .m_udp_ip_dscp(), .m_udp_ip_ecn(), .m_udp_ip_length(),
+    .m_udp_ip_identification(), .m_udp_ip_flags(), .m_udp_ip_fragment_offset(), .m_udp_ip_ttl(), .m_udp_ip_protocol(),
+    .m_udp_ip_header_checksum(), .m_udp_ip_source_ip(), .m_udp_ip_dest_ip(), .m_udp_source_port(), .m_udp_dest_port(),
+    .m_udp_length(), .m_udp_checksum(), .m_udp_payload_axis_tdata(), .m_udp_payload_axis_tvalid(),
+    .m_udp_payload_axis_tready(1'b1), .m_udp_payload_axis_tlast(), .m_udp_payload_axis_tuser(),
+    .rx_busy(), .tx_busy(), .rx_error_header_early_termination(), .rx_error_payload_early_termination(),
+    .tx_error_payload_early_termination()
+);
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer seed = 906;
+integer i, k, n, kk;
+reg [7:0]  pay [0:127];
+reg [31:0] acc;
+reg [15:0] len16;
+
+// the bytes each udp must send down, in order, and its IPv4 lengths
+reg [7:0]  g_exp [0:65535];
+reg [7:0]  p_exp [0:65535];
+integer    g_wr = 0, g_rd = 0, p_wr = 0, p_rd = 0;
+reg [15:0] g_lens [0:1023];
+reg [15:0] p_lens [0:1023];
+integer    g_hw = 0, g_hr = 0, p_hw = 0, p_hr = 0;
+// the receive side: headers and bytes that must come up
+reg [47:0] up_exp [0:1023];
+integer    up_hw = 0, up_hr = 0, up_bw = 0, up_br = 0;
+
+always @(posedge clk) begin
+    if (!rst) begin
+        if (g_ip_hdr_valid) begin
+            if (g_hr >= g_hw || g_ip_length !== g_lens[g_hr] || g_ip_protocol !== 8'd17) begin
+                errors = errors + 1;
+                if (errors <= 6) $display("t=%0d ns: generator: IPv4 header %0d length %0d protocol %0d", $time, g_hr, g_ip_length, g_ip_protocol);
+            end
+            g_hr = g_hr + 1;
+        end
+        if (p_ip_hdr_valid && p_ip_hdr_ready) begin
+            if (p_hr >= p_hw || p_ip_length !== p_lens[p_hr] || p_ip_protocol !== 8'd17) begin
+                errors = errors + 1;
+                if (errors <= 6) $display("t=%0d ns: bypass: IPv4 header %0d length %0d protocol %0d", $time, p_hr, p_ip_length, p_ip_protocol);
+            end
+            p_hr = p_hr + 1;
+        end
+        if (g_ip_payload_axis_tvalid) begin
+            if (g_rd >= g_wr || g_ip_payload_axis_tdata !== g_exp[g_rd]) begin
+                errors = errors + 1;
+                if (errors <= 6) $display("t=%0d ns: generator: byte %0d is %h, expected %h", $time, g_rd, g_ip_payload_axis_tdata, g_exp[g_rd]);
+            end
+            g_rd = g_rd + 1;
+        end
+        if (p_ip_payload_axis_tvalid) begin
+            if (p_rd >= p_wr || p_ip_payload_axis_tdata !== p_exp[p_rd]) begin
+                errors = errors + 1;
+                if (errors <= 6) $display("t=%0d ns: bypass: byte %0d is %h, expected %h", $time, p_rd, p_ip_payload_axis_tdata, p_exp[p_rd]);
+            end
+            p_rd = p_rd + 1;
+        end
+        if (m_udp_hdr_valid) begin
+            if (up_hr >= up_hw || {m_udp_ip_source_ip, m_udp_length} !== up_exp[up_hr]) begin
+                errors = errors + 1;
+                if (errors <= 6) $display("t=%0d ns: receive: header %0d", $time, up_hr);
+            end
+            up_hr = up_hr + 1;
+        end
+        if (m_udp_payload_axis_tvalid) up_br = up_br + 1;
+    end
+end
+
+// a datagram to the udp chosen by g_go or p_go: header, then pay[0..n-1]
+task send;
+    begin
+        @(negedge clk);
+        s_udp_hdr_valid = 1'b1;
+        @(posedge clk);
+        while (!((g_go && g_hdr_ready) || (p_go && p_hdr_ready))) @(posedge clk);
+        @(negedge clk);
+        s_udp_hdr_valid = 1'b0;
+        for (kk = 0; kk < n; kk = kk + 1) begin
+            s_udp_payload_axis_tvalid = 1'b1;
+            s_udp_payload_axis_tdata = pay[kk];
+            s_udp_payload_axis_tlast = (kk == n - 1);
+            @(posedge clk);
+            while (!((g_go && g_pay_ready) || (p_go && p_pay_ready))) @(posedge clk);
+            @(negedge clk);
+        end
+        s_udp_payload_axis_tvalid = 1'b0;
+        s_udp_payload_axis_tlast = 1'b0;
+    end
+endtask
+
+// with the generator: the length and the checksum worked out here; without: as given
+task expect_tx;
+    begin
+        len16 = 8 + n;
+        if (g_go) begin
+            acc = 16'hC0A8 + 16'h0180 + 16'hC0A8 + 16'h0164 + 16'h0011 + len16 + 16'd1234 + 16'd1234 + len16;
+            for (k = 0; k < n; k = k + 1) acc = acc + ((k % 2) ? pay[k] : {pay[k], 8'h00});
+            while (acc[31:16] != 0) acc = acc[15:0] + acc[31:16];
+            {g_exp[g_wr], g_exp[g_wr + 1], g_exp[g_wr + 2], g_exp[g_wr + 3], g_exp[g_wr + 4], g_exp[g_wr + 5],
+             g_exp[g_wr + 6], g_exp[g_wr + 7]} = {16'd1234, 16'd1234, len16, ~acc[15:0]};
+            for (k = 0; k < n; k = k + 1) g_exp[g_wr + 8 + k] = pay[k];
+            g_wr = g_wr + 8 + n;
+            g_lens[g_hw] = len16 + 16'd20;
+            g_hw = g_hw + 1;
+        end else begin
+            {p_exp[p_wr], p_exp[p_wr + 1], p_exp[p_wr + 2], p_exp[p_wr + 3], p_exp[p_wr + 4], p_exp[p_wr + 5],
+             p_exp[p_wr + 6], p_exp[p_wr + 7]} = {16'd1234, 16'd1234, s_udp_length, s_udp_checksum};
+            for (k = 0; k < n; k = k + 1) p_exp[p_wr + 8 + k] = pay[k];
+            p_wr = p_wr + 8 + n;
+            p_lens[p_hw] = s_udp_length + 16'd20;
+            p_hw = p_hw + 1;
+        end
+    end
+endtask
+
+// a datagram from 192.168.1.100 into the receive side of the generator's udp
+task receive;
+    begin
+        up_exp[up_hw] = {32'hC0A80164, len16};
+        up_hw = up_hw + 1;
+        up_bw = up_bw + n;
+        @(negedge clk);
+        s_ip_hdr_valid = 1'b1;
+        @(posedge clk);
+        while (!s_ip_hdr_ready) @(posedge clk);
+        @(negedge clk);
+        s_ip_hdr_valid = 1'b0;
+        for (k = 0; k < 8 + n; k = k + 1) begin
+            s_ip_payload_axis_tvalid = 1'b1;
+            s_ip_payload_axis_tdata = (k < 8) ? ((k == 4) ? len16[15:8] : (k == 5) ? len16[7:0] : 8'h11 * k) : pay[k - 8];
+            s_ip_payload_axis_tlast = (k == 7 + n);
+            @(posedge clk);
+            while (!s_ip_payload_axis_tready) @(posedge clk);
+            @(negedge clk);
+        end
+        s_ip_payload_axis_tvalid = 1'b0;
+        s_ip_payload_axis_tlast = 1'b0;
+    end
+endtask
+
+initial begin
+    #1000000;
+    $display("t=%0d ns: the module stopped", $time);
+    $display("TEST FAILED: timed out");
+    $finish;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (4) @(posedge clk);
+    @(negedge clk) rst = 1'b0;
+
+    // the reply to the running datagram through both, and some datagrams in a row
+    pay[0] = 8'h68; pay[1] = 8'h65; pay[2] = 8'h79; n = 3;
+    g_go = 1'b1; s_udp_length = 16'd0; s_udp_checksum = 16'd0; expect_tx; send; g_go = 1'b0;
+    p_go = 1'b1; s_udp_length = 16'd11; s_udp_checksum = 16'h9099; expect_tx; send; expect_tx; send; p_go = 1'b0;
+    // three in a row to the bypass while its IPv4 header output is held off
+    p_go = 1'b1; p_ip_hdr_ready = 1'b0;
+    fork
+        begin expect_tx; send; expect_tx; send; expect_tx; send; end
+        begin repeat (80) @(negedge clk); p_ip_hdr_ready = 1'b1; end
+    join
+    p_go = 1'b0;
+    repeat (50) @(posedge clk);
+    if (g_exp[6] !== 8'h90 || g_exp[7] !== 8'h99) begin
+        errors = errors + 1;
+        $display("the model's checksum for hey is %h%h", g_exp[6], g_exp[7]);
+    end
+    $dumpoff;
+
+    // random datagrams, each through one of the two, and up the receive side
+    for (i = 0; i < 80; i = i + 1) begin
+        n = 1 + $unsigned($random(seed)) % 60;
+        for (k = 0; k < n; k = k + 1) pay[k] = $random(seed);
+        if (i % 2) begin
+            g_go = 1'b1; s_udp_length = $random(seed); s_udp_checksum = $random(seed); expect_tx; send; g_go = 1'b0;
+        end else begin
+            p_go = 1'b1; s_udp_length = 8 + n; s_udp_checksum = $random(seed); expect_tx; send; p_go = 1'b0;
+        end
+        if (i % 3 == 0) begin
+            len16 = 8 + n;
+            receive;
+        end
+    end
+    repeat (200) @(posedge clk);
+
+    if (g_rd != g_wr || p_rd != p_wr || g_hr != g_hw || p_hr != p_hw || up_hr != up_hw || up_br != up_bw) begin
+        errors = errors + 1;
+        $display("generator %0d of %0d bytes, %0d of %0d headers; bypass %0d of %0d bytes, %0d of %0d headers; up %0d of %0d headers, %0d of %0d bytes",
+                 g_rd, g_wr, g_hr, g_hw, p_rd, p_wr, p_hr, p_hw, up_hr, up_hw, up_br, up_bw);
+    end
+    if (errors == 0) $display("TEST PASSED");
+    else $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ mutant What udp sends carries the IPv4 protocol 6
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// UDP over the IPv4 layer: a receiver, a transmitter, and the checksum generator in front of the
+// transmitter unless CHECKSUM_GEN_ENABLE is 0 (then the source's length and checksum are sent)
+module udp #(
+    parameter CHECKSUM_GEN_ENABLE = 1,
+    parameter CHECKSUM_PAYLOAD_FIFO_DEPTH = 2048,
+    parameter CHECKSUM_HEADER_FIFO_DEPTH = 8
+)
+(
+    input  wire        clk,
+    input  wire        rst,
+    
+    // ip frame input
+    input  wire        s_ip_hdr_valid,
+    output wire        s_ip_hdr_ready,
+    input  wire [47:0] s_ip_eth_dest_mac,
+    input  wire [47:0] s_ip_eth_src_mac,
+    input  wire [15:0] s_ip_eth_type,
+    input  wire [3:0]  s_ip_version,
+    input  wire [3:0]  s_ip_ihl,
+    input  wire [5:0]  s_ip_dscp,
+    input  wire [1:0]  s_ip_ecn,
+    input  wire [15:0] s_ip_length,
+    input  wire [15:0] s_ip_identification,
+    input  wire [2:0]  s_ip_flags,
+    input  wire [12:0] s_ip_fragment_offset,
+    input  wire [7:0]  s_ip_ttl,
+    input  wire [7:0]  s_ip_protocol,
+    input  wire [15:0] s_ip_header_checksum,
+    input  wire [31:0] s_ip_source_ip,
+    input  wire [31:0] s_ip_dest_ip,
+    input  wire [7:0]  s_ip_payload_axis_tdata,
+    input  wire        s_ip_payload_axis_tvalid,
+    output wire        s_ip_payload_axis_tready,
+    input  wire        s_ip_payload_axis_tlast,
+    input  wire        s_ip_payload_axis_tuser,
+    
+    // ip frame output
+    output wire        m_ip_hdr_valid,
+    input  wire        m_ip_hdr_ready,
+    output wire [47:0] m_ip_eth_dest_mac,
+    output wire [47:0] m_ip_eth_src_mac,
+    output wire [15:0] m_ip_eth_type,
+    output wire [3:0]  m_ip_version,
+    output wire [3:0]  m_ip_ihl,
+    output wire [5:0]  m_ip_dscp,
+    output wire [1:0]  m_ip_ecn,
+    output wire [15:0] m_ip_length,
+    output wire [15:0] m_ip_identification,
+    output wire [2:0]  m_ip_flags,
+    output wire [12:0] m_ip_fragment_offset,
+    output wire [7:0]  m_ip_ttl,
+    output wire [7:0]  m_ip_protocol,
+    output wire [15:0] m_ip_header_checksum,
+    output wire [31:0] m_ip_source_ip,
+    output wire [31:0] m_ip_dest_ip,
+    output wire [7:0]  m_ip_payload_axis_tdata,
+    output wire        m_ip_payload_axis_tvalid,
+    input  wire        m_ip_payload_axis_tready,
+    output wire        m_ip_payload_axis_tlast,
+    output wire        m_ip_payload_axis_tuser,
+    
+    // udp frame input
+    input  wire        s_udp_hdr_valid,
+    output wire        s_udp_hdr_ready,
+    input  wire [47:0] s_udp_eth_dest_mac,
+    input  wire [47:0] s_udp_eth_src_mac,
+    input  wire [15:0] s_udp_eth_type,
+    input  wire [3:0]  s_udp_ip_version,
+    input  wire [3:0]  s_udp_ip_ihl,
+    input  wire [5:0]  s_udp_ip_dscp,
+    input  wire [1:0]  s_udp_ip_ecn,
+    input  wire [15:0] s_udp_ip_identification,
+    input  wire [2:0]  s_udp_ip_flags,
+    input  wire [12:0] s_udp_ip_fragment_offset,
+    input  wire [7:0]  s_udp_ip_ttl,
+    input  wire [15:0] s_udp_ip_header_checksum,
+    input  wire [31:0] s_udp_ip_source_ip,
+    input  wire [31:0] s_udp_ip_dest_ip,
+    input  wire [15:0] s_udp_source_port,
+    input  wire [15:0] s_udp_dest_port,
+    input  wire [15:0] s_udp_length,
+    input  wire [15:0] s_udp_checksum,
+    input  wire [7:0]  s_udp_payload_axis_tdata,
+    input  wire        s_udp_payload_axis_tvalid,
+    output wire        s_udp_payload_axis_tready,
+    input  wire        s_udp_payload_axis_tlast,
+    input  wire        s_udp_payload_axis_tuser,
+    
+    // udp frame output
+    output wire        m_udp_hdr_valid,
+    input  wire        m_udp_hdr_ready,
+    output wire [47:0] m_udp_eth_dest_mac,
+    output wire [47:0] m_udp_eth_src_mac,
+    output wire [15:0] m_udp_eth_type,
+    output wire [3:0]  m_udp_ip_version,
+    output wire [3:0]  m_udp_ip_ihl,
+    output wire [5:0]  m_udp_ip_dscp,
+    output wire [1:0]  m_udp_ip_ecn,
+    output wire [15:0] m_udp_ip_length,
+    output wire [15:0] m_udp_ip_identification,
+    output wire [2:0]  m_udp_ip_flags,
+    output wire [12:0] m_udp_ip_fragment_offset,
+    output wire [7:0]  m_udp_ip_ttl,
+    output wire [7:0]  m_udp_ip_protocol,
+    output wire [15:0] m_udp_ip_header_checksum,
+    output wire [31:0] m_udp_ip_source_ip,
+    output wire [31:0] m_udp_ip_dest_ip,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum,
+    output wire [7:0]  m_udp_payload_axis_tdata,
+    output wire        m_udp_payload_axis_tvalid,
+    input  wire        m_udp_payload_axis_tready,
+    output wire        m_udp_payload_axis_tlast,
+    output wire        m_udp_payload_axis_tuser,
+    
+    // status signals
+    output wire        rx_busy,
+    output wire        tx_busy,
+    output wire        rx_error_header_early_termination,
+    output wire        rx_error_payload_early_termination,
+    output wire        tx_error_payload_early_termination
+);
+
+// the datagram on its way to the transmitter
+wire        tx_udp_hdr_valid;
+wire        tx_udp_hdr_ready;
+wire [47:0] tx_udp_eth_dest_mac;
+wire [47:0] tx_udp_eth_src_mac;
+wire [15:0] tx_udp_eth_type;
+wire [3:0] tx_udp_ip_version;
+wire [3:0] tx_udp_ip_ihl;
+wire [5:0] tx_udp_ip_dscp;
+wire [1:0] tx_udp_ip_ecn;
+wire [15:0] tx_udp_ip_identification;
+wire [2:0] tx_udp_ip_flags;
+wire [12:0] tx_udp_ip_fragment_offset;
+wire [7:0] tx_udp_ip_ttl;
+wire [15:0] tx_udp_ip_header_checksum;
+wire [31:0] tx_udp_ip_source_ip;
+wire [31:0] tx_udp_ip_dest_ip;
+wire [15:0] tx_udp_source_port;
+wire [15:0] tx_udp_dest_port;
+wire [15:0] tx_udp_length;
+wire [15:0] tx_udp_checksum;
+wire [7:0] tx_udp_payload_axis_tdata;
+wire        tx_udp_payload_axis_tvalid;
+wire        tx_udp_payload_axis_tready;
+wire        tx_udp_payload_axis_tlast;
+wire        tx_udp_payload_axis_tuser;
+
+udp_ip_rx udp_ip_rx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_ip_hdr_valid(s_ip_hdr_valid),
+    .s_ip_hdr_ready(s_ip_hdr_ready),
+    .s_eth_dest_mac(s_ip_eth_dest_mac),
+    .s_eth_src_mac(s_ip_eth_src_mac),
+    .s_eth_type(s_ip_eth_type),
+    .s_ip_version(s_ip_version),
+    .s_ip_ihl(s_ip_ihl),
+    .s_ip_dscp(s_ip_dscp),
+    .s_ip_ecn(s_ip_ecn),
+    .s_ip_length(s_ip_length),
+    .s_ip_identification(s_ip_identification),
+    .s_ip_flags(s_ip_flags),
+    .s_ip_fragment_offset(s_ip_fragment_offset),
+    .s_ip_ttl(s_ip_ttl),
+    .s_ip_protocol(s_ip_protocol),
+    .s_ip_header_checksum(s_ip_header_checksum),
+    .s_ip_source_ip(s_ip_source_ip),
+    .s_ip_dest_ip(s_ip_dest_ip),
+    .s_ip_payload_axis_tdata(s_ip_payload_axis_tdata),
+    .s_ip_payload_axis_tvalid(s_ip_payload_axis_tvalid),
+    .s_ip_payload_axis_tready(s_ip_payload_axis_tready),
+    .s_ip_payload_axis_tlast(s_ip_payload_axis_tlast),
+    .s_ip_payload_axis_tuser(s_ip_payload_axis_tuser),
+    .m_udp_hdr_valid(m_udp_hdr_valid),
+    .m_udp_hdr_ready(m_udp_hdr_ready),
+    .m_eth_dest_mac(m_udp_eth_dest_mac),
+    .m_eth_src_mac(m_udp_eth_src_mac),
+    .m_eth_type(m_udp_eth_type),
+    .m_ip_version(m_udp_ip_version),
+    .m_ip_ihl(m_udp_ip_ihl),
+    .m_ip_dscp(m_udp_ip_dscp),
+    .m_ip_ecn(m_udp_ip_ecn),
+    .m_ip_length(m_udp_ip_length),
+    .m_ip_identification(m_udp_ip_identification),
+    .m_ip_flags(m_udp_ip_flags),
+    .m_ip_fragment_offset(m_udp_ip_fragment_offset),
+    .m_ip_ttl(m_udp_ip_ttl),
+    .m_ip_protocol(m_udp_ip_protocol),
+    .m_ip_header_checksum(m_udp_ip_header_checksum),
+    .m_ip_source_ip(m_udp_ip_source_ip),
+    .m_ip_dest_ip(m_udp_ip_dest_ip),
+    .m_udp_source_port(m_udp_source_port),
+    .m_udp_dest_port(m_udp_dest_port),
+    .m_udp_length(m_udp_length),
+    .m_udp_checksum(m_udp_checksum),
+    .m_udp_payload_axis_tdata(m_udp_payload_axis_tdata),
+    .m_udp_payload_axis_tvalid(m_udp_payload_axis_tvalid),
+    .m_udp_payload_axis_tready(m_udp_payload_axis_tready),
+    .m_udp_payload_axis_tlast(m_udp_payload_axis_tlast),
+    .m_udp_payload_axis_tuser(m_udp_payload_axis_tuser),
+    .busy(rx_busy),
+    .error_header_early_termination(rx_error_header_early_termination),
+    .error_payload_early_termination(rx_error_payload_early_termination)
+);
+
+generate
+    if (CHECKSUM_GEN_ENABLE) begin : gen_checksum
+        udp_checksum_gen #(
+            .PAYLOAD_FIFO_DEPTH(CHECKSUM_PAYLOAD_FIFO_DEPTH),
+            .HEADER_FIFO_DEPTH(CHECKSUM_HEADER_FIFO_DEPTH)
+        ) udp_checksum_gen_inst (
+            .clk(clk),
+            .rst(rst),
+            .s_udp_hdr_valid(s_udp_hdr_valid),
+            .s_udp_hdr_ready(s_udp_hdr_ready),
+            .s_eth_dest_mac(s_udp_eth_dest_mac),
+            .s_eth_src_mac(s_udp_eth_src_mac),
+            .s_eth_type(s_udp_eth_type),
+            .s_ip_version(s_udp_ip_version),
+            .s_ip_ihl(s_udp_ip_ihl),
+            .s_ip_dscp(s_udp_ip_dscp),
+            .s_ip_ecn(s_udp_ip_ecn),
+            .s_ip_identification(s_udp_ip_identification),
+            .s_ip_flags(s_udp_ip_flags),
+            .s_ip_fragment_offset(s_udp_ip_fragment_offset),
+            .s_ip_ttl(s_udp_ip_ttl),
+            .s_ip_header_checksum(s_udp_ip_header_checksum),
+            .s_ip_source_ip(s_udp_ip_source_ip),
+            .s_ip_dest_ip(s_udp_ip_dest_ip),
+            .s_udp_source_port(s_udp_source_port),
+            .s_udp_dest_port(s_udp_dest_port),
+            .s_udp_payload_axis_tdata(s_udp_payload_axis_tdata),
+            .s_udp_payload_axis_tvalid(s_udp_payload_axis_tvalid),
+            .s_udp_payload_axis_tready(s_udp_payload_axis_tready),
+            .s_udp_payload_axis_tlast(s_udp_payload_axis_tlast),
+            .s_udp_payload_axis_tuser(s_udp_payload_axis_tuser),
+            .m_udp_hdr_valid(tx_udp_hdr_valid),
+            .m_udp_hdr_ready(tx_udp_hdr_ready),
+            .m_eth_dest_mac(tx_udp_eth_dest_mac),
+            .m_eth_src_mac(tx_udp_eth_src_mac),
+            .m_eth_type(tx_udp_eth_type),
+            .m_ip_version(tx_udp_ip_version),
+            .m_ip_ihl(tx_udp_ip_ihl),
+            .m_ip_dscp(tx_udp_ip_dscp),
+            .m_ip_ecn(tx_udp_ip_ecn),
+            .m_ip_length(),
+            .m_ip_identification(tx_udp_ip_identification),
+            .m_ip_flags(tx_udp_ip_flags),
+            .m_ip_fragment_offset(tx_udp_ip_fragment_offset),
+            .m_ip_ttl(tx_udp_ip_ttl),
+            .m_ip_protocol(),
+            .m_ip_header_checksum(tx_udp_ip_header_checksum),
+            .m_ip_source_ip(tx_udp_ip_source_ip),
+            .m_ip_dest_ip(tx_udp_ip_dest_ip),
+            .m_udp_source_port(tx_udp_source_port),
+            .m_udp_dest_port(tx_udp_dest_port),
+            .m_udp_length(tx_udp_length),
+            .m_udp_checksum(tx_udp_checksum),
+            .m_udp_payload_axis_tdata(tx_udp_payload_axis_tdata),
+            .m_udp_payload_axis_tvalid(tx_udp_payload_axis_tvalid),
+            .m_udp_payload_axis_tready(tx_udp_payload_axis_tready),
+            .m_udp_payload_axis_tlast(tx_udp_payload_axis_tlast),
+            .m_udp_payload_axis_tuser(tx_udp_payload_axis_tuser),
+            .busy()
+        );
+    end else begin : no_checksum
+        assign tx_udp_hdr_valid = s_udp_hdr_valid;
+        assign s_udp_hdr_ready = tx_udp_hdr_ready;
+        assign tx_udp_eth_dest_mac = s_udp_eth_dest_mac;
+        assign tx_udp_eth_src_mac = s_udp_eth_src_mac;
+        assign tx_udp_eth_type = s_udp_eth_type;
+        assign tx_udp_ip_version = s_udp_ip_version;
+        assign tx_udp_ip_ihl = s_udp_ip_ihl;
+        assign tx_udp_ip_dscp = s_udp_ip_dscp;
+        assign tx_udp_ip_ecn = s_udp_ip_ecn;
+        assign tx_udp_ip_identification = s_udp_ip_identification;
+        assign tx_udp_ip_flags = s_udp_ip_flags;
+        assign tx_udp_ip_fragment_offset = s_udp_ip_fragment_offset;
+        assign tx_udp_ip_ttl = s_udp_ip_ttl;
+        assign tx_udp_ip_header_checksum = s_udp_ip_header_checksum;
+        assign tx_udp_ip_source_ip = s_udp_ip_source_ip;
+        assign tx_udp_ip_dest_ip = s_udp_ip_dest_ip;
+        assign tx_udp_source_port = s_udp_source_port;
+        assign tx_udp_dest_port = s_udp_dest_port;
+        assign tx_udp_length = s_udp_length;
+        assign tx_udp_checksum = s_udp_checksum;
+        assign tx_udp_payload_axis_tdata = s_udp_payload_axis_tdata;
+        assign tx_udp_payload_axis_tvalid = s_udp_payload_axis_tvalid;
+        assign s_udp_payload_axis_tready = tx_udp_payload_axis_tready;
+        assign tx_udp_payload_axis_tlast = s_udp_payload_axis_tlast;
+        assign tx_udp_payload_axis_tuser = s_udp_payload_axis_tuser;
+    end
+endgenerate
+
+udp_ip_tx udp_ip_tx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_udp_hdr_valid(tx_udp_hdr_valid),
+    .s_udp_hdr_ready(tx_udp_hdr_ready),
+    .s_eth_dest_mac(tx_udp_eth_dest_mac),
+    .s_eth_src_mac(tx_udp_eth_src_mac),
+    .s_eth_type(tx_udp_eth_type),
+    .s_ip_version(tx_udp_ip_version),
+    .s_ip_ihl(tx_udp_ip_ihl),
+    .s_ip_dscp(tx_udp_ip_dscp),
+    .s_ip_ecn(tx_udp_ip_ecn),
+    .s_ip_identification(tx_udp_ip_identification),
+    .s_ip_flags(tx_udp_ip_flags),
+    .s_ip_fragment_offset(tx_udp_ip_fragment_offset),
+    .s_ip_ttl(tx_udp_ip_ttl),
+    .s_ip_protocol(8'h06),
+    .s_ip_header_checksum(tx_udp_ip_header_checksum),
+    .s_ip_source_ip(tx_udp_ip_source_ip),
+    .s_ip_dest_ip(tx_udp_ip_dest_ip),
+    .s_udp_source_port(tx_udp_source_port),
+    .s_udp_dest_port(tx_udp_dest_port),
+    .s_udp_length(tx_udp_length),
+    .s_udp_checksum(tx_udp_checksum),
+    .s_udp_payload_axis_tdata(tx_udp_payload_axis_tdata),
+    .s_udp_payload_axis_tvalid(tx_udp_payload_axis_tvalid),
+    .s_udp_payload_axis_tready(tx_udp_payload_axis_tready),
+    .s_udp_payload_axis_tlast(tx_udp_payload_axis_tlast),
+    .s_udp_payload_axis_tuser(tx_udp_payload_axis_tuser),
+    .m_ip_hdr_valid(m_ip_hdr_valid),
+    .m_ip_hdr_ready(m_ip_hdr_ready),
+    .m_eth_dest_mac(m_ip_eth_dest_mac),
+    .m_eth_src_mac(m_ip_eth_src_mac),
+    .m_eth_type(m_ip_eth_type),
+    .m_ip_version(m_ip_version),
+    .m_ip_ihl(m_ip_ihl),
+    .m_ip_dscp(m_ip_dscp),
+    .m_ip_ecn(m_ip_ecn),
+    .m_ip_length(m_ip_length),
+    .m_ip_identification(m_ip_identification),
+    .m_ip_flags(m_ip_flags),
+    .m_ip_fragment_offset(m_ip_fragment_offset),
+    .m_ip_ttl(m_ip_ttl),
+    .m_ip_protocol(m_ip_protocol),
+    .m_ip_header_checksum(m_ip_header_checksum),
+    .m_ip_source_ip(m_ip_source_ip),
+    .m_ip_dest_ip(m_ip_dest_ip),
+    .m_ip_payload_axis_tdata(m_ip_payload_axis_tdata),
+    .m_ip_payload_axis_tvalid(m_ip_payload_axis_tvalid),
+    .m_ip_payload_axis_tready(m_ip_payload_axis_tready),
+    .m_ip_payload_axis_tlast(m_ip_payload_axis_tlast),
+    .m_ip_payload_axis_tuser(m_ip_payload_axis_tuser),
+    .busy(tx_busy),
+    .error_payload_early_termination(tx_error_payload_early_termination)
+);
+
+endmodule
+
+`resetall
+
+@@ mutant Without the generator, the checksum sent is 0, not the source's
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// UDP over the IPv4 layer: a receiver, a transmitter, and the checksum generator in front of the
+// transmitter unless CHECKSUM_GEN_ENABLE is 0 (then the source's length and checksum are sent)
+module udp #(
+    parameter CHECKSUM_GEN_ENABLE = 1,
+    parameter CHECKSUM_PAYLOAD_FIFO_DEPTH = 2048,
+    parameter CHECKSUM_HEADER_FIFO_DEPTH = 8
+)
+(
+    input  wire        clk,
+    input  wire        rst,
+    
+    // ip frame input
+    input  wire        s_ip_hdr_valid,
+    output wire        s_ip_hdr_ready,
+    input  wire [47:0] s_ip_eth_dest_mac,
+    input  wire [47:0] s_ip_eth_src_mac,
+    input  wire [15:0] s_ip_eth_type,
+    input  wire [3:0]  s_ip_version,
+    input  wire [3:0]  s_ip_ihl,
+    input  wire [5:0]  s_ip_dscp,
+    input  wire [1:0]  s_ip_ecn,
+    input  wire [15:0] s_ip_length,
+    input  wire [15:0] s_ip_identification,
+    input  wire [2:0]  s_ip_flags,
+    input  wire [12:0] s_ip_fragment_offset,
+    input  wire [7:0]  s_ip_ttl,
+    input  wire [7:0]  s_ip_protocol,
+    input  wire [15:0] s_ip_header_checksum,
+    input  wire [31:0] s_ip_source_ip,
+    input  wire [31:0] s_ip_dest_ip,
+    input  wire [7:0]  s_ip_payload_axis_tdata,
+    input  wire        s_ip_payload_axis_tvalid,
+    output wire        s_ip_payload_axis_tready,
+    input  wire        s_ip_payload_axis_tlast,
+    input  wire        s_ip_payload_axis_tuser,
+    
+    // ip frame output
+    output wire        m_ip_hdr_valid,
+    input  wire        m_ip_hdr_ready,
+    output wire [47:0] m_ip_eth_dest_mac,
+    output wire [47:0] m_ip_eth_src_mac,
+    output wire [15:0] m_ip_eth_type,
+    output wire [3:0]  m_ip_version,
+    output wire [3:0]  m_ip_ihl,
+    output wire [5:0]  m_ip_dscp,
+    output wire [1:0]  m_ip_ecn,
+    output wire [15:0] m_ip_length,
+    output wire [15:0] m_ip_identification,
+    output wire [2:0]  m_ip_flags,
+    output wire [12:0] m_ip_fragment_offset,
+    output wire [7:0]  m_ip_ttl,
+    output wire [7:0]  m_ip_protocol,
+    output wire [15:0] m_ip_header_checksum,
+    output wire [31:0] m_ip_source_ip,
+    output wire [31:0] m_ip_dest_ip,
+    output wire [7:0]  m_ip_payload_axis_tdata,
+    output wire        m_ip_payload_axis_tvalid,
+    input  wire        m_ip_payload_axis_tready,
+    output wire        m_ip_payload_axis_tlast,
+    output wire        m_ip_payload_axis_tuser,
+    
+    // udp frame input
+    input  wire        s_udp_hdr_valid,
+    output wire        s_udp_hdr_ready,
+    input  wire [47:0] s_udp_eth_dest_mac,
+    input  wire [47:0] s_udp_eth_src_mac,
+    input  wire [15:0] s_udp_eth_type,
+    input  wire [3:0]  s_udp_ip_version,
+    input  wire [3:0]  s_udp_ip_ihl,
+    input  wire [5:0]  s_udp_ip_dscp,
+    input  wire [1:0]  s_udp_ip_ecn,
+    input  wire [15:0] s_udp_ip_identification,
+    input  wire [2:0]  s_udp_ip_flags,
+    input  wire [12:0] s_udp_ip_fragment_offset,
+    input  wire [7:0]  s_udp_ip_ttl,
+    input  wire [15:0] s_udp_ip_header_checksum,
+    input  wire [31:0] s_udp_ip_source_ip,
+    input  wire [31:0] s_udp_ip_dest_ip,
+    input  wire [15:0] s_udp_source_port,
+    input  wire [15:0] s_udp_dest_port,
+    input  wire [15:0] s_udp_length,
+    input  wire [15:0] s_udp_checksum,
+    input  wire [7:0]  s_udp_payload_axis_tdata,
+    input  wire        s_udp_payload_axis_tvalid,
+    output wire        s_udp_payload_axis_tready,
+    input  wire        s_udp_payload_axis_tlast,
+    input  wire        s_udp_payload_axis_tuser,
+    
+    // udp frame output
+    output wire        m_udp_hdr_valid,
+    input  wire        m_udp_hdr_ready,
+    output wire [47:0] m_udp_eth_dest_mac,
+    output wire [47:0] m_udp_eth_src_mac,
+    output wire [15:0] m_udp_eth_type,
+    output wire [3:0]  m_udp_ip_version,
+    output wire [3:0]  m_udp_ip_ihl,
+    output wire [5:0]  m_udp_ip_dscp,
+    output wire [1:0]  m_udp_ip_ecn,
+    output wire [15:0] m_udp_ip_length,
+    output wire [15:0] m_udp_ip_identification,
+    output wire [2:0]  m_udp_ip_flags,
+    output wire [12:0] m_udp_ip_fragment_offset,
+    output wire [7:0]  m_udp_ip_ttl,
+    output wire [7:0]  m_udp_ip_protocol,
+    output wire [15:0] m_udp_ip_header_checksum,
+    output wire [31:0] m_udp_ip_source_ip,
+    output wire [31:0] m_udp_ip_dest_ip,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum,
+    output wire [7:0]  m_udp_payload_axis_tdata,
+    output wire        m_udp_payload_axis_tvalid,
+    input  wire        m_udp_payload_axis_tready,
+    output wire        m_udp_payload_axis_tlast,
+    output wire        m_udp_payload_axis_tuser,
+    
+    // status signals
+    output wire        rx_busy,
+    output wire        tx_busy,
+    output wire        rx_error_header_early_termination,
+    output wire        rx_error_payload_early_termination,
+    output wire        tx_error_payload_early_termination
+);
+
+// the datagram on its way to the transmitter
+wire        tx_udp_hdr_valid;
+wire        tx_udp_hdr_ready;
+wire [47:0] tx_udp_eth_dest_mac;
+wire [47:0] tx_udp_eth_src_mac;
+wire [15:0] tx_udp_eth_type;
+wire [3:0] tx_udp_ip_version;
+wire [3:0] tx_udp_ip_ihl;
+wire [5:0] tx_udp_ip_dscp;
+wire [1:0] tx_udp_ip_ecn;
+wire [15:0] tx_udp_ip_identification;
+wire [2:0] tx_udp_ip_flags;
+wire [12:0] tx_udp_ip_fragment_offset;
+wire [7:0] tx_udp_ip_ttl;
+wire [15:0] tx_udp_ip_header_checksum;
+wire [31:0] tx_udp_ip_source_ip;
+wire [31:0] tx_udp_ip_dest_ip;
+wire [15:0] tx_udp_source_port;
+wire [15:0] tx_udp_dest_port;
+wire [15:0] tx_udp_length;
+wire [15:0] tx_udp_checksum;
+wire [7:0] tx_udp_payload_axis_tdata;
+wire        tx_udp_payload_axis_tvalid;
+wire        tx_udp_payload_axis_tready;
+wire        tx_udp_payload_axis_tlast;
+wire        tx_udp_payload_axis_tuser;
+
+udp_ip_rx udp_ip_rx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_ip_hdr_valid(s_ip_hdr_valid),
+    .s_ip_hdr_ready(s_ip_hdr_ready),
+    .s_eth_dest_mac(s_ip_eth_dest_mac),
+    .s_eth_src_mac(s_ip_eth_src_mac),
+    .s_eth_type(s_ip_eth_type),
+    .s_ip_version(s_ip_version),
+    .s_ip_ihl(s_ip_ihl),
+    .s_ip_dscp(s_ip_dscp),
+    .s_ip_ecn(s_ip_ecn),
+    .s_ip_length(s_ip_length),
+    .s_ip_identification(s_ip_identification),
+    .s_ip_flags(s_ip_flags),
+    .s_ip_fragment_offset(s_ip_fragment_offset),
+    .s_ip_ttl(s_ip_ttl),
+    .s_ip_protocol(s_ip_protocol),
+    .s_ip_header_checksum(s_ip_header_checksum),
+    .s_ip_source_ip(s_ip_source_ip),
+    .s_ip_dest_ip(s_ip_dest_ip),
+    .s_ip_payload_axis_tdata(s_ip_payload_axis_tdata),
+    .s_ip_payload_axis_tvalid(s_ip_payload_axis_tvalid),
+    .s_ip_payload_axis_tready(s_ip_payload_axis_tready),
+    .s_ip_payload_axis_tlast(s_ip_payload_axis_tlast),
+    .s_ip_payload_axis_tuser(s_ip_payload_axis_tuser),
+    .m_udp_hdr_valid(m_udp_hdr_valid),
+    .m_udp_hdr_ready(m_udp_hdr_ready),
+    .m_eth_dest_mac(m_udp_eth_dest_mac),
+    .m_eth_src_mac(m_udp_eth_src_mac),
+    .m_eth_type(m_udp_eth_type),
+    .m_ip_version(m_udp_ip_version),
+    .m_ip_ihl(m_udp_ip_ihl),
+    .m_ip_dscp(m_udp_ip_dscp),
+    .m_ip_ecn(m_udp_ip_ecn),
+    .m_ip_length(m_udp_ip_length),
+    .m_ip_identification(m_udp_ip_identification),
+    .m_ip_flags(m_udp_ip_flags),
+    .m_ip_fragment_offset(m_udp_ip_fragment_offset),
+    .m_ip_ttl(m_udp_ip_ttl),
+    .m_ip_protocol(m_udp_ip_protocol),
+    .m_ip_header_checksum(m_udp_ip_header_checksum),
+    .m_ip_source_ip(m_udp_ip_source_ip),
+    .m_ip_dest_ip(m_udp_ip_dest_ip),
+    .m_udp_source_port(m_udp_source_port),
+    .m_udp_dest_port(m_udp_dest_port),
+    .m_udp_length(m_udp_length),
+    .m_udp_checksum(m_udp_checksum),
+    .m_udp_payload_axis_tdata(m_udp_payload_axis_tdata),
+    .m_udp_payload_axis_tvalid(m_udp_payload_axis_tvalid),
+    .m_udp_payload_axis_tready(m_udp_payload_axis_tready),
+    .m_udp_payload_axis_tlast(m_udp_payload_axis_tlast),
+    .m_udp_payload_axis_tuser(m_udp_payload_axis_tuser),
+    .busy(rx_busy),
+    .error_header_early_termination(rx_error_header_early_termination),
+    .error_payload_early_termination(rx_error_payload_early_termination)
+);
+
+generate
+    if (CHECKSUM_GEN_ENABLE) begin : gen_checksum
+        udp_checksum_gen #(
+            .PAYLOAD_FIFO_DEPTH(CHECKSUM_PAYLOAD_FIFO_DEPTH),
+            .HEADER_FIFO_DEPTH(CHECKSUM_HEADER_FIFO_DEPTH)
+        ) udp_checksum_gen_inst (
+            .clk(clk),
+            .rst(rst),
+            .s_udp_hdr_valid(s_udp_hdr_valid),
+            .s_udp_hdr_ready(s_udp_hdr_ready),
+            .s_eth_dest_mac(s_udp_eth_dest_mac),
+            .s_eth_src_mac(s_udp_eth_src_mac),
+            .s_eth_type(s_udp_eth_type),
+            .s_ip_version(s_udp_ip_version),
+            .s_ip_ihl(s_udp_ip_ihl),
+            .s_ip_dscp(s_udp_ip_dscp),
+            .s_ip_ecn(s_udp_ip_ecn),
+            .s_ip_identification(s_udp_ip_identification),
+            .s_ip_flags(s_udp_ip_flags),
+            .s_ip_fragment_offset(s_udp_ip_fragment_offset),
+            .s_ip_ttl(s_udp_ip_ttl),
+            .s_ip_header_checksum(s_udp_ip_header_checksum),
+            .s_ip_source_ip(s_udp_ip_source_ip),
+            .s_ip_dest_ip(s_udp_ip_dest_ip),
+            .s_udp_source_port(s_udp_source_port),
+            .s_udp_dest_port(s_udp_dest_port),
+            .s_udp_payload_axis_tdata(s_udp_payload_axis_tdata),
+            .s_udp_payload_axis_tvalid(s_udp_payload_axis_tvalid),
+            .s_udp_payload_axis_tready(s_udp_payload_axis_tready),
+            .s_udp_payload_axis_tlast(s_udp_payload_axis_tlast),
+            .s_udp_payload_axis_tuser(s_udp_payload_axis_tuser),
+            .m_udp_hdr_valid(tx_udp_hdr_valid),
+            .m_udp_hdr_ready(tx_udp_hdr_ready),
+            .m_eth_dest_mac(tx_udp_eth_dest_mac),
+            .m_eth_src_mac(tx_udp_eth_src_mac),
+            .m_eth_type(tx_udp_eth_type),
+            .m_ip_version(tx_udp_ip_version),
+            .m_ip_ihl(tx_udp_ip_ihl),
+            .m_ip_dscp(tx_udp_ip_dscp),
+            .m_ip_ecn(tx_udp_ip_ecn),
+            .m_ip_length(),
+            .m_ip_identification(tx_udp_ip_identification),
+            .m_ip_flags(tx_udp_ip_flags),
+            .m_ip_fragment_offset(tx_udp_ip_fragment_offset),
+            .m_ip_ttl(tx_udp_ip_ttl),
+            .m_ip_protocol(),
+            .m_ip_header_checksum(tx_udp_ip_header_checksum),
+            .m_ip_source_ip(tx_udp_ip_source_ip),
+            .m_ip_dest_ip(tx_udp_ip_dest_ip),
+            .m_udp_source_port(tx_udp_source_port),
+            .m_udp_dest_port(tx_udp_dest_port),
+            .m_udp_length(tx_udp_length),
+            .m_udp_checksum(tx_udp_checksum),
+            .m_udp_payload_axis_tdata(tx_udp_payload_axis_tdata),
+            .m_udp_payload_axis_tvalid(tx_udp_payload_axis_tvalid),
+            .m_udp_payload_axis_tready(tx_udp_payload_axis_tready),
+            .m_udp_payload_axis_tlast(tx_udp_payload_axis_tlast),
+            .m_udp_payload_axis_tuser(tx_udp_payload_axis_tuser),
+            .busy()
+        );
+    end else begin : no_checksum
+        assign tx_udp_hdr_valid = s_udp_hdr_valid;
+        assign s_udp_hdr_ready = tx_udp_hdr_ready;
+        assign tx_udp_eth_dest_mac = s_udp_eth_dest_mac;
+        assign tx_udp_eth_src_mac = s_udp_eth_src_mac;
+        assign tx_udp_eth_type = s_udp_eth_type;
+        assign tx_udp_ip_version = s_udp_ip_version;
+        assign tx_udp_ip_ihl = s_udp_ip_ihl;
+        assign tx_udp_ip_dscp = s_udp_ip_dscp;
+        assign tx_udp_ip_ecn = s_udp_ip_ecn;
+        assign tx_udp_ip_identification = s_udp_ip_identification;
+        assign tx_udp_ip_flags = s_udp_ip_flags;
+        assign tx_udp_ip_fragment_offset = s_udp_ip_fragment_offset;
+        assign tx_udp_ip_ttl = s_udp_ip_ttl;
+        assign tx_udp_ip_header_checksum = s_udp_ip_header_checksum;
+        assign tx_udp_ip_source_ip = s_udp_ip_source_ip;
+        assign tx_udp_ip_dest_ip = s_udp_ip_dest_ip;
+        assign tx_udp_source_port = s_udp_source_port;
+        assign tx_udp_dest_port = s_udp_dest_port;
+        assign tx_udp_length = s_udp_length;
+        assign tx_udp_checksum = 16'd0;
+        assign tx_udp_payload_axis_tdata = s_udp_payload_axis_tdata;
+        assign tx_udp_payload_axis_tvalid = s_udp_payload_axis_tvalid;
+        assign s_udp_payload_axis_tready = tx_udp_payload_axis_tready;
+        assign tx_udp_payload_axis_tlast = s_udp_payload_axis_tlast;
+        assign tx_udp_payload_axis_tuser = s_udp_payload_axis_tuser;
+    end
+endgenerate
+
+udp_ip_tx udp_ip_tx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_udp_hdr_valid(tx_udp_hdr_valid),
+    .s_udp_hdr_ready(tx_udp_hdr_ready),
+    .s_eth_dest_mac(tx_udp_eth_dest_mac),
+    .s_eth_src_mac(tx_udp_eth_src_mac),
+    .s_eth_type(tx_udp_eth_type),
+    .s_ip_version(tx_udp_ip_version),
+    .s_ip_ihl(tx_udp_ip_ihl),
+    .s_ip_dscp(tx_udp_ip_dscp),
+    .s_ip_ecn(tx_udp_ip_ecn),
+    .s_ip_identification(tx_udp_ip_identification),
+    .s_ip_flags(tx_udp_ip_flags),
+    .s_ip_fragment_offset(tx_udp_ip_fragment_offset),
+    .s_ip_ttl(tx_udp_ip_ttl),
+    .s_ip_protocol(8'h11),
+    .s_ip_header_checksum(tx_udp_ip_header_checksum),
+    .s_ip_source_ip(tx_udp_ip_source_ip),
+    .s_ip_dest_ip(tx_udp_ip_dest_ip),
+    .s_udp_source_port(tx_udp_source_port),
+    .s_udp_dest_port(tx_udp_dest_port),
+    .s_udp_length(tx_udp_length),
+    .s_udp_checksum(tx_udp_checksum),
+    .s_udp_payload_axis_tdata(tx_udp_payload_axis_tdata),
+    .s_udp_payload_axis_tvalid(tx_udp_payload_axis_tvalid),
+    .s_udp_payload_axis_tready(tx_udp_payload_axis_tready),
+    .s_udp_payload_axis_tlast(tx_udp_payload_axis_tlast),
+    .s_udp_payload_axis_tuser(tx_udp_payload_axis_tuser),
+    .m_ip_hdr_valid(m_ip_hdr_valid),
+    .m_ip_hdr_ready(m_ip_hdr_ready),
+    .m_eth_dest_mac(m_ip_eth_dest_mac),
+    .m_eth_src_mac(m_ip_eth_src_mac),
+    .m_eth_type(m_ip_eth_type),
+    .m_ip_version(m_ip_version),
+    .m_ip_ihl(m_ip_ihl),
+    .m_ip_dscp(m_ip_dscp),
+    .m_ip_ecn(m_ip_ecn),
+    .m_ip_length(m_ip_length),
+    .m_ip_identification(m_ip_identification),
+    .m_ip_flags(m_ip_flags),
+    .m_ip_fragment_offset(m_ip_fragment_offset),
+    .m_ip_ttl(m_ip_ttl),
+    .m_ip_protocol(m_ip_protocol),
+    .m_ip_header_checksum(m_ip_header_checksum),
+    .m_ip_source_ip(m_ip_source_ip),
+    .m_ip_dest_ip(m_ip_dest_ip),
+    .m_ip_payload_axis_tdata(m_ip_payload_axis_tdata),
+    .m_ip_payload_axis_tvalid(m_ip_payload_axis_tvalid),
+    .m_ip_payload_axis_tready(m_ip_payload_axis_tready),
+    .m_ip_payload_axis_tlast(m_ip_payload_axis_tlast),
+    .m_ip_payload_axis_tuser(m_ip_payload_axis_tuser),
+    .busy(tx_busy),
+    .error_payload_early_termination(tx_error_payload_early_termination)
+);
+
+endmodule
+
+`resetall
+
+@@ mutant The generate condition is the wrong way round
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// UDP over the IPv4 layer: a receiver, a transmitter, and the checksum generator in front of the
+// transmitter unless CHECKSUM_GEN_ENABLE is 0 (then the source's length and checksum are sent)
+module udp #(
+    parameter CHECKSUM_GEN_ENABLE = 1,
+    parameter CHECKSUM_PAYLOAD_FIFO_DEPTH = 2048,
+    parameter CHECKSUM_HEADER_FIFO_DEPTH = 8
+)
+(
+    input  wire        clk,
+    input  wire        rst,
+    
+    // ip frame input
+    input  wire        s_ip_hdr_valid,
+    output wire        s_ip_hdr_ready,
+    input  wire [47:0] s_ip_eth_dest_mac,
+    input  wire [47:0] s_ip_eth_src_mac,
+    input  wire [15:0] s_ip_eth_type,
+    input  wire [3:0]  s_ip_version,
+    input  wire [3:0]  s_ip_ihl,
+    input  wire [5:0]  s_ip_dscp,
+    input  wire [1:0]  s_ip_ecn,
+    input  wire [15:0] s_ip_length,
+    input  wire [15:0] s_ip_identification,
+    input  wire [2:0]  s_ip_flags,
+    input  wire [12:0] s_ip_fragment_offset,
+    input  wire [7:0]  s_ip_ttl,
+    input  wire [7:0]  s_ip_protocol,
+    input  wire [15:0] s_ip_header_checksum,
+    input  wire [31:0] s_ip_source_ip,
+    input  wire [31:0] s_ip_dest_ip,
+    input  wire [7:0]  s_ip_payload_axis_tdata,
+    input  wire        s_ip_payload_axis_tvalid,
+    output wire        s_ip_payload_axis_tready,
+    input  wire        s_ip_payload_axis_tlast,
+    input  wire        s_ip_payload_axis_tuser,
+    
+    // ip frame output
+    output wire        m_ip_hdr_valid,
+    input  wire        m_ip_hdr_ready,
+    output wire [47:0] m_ip_eth_dest_mac,
+    output wire [47:0] m_ip_eth_src_mac,
+    output wire [15:0] m_ip_eth_type,
+    output wire [3:0]  m_ip_version,
+    output wire [3:0]  m_ip_ihl,
+    output wire [5:0]  m_ip_dscp,
+    output wire [1:0]  m_ip_ecn,
+    output wire [15:0] m_ip_length,
+    output wire [15:0] m_ip_identification,
+    output wire [2:0]  m_ip_flags,
+    output wire [12:0] m_ip_fragment_offset,
+    output wire [7:0]  m_ip_ttl,
+    output wire [7:0]  m_ip_protocol,
+    output wire [15:0] m_ip_header_checksum,
+    output wire [31:0] m_ip_source_ip,
+    output wire [31:0] m_ip_dest_ip,
+    output wire [7:0]  m_ip_payload_axis_tdata,
+    output wire        m_ip_payload_axis_tvalid,
+    input  wire        m_ip_payload_axis_tready,
+    output wire        m_ip_payload_axis_tlast,
+    output wire        m_ip_payload_axis_tuser,
+    
+    // udp frame input
+    input  wire        s_udp_hdr_valid,
+    output wire        s_udp_hdr_ready,
+    input  wire [47:0] s_udp_eth_dest_mac,
+    input  wire [47:0] s_udp_eth_src_mac,
+    input  wire [15:0] s_udp_eth_type,
+    input  wire [3:0]  s_udp_ip_version,
+    input  wire [3:0]  s_udp_ip_ihl,
+    input  wire [5:0]  s_udp_ip_dscp,
+    input  wire [1:0]  s_udp_ip_ecn,
+    input  wire [15:0] s_udp_ip_identification,
+    input  wire [2:0]  s_udp_ip_flags,
+    input  wire [12:0] s_udp_ip_fragment_offset,
+    input  wire [7:0]  s_udp_ip_ttl,
+    input  wire [15:0] s_udp_ip_header_checksum,
+    input  wire [31:0] s_udp_ip_source_ip,
+    input  wire [31:0] s_udp_ip_dest_ip,
+    input  wire [15:0] s_udp_source_port,
+    input  wire [15:0] s_udp_dest_port,
+    input  wire [15:0] s_udp_length,
+    input  wire [15:0] s_udp_checksum,
+    input  wire [7:0]  s_udp_payload_axis_tdata,
+    input  wire        s_udp_payload_axis_tvalid,
+    output wire        s_udp_payload_axis_tready,
+    input  wire        s_udp_payload_axis_tlast,
+    input  wire        s_udp_payload_axis_tuser,
+    
+    // udp frame output
+    output wire        m_udp_hdr_valid,
+    input  wire        m_udp_hdr_ready,
+    output wire [47:0] m_udp_eth_dest_mac,
+    output wire [47:0] m_udp_eth_src_mac,
+    output wire [15:0] m_udp_eth_type,
+    output wire [3:0]  m_udp_ip_version,
+    output wire [3:0]  m_udp_ip_ihl,
+    output wire [5:0]  m_udp_ip_dscp,
+    output wire [1:0]  m_udp_ip_ecn,
+    output wire [15:0] m_udp_ip_length,
+    output wire [15:0] m_udp_ip_identification,
+    output wire [2:0]  m_udp_ip_flags,
+    output wire [12:0] m_udp_ip_fragment_offset,
+    output wire [7:0]  m_udp_ip_ttl,
+    output wire [7:0]  m_udp_ip_protocol,
+    output wire [15:0] m_udp_ip_header_checksum,
+    output wire [31:0] m_udp_ip_source_ip,
+    output wire [31:0] m_udp_ip_dest_ip,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum,
+    output wire [7:0]  m_udp_payload_axis_tdata,
+    output wire        m_udp_payload_axis_tvalid,
+    input  wire        m_udp_payload_axis_tready,
+    output wire        m_udp_payload_axis_tlast,
+    output wire        m_udp_payload_axis_tuser,
+    
+    // status signals
+    output wire        rx_busy,
+    output wire        tx_busy,
+    output wire        rx_error_header_early_termination,
+    output wire        rx_error_payload_early_termination,
+    output wire        tx_error_payload_early_termination
+);
+
+// the datagram on its way to the transmitter
+wire        tx_udp_hdr_valid;
+wire        tx_udp_hdr_ready;
+wire [47:0] tx_udp_eth_dest_mac;
+wire [47:0] tx_udp_eth_src_mac;
+wire [15:0] tx_udp_eth_type;
+wire [3:0] tx_udp_ip_version;
+wire [3:0] tx_udp_ip_ihl;
+wire [5:0] tx_udp_ip_dscp;
+wire [1:0] tx_udp_ip_ecn;
+wire [15:0] tx_udp_ip_identification;
+wire [2:0] tx_udp_ip_flags;
+wire [12:0] tx_udp_ip_fragment_offset;
+wire [7:0] tx_udp_ip_ttl;
+wire [15:0] tx_udp_ip_header_checksum;
+wire [31:0] tx_udp_ip_source_ip;
+wire [31:0] tx_udp_ip_dest_ip;
+wire [15:0] tx_udp_source_port;
+wire [15:0] tx_udp_dest_port;
+wire [15:0] tx_udp_length;
+wire [15:0] tx_udp_checksum;
+wire [7:0] tx_udp_payload_axis_tdata;
+wire        tx_udp_payload_axis_tvalid;
+wire        tx_udp_payload_axis_tready;
+wire        tx_udp_payload_axis_tlast;
+wire        tx_udp_payload_axis_tuser;
+
+udp_ip_rx udp_ip_rx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_ip_hdr_valid(s_ip_hdr_valid),
+    .s_ip_hdr_ready(s_ip_hdr_ready),
+    .s_eth_dest_mac(s_ip_eth_dest_mac),
+    .s_eth_src_mac(s_ip_eth_src_mac),
+    .s_eth_type(s_ip_eth_type),
+    .s_ip_version(s_ip_version),
+    .s_ip_ihl(s_ip_ihl),
+    .s_ip_dscp(s_ip_dscp),
+    .s_ip_ecn(s_ip_ecn),
+    .s_ip_length(s_ip_length),
+    .s_ip_identification(s_ip_identification),
+    .s_ip_flags(s_ip_flags),
+    .s_ip_fragment_offset(s_ip_fragment_offset),
+    .s_ip_ttl(s_ip_ttl),
+    .s_ip_protocol(s_ip_protocol),
+    .s_ip_header_checksum(s_ip_header_checksum),
+    .s_ip_source_ip(s_ip_source_ip),
+    .s_ip_dest_ip(s_ip_dest_ip),
+    .s_ip_payload_axis_tdata(s_ip_payload_axis_tdata),
+    .s_ip_payload_axis_tvalid(s_ip_payload_axis_tvalid),
+    .s_ip_payload_axis_tready(s_ip_payload_axis_tready),
+    .s_ip_payload_axis_tlast(s_ip_payload_axis_tlast),
+    .s_ip_payload_axis_tuser(s_ip_payload_axis_tuser),
+    .m_udp_hdr_valid(m_udp_hdr_valid),
+    .m_udp_hdr_ready(m_udp_hdr_ready),
+    .m_eth_dest_mac(m_udp_eth_dest_mac),
+    .m_eth_src_mac(m_udp_eth_src_mac),
+    .m_eth_type(m_udp_eth_type),
+    .m_ip_version(m_udp_ip_version),
+    .m_ip_ihl(m_udp_ip_ihl),
+    .m_ip_dscp(m_udp_ip_dscp),
+    .m_ip_ecn(m_udp_ip_ecn),
+    .m_ip_length(m_udp_ip_length),
+    .m_ip_identification(m_udp_ip_identification),
+    .m_ip_flags(m_udp_ip_flags),
+    .m_ip_fragment_offset(m_udp_ip_fragment_offset),
+    .m_ip_ttl(m_udp_ip_ttl),
+    .m_ip_protocol(m_udp_ip_protocol),
+    .m_ip_header_checksum(m_udp_ip_header_checksum),
+    .m_ip_source_ip(m_udp_ip_source_ip),
+    .m_ip_dest_ip(m_udp_ip_dest_ip),
+    .m_udp_source_port(m_udp_source_port),
+    .m_udp_dest_port(m_udp_dest_port),
+    .m_udp_length(m_udp_length),
+    .m_udp_checksum(m_udp_checksum),
+    .m_udp_payload_axis_tdata(m_udp_payload_axis_tdata),
+    .m_udp_payload_axis_tvalid(m_udp_payload_axis_tvalid),
+    .m_udp_payload_axis_tready(m_udp_payload_axis_tready),
+    .m_udp_payload_axis_tlast(m_udp_payload_axis_tlast),
+    .m_udp_payload_axis_tuser(m_udp_payload_axis_tuser),
+    .busy(rx_busy),
+    .error_header_early_termination(rx_error_header_early_termination),
+    .error_payload_early_termination(rx_error_payload_early_termination)
+);
+
+generate
+    if (!CHECKSUM_GEN_ENABLE) begin : gen_checksum
+        udp_checksum_gen #(
+            .PAYLOAD_FIFO_DEPTH(CHECKSUM_PAYLOAD_FIFO_DEPTH),
+            .HEADER_FIFO_DEPTH(CHECKSUM_HEADER_FIFO_DEPTH)
+        ) udp_checksum_gen_inst (
+            .clk(clk),
+            .rst(rst),
+            .s_udp_hdr_valid(s_udp_hdr_valid),
+            .s_udp_hdr_ready(s_udp_hdr_ready),
+            .s_eth_dest_mac(s_udp_eth_dest_mac),
+            .s_eth_src_mac(s_udp_eth_src_mac),
+            .s_eth_type(s_udp_eth_type),
+            .s_ip_version(s_udp_ip_version),
+            .s_ip_ihl(s_udp_ip_ihl),
+            .s_ip_dscp(s_udp_ip_dscp),
+            .s_ip_ecn(s_udp_ip_ecn),
+            .s_ip_identification(s_udp_ip_identification),
+            .s_ip_flags(s_udp_ip_flags),
+            .s_ip_fragment_offset(s_udp_ip_fragment_offset),
+            .s_ip_ttl(s_udp_ip_ttl),
+            .s_ip_header_checksum(s_udp_ip_header_checksum),
+            .s_ip_source_ip(s_udp_ip_source_ip),
+            .s_ip_dest_ip(s_udp_ip_dest_ip),
+            .s_udp_source_port(s_udp_source_port),
+            .s_udp_dest_port(s_udp_dest_port),
+            .s_udp_payload_axis_tdata(s_udp_payload_axis_tdata),
+            .s_udp_payload_axis_tvalid(s_udp_payload_axis_tvalid),
+            .s_udp_payload_axis_tready(s_udp_payload_axis_tready),
+            .s_udp_payload_axis_tlast(s_udp_payload_axis_tlast),
+            .s_udp_payload_axis_tuser(s_udp_payload_axis_tuser),
+            .m_udp_hdr_valid(tx_udp_hdr_valid),
+            .m_udp_hdr_ready(tx_udp_hdr_ready),
+            .m_eth_dest_mac(tx_udp_eth_dest_mac),
+            .m_eth_src_mac(tx_udp_eth_src_mac),
+            .m_eth_type(tx_udp_eth_type),
+            .m_ip_version(tx_udp_ip_version),
+            .m_ip_ihl(tx_udp_ip_ihl),
+            .m_ip_dscp(tx_udp_ip_dscp),
+            .m_ip_ecn(tx_udp_ip_ecn),
+            .m_ip_length(),
+            .m_ip_identification(tx_udp_ip_identification),
+            .m_ip_flags(tx_udp_ip_flags),
+            .m_ip_fragment_offset(tx_udp_ip_fragment_offset),
+            .m_ip_ttl(tx_udp_ip_ttl),
+            .m_ip_protocol(),
+            .m_ip_header_checksum(tx_udp_ip_header_checksum),
+            .m_ip_source_ip(tx_udp_ip_source_ip),
+            .m_ip_dest_ip(tx_udp_ip_dest_ip),
+            .m_udp_source_port(tx_udp_source_port),
+            .m_udp_dest_port(tx_udp_dest_port),
+            .m_udp_length(tx_udp_length),
+            .m_udp_checksum(tx_udp_checksum),
+            .m_udp_payload_axis_tdata(tx_udp_payload_axis_tdata),
+            .m_udp_payload_axis_tvalid(tx_udp_payload_axis_tvalid),
+            .m_udp_payload_axis_tready(tx_udp_payload_axis_tready),
+            .m_udp_payload_axis_tlast(tx_udp_payload_axis_tlast),
+            .m_udp_payload_axis_tuser(tx_udp_payload_axis_tuser),
+            .busy()
+        );
+    end else begin : no_checksum
+        assign tx_udp_hdr_valid = s_udp_hdr_valid;
+        assign s_udp_hdr_ready = tx_udp_hdr_ready;
+        assign tx_udp_eth_dest_mac = s_udp_eth_dest_mac;
+        assign tx_udp_eth_src_mac = s_udp_eth_src_mac;
+        assign tx_udp_eth_type = s_udp_eth_type;
+        assign tx_udp_ip_version = s_udp_ip_version;
+        assign tx_udp_ip_ihl = s_udp_ip_ihl;
+        assign tx_udp_ip_dscp = s_udp_ip_dscp;
+        assign tx_udp_ip_ecn = s_udp_ip_ecn;
+        assign tx_udp_ip_identification = s_udp_ip_identification;
+        assign tx_udp_ip_flags = s_udp_ip_flags;
+        assign tx_udp_ip_fragment_offset = s_udp_ip_fragment_offset;
+        assign tx_udp_ip_ttl = s_udp_ip_ttl;
+        assign tx_udp_ip_header_checksum = s_udp_ip_header_checksum;
+        assign tx_udp_ip_source_ip = s_udp_ip_source_ip;
+        assign tx_udp_ip_dest_ip = s_udp_ip_dest_ip;
+        assign tx_udp_source_port = s_udp_source_port;
+        assign tx_udp_dest_port = s_udp_dest_port;
+        assign tx_udp_length = s_udp_length;
+        assign tx_udp_checksum = s_udp_checksum;
+        assign tx_udp_payload_axis_tdata = s_udp_payload_axis_tdata;
+        assign tx_udp_payload_axis_tvalid = s_udp_payload_axis_tvalid;
+        assign s_udp_payload_axis_tready = tx_udp_payload_axis_tready;
+        assign tx_udp_payload_axis_tlast = s_udp_payload_axis_tlast;
+        assign tx_udp_payload_axis_tuser = s_udp_payload_axis_tuser;
+    end
+endgenerate
+
+udp_ip_tx udp_ip_tx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_udp_hdr_valid(tx_udp_hdr_valid),
+    .s_udp_hdr_ready(tx_udp_hdr_ready),
+    .s_eth_dest_mac(tx_udp_eth_dest_mac),
+    .s_eth_src_mac(tx_udp_eth_src_mac),
+    .s_eth_type(tx_udp_eth_type),
+    .s_ip_version(tx_udp_ip_version),
+    .s_ip_ihl(tx_udp_ip_ihl),
+    .s_ip_dscp(tx_udp_ip_dscp),
+    .s_ip_ecn(tx_udp_ip_ecn),
+    .s_ip_identification(tx_udp_ip_identification),
+    .s_ip_flags(tx_udp_ip_flags),
+    .s_ip_fragment_offset(tx_udp_ip_fragment_offset),
+    .s_ip_ttl(tx_udp_ip_ttl),
+    .s_ip_protocol(8'h11),
+    .s_ip_header_checksum(tx_udp_ip_header_checksum),
+    .s_ip_source_ip(tx_udp_ip_source_ip),
+    .s_ip_dest_ip(tx_udp_ip_dest_ip),
+    .s_udp_source_port(tx_udp_source_port),
+    .s_udp_dest_port(tx_udp_dest_port),
+    .s_udp_length(tx_udp_length),
+    .s_udp_checksum(tx_udp_checksum),
+    .s_udp_payload_axis_tdata(tx_udp_payload_axis_tdata),
+    .s_udp_payload_axis_tvalid(tx_udp_payload_axis_tvalid),
+    .s_udp_payload_axis_tready(tx_udp_payload_axis_tready),
+    .s_udp_payload_axis_tlast(tx_udp_payload_axis_tlast),
+    .s_udp_payload_axis_tuser(tx_udp_payload_axis_tuser),
+    .m_ip_hdr_valid(m_ip_hdr_valid),
+    .m_ip_hdr_ready(m_ip_hdr_ready),
+    .m_eth_dest_mac(m_ip_eth_dest_mac),
+    .m_eth_src_mac(m_ip_eth_src_mac),
+    .m_eth_type(m_ip_eth_type),
+    .m_ip_version(m_ip_version),
+    .m_ip_ihl(m_ip_ihl),
+    .m_ip_dscp(m_ip_dscp),
+    .m_ip_ecn(m_ip_ecn),
+    .m_ip_length(m_ip_length),
+    .m_ip_identification(m_ip_identification),
+    .m_ip_flags(m_ip_flags),
+    .m_ip_fragment_offset(m_ip_fragment_offset),
+    .m_ip_ttl(m_ip_ttl),
+    .m_ip_protocol(m_ip_protocol),
+    .m_ip_header_checksum(m_ip_header_checksum),
+    .m_ip_source_ip(m_ip_source_ip),
+    .m_ip_dest_ip(m_ip_dest_ip),
+    .m_ip_payload_axis_tdata(m_ip_payload_axis_tdata),
+    .m_ip_payload_axis_tvalid(m_ip_payload_axis_tvalid),
+    .m_ip_payload_axis_tready(m_ip_payload_axis_tready),
+    .m_ip_payload_axis_tlast(m_ip_payload_axis_tlast),
+    .m_ip_payload_axis_tuser(m_ip_payload_axis_tuser),
+    .busy(tx_busy),
+    .error_payload_early_termination(tx_error_payload_early_termination)
+);
+
+endmodule
+
+`resetall
+
+@@ mutant Without the generator, the source's header counts as taken when the transmitter is busy
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// UDP over the IPv4 layer: a receiver, a transmitter, and the checksum generator in front of the
+// transmitter unless CHECKSUM_GEN_ENABLE is 0 (then the source's length and checksum are sent)
+module udp #(
+    parameter CHECKSUM_GEN_ENABLE = 1,
+    parameter CHECKSUM_PAYLOAD_FIFO_DEPTH = 2048,
+    parameter CHECKSUM_HEADER_FIFO_DEPTH = 8
+)
+(
+    input  wire        clk,
+    input  wire        rst,
+    
+    // ip frame input
+    input  wire        s_ip_hdr_valid,
+    output wire        s_ip_hdr_ready,
+    input  wire [47:0] s_ip_eth_dest_mac,
+    input  wire [47:0] s_ip_eth_src_mac,
+    input  wire [15:0] s_ip_eth_type,
+    input  wire [3:0]  s_ip_version,
+    input  wire [3:0]  s_ip_ihl,
+    input  wire [5:0]  s_ip_dscp,
+    input  wire [1:0]  s_ip_ecn,
+    input  wire [15:0] s_ip_length,
+    input  wire [15:0] s_ip_identification,
+    input  wire [2:0]  s_ip_flags,
+    input  wire [12:0] s_ip_fragment_offset,
+    input  wire [7:0]  s_ip_ttl,
+    input  wire [7:0]  s_ip_protocol,
+    input  wire [15:0] s_ip_header_checksum,
+    input  wire [31:0] s_ip_source_ip,
+    input  wire [31:0] s_ip_dest_ip,
+    input  wire [7:0]  s_ip_payload_axis_tdata,
+    input  wire        s_ip_payload_axis_tvalid,
+    output wire        s_ip_payload_axis_tready,
+    input  wire        s_ip_payload_axis_tlast,
+    input  wire        s_ip_payload_axis_tuser,
+    
+    // ip frame output
+    output wire        m_ip_hdr_valid,
+    input  wire        m_ip_hdr_ready,
+    output wire [47:0] m_ip_eth_dest_mac,
+    output wire [47:0] m_ip_eth_src_mac,
+    output wire [15:0] m_ip_eth_type,
+    output wire [3:0]  m_ip_version,
+    output wire [3:0]  m_ip_ihl,
+    output wire [5:0]  m_ip_dscp,
+    output wire [1:0]  m_ip_ecn,
+    output wire [15:0] m_ip_length,
+    output wire [15:0] m_ip_identification,
+    output wire [2:0]  m_ip_flags,
+    output wire [12:0] m_ip_fragment_offset,
+    output wire [7:0]  m_ip_ttl,
+    output wire [7:0]  m_ip_protocol,
+    output wire [15:0] m_ip_header_checksum,
+    output wire [31:0] m_ip_source_ip,
+    output wire [31:0] m_ip_dest_ip,
+    output wire [7:0]  m_ip_payload_axis_tdata,
+    output wire        m_ip_payload_axis_tvalid,
+    input  wire        m_ip_payload_axis_tready,
+    output wire        m_ip_payload_axis_tlast,
+    output wire        m_ip_payload_axis_tuser,
+    
+    // udp frame input
+    input  wire        s_udp_hdr_valid,
+    output wire        s_udp_hdr_ready,
+    input  wire [47:0] s_udp_eth_dest_mac,
+    input  wire [47:0] s_udp_eth_src_mac,
+    input  wire [15:0] s_udp_eth_type,
+    input  wire [3:0]  s_udp_ip_version,
+    input  wire [3:0]  s_udp_ip_ihl,
+    input  wire [5:0]  s_udp_ip_dscp,
+    input  wire [1:0]  s_udp_ip_ecn,
+    input  wire [15:0] s_udp_ip_identification,
+    input  wire [2:0]  s_udp_ip_flags,
+    input  wire [12:0] s_udp_ip_fragment_offset,
+    input  wire [7:0]  s_udp_ip_ttl,
+    input  wire [15:0] s_udp_ip_header_checksum,
+    input  wire [31:0] s_udp_ip_source_ip,
+    input  wire [31:0] s_udp_ip_dest_ip,
+    input  wire [15:0] s_udp_source_port,
+    input  wire [15:0] s_udp_dest_port,
+    input  wire [15:0] s_udp_length,
+    input  wire [15:0] s_udp_checksum,
+    input  wire [7:0]  s_udp_payload_axis_tdata,
+    input  wire        s_udp_payload_axis_tvalid,
+    output wire        s_udp_payload_axis_tready,
+    input  wire        s_udp_payload_axis_tlast,
+    input  wire        s_udp_payload_axis_tuser,
+    
+    // udp frame output
+    output wire        m_udp_hdr_valid,
+    input  wire        m_udp_hdr_ready,
+    output wire [47:0] m_udp_eth_dest_mac,
+    output wire [47:0] m_udp_eth_src_mac,
+    output wire [15:0] m_udp_eth_type,
+    output wire [3:0]  m_udp_ip_version,
+    output wire [3:0]  m_udp_ip_ihl,
+    output wire [5:0]  m_udp_ip_dscp,
+    output wire [1:0]  m_udp_ip_ecn,
+    output wire [15:0] m_udp_ip_length,
+    output wire [15:0] m_udp_ip_identification,
+    output wire [2:0]  m_udp_ip_flags,
+    output wire [12:0] m_udp_ip_fragment_offset,
+    output wire [7:0]  m_udp_ip_ttl,
+    output wire [7:0]  m_udp_ip_protocol,
+    output wire [15:0] m_udp_ip_header_checksum,
+    output wire [31:0] m_udp_ip_source_ip,
+    output wire [31:0] m_udp_ip_dest_ip,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum,
+    output wire [7:0]  m_udp_payload_axis_tdata,
+    output wire        m_udp_payload_axis_tvalid,
+    input  wire        m_udp_payload_axis_tready,
+    output wire        m_udp_payload_axis_tlast,
+    output wire        m_udp_payload_axis_tuser,
+    
+    // status signals
+    output wire        rx_busy,
+    output wire        tx_busy,
+    output wire        rx_error_header_early_termination,
+    output wire        rx_error_payload_early_termination,
+    output wire        tx_error_payload_early_termination
+);
+
+// the datagram on its way to the transmitter
+wire        tx_udp_hdr_valid;
+wire        tx_udp_hdr_ready;
+wire [47:0] tx_udp_eth_dest_mac;
+wire [47:0] tx_udp_eth_src_mac;
+wire [15:0] tx_udp_eth_type;
+wire [3:0] tx_udp_ip_version;
+wire [3:0] tx_udp_ip_ihl;
+wire [5:0] tx_udp_ip_dscp;
+wire [1:0] tx_udp_ip_ecn;
+wire [15:0] tx_udp_ip_identification;
+wire [2:0] tx_udp_ip_flags;
+wire [12:0] tx_udp_ip_fragment_offset;
+wire [7:0] tx_udp_ip_ttl;
+wire [15:0] tx_udp_ip_header_checksum;
+wire [31:0] tx_udp_ip_source_ip;
+wire [31:0] tx_udp_ip_dest_ip;
+wire [15:0] tx_udp_source_port;
+wire [15:0] tx_udp_dest_port;
+wire [15:0] tx_udp_length;
+wire [15:0] tx_udp_checksum;
+wire [7:0] tx_udp_payload_axis_tdata;
+wire        tx_udp_payload_axis_tvalid;
+wire        tx_udp_payload_axis_tready;
+wire        tx_udp_payload_axis_tlast;
+wire        tx_udp_payload_axis_tuser;
+
+udp_ip_rx udp_ip_rx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_ip_hdr_valid(s_ip_hdr_valid),
+    .s_ip_hdr_ready(s_ip_hdr_ready),
+    .s_eth_dest_mac(s_ip_eth_dest_mac),
+    .s_eth_src_mac(s_ip_eth_src_mac),
+    .s_eth_type(s_ip_eth_type),
+    .s_ip_version(s_ip_version),
+    .s_ip_ihl(s_ip_ihl),
+    .s_ip_dscp(s_ip_dscp),
+    .s_ip_ecn(s_ip_ecn),
+    .s_ip_length(s_ip_length),
+    .s_ip_identification(s_ip_identification),
+    .s_ip_flags(s_ip_flags),
+    .s_ip_fragment_offset(s_ip_fragment_offset),
+    .s_ip_ttl(s_ip_ttl),
+    .s_ip_protocol(s_ip_protocol),
+    .s_ip_header_checksum(s_ip_header_checksum),
+    .s_ip_source_ip(s_ip_source_ip),
+    .s_ip_dest_ip(s_ip_dest_ip),
+    .s_ip_payload_axis_tdata(s_ip_payload_axis_tdata),
+    .s_ip_payload_axis_tvalid(s_ip_payload_axis_tvalid),
+    .s_ip_payload_axis_tready(s_ip_payload_axis_tready),
+    .s_ip_payload_axis_tlast(s_ip_payload_axis_tlast),
+    .s_ip_payload_axis_tuser(s_ip_payload_axis_tuser),
+    .m_udp_hdr_valid(m_udp_hdr_valid),
+    .m_udp_hdr_ready(m_udp_hdr_ready),
+    .m_eth_dest_mac(m_udp_eth_dest_mac),
+    .m_eth_src_mac(m_udp_eth_src_mac),
+    .m_eth_type(m_udp_eth_type),
+    .m_ip_version(m_udp_ip_version),
+    .m_ip_ihl(m_udp_ip_ihl),
+    .m_ip_dscp(m_udp_ip_dscp),
+    .m_ip_ecn(m_udp_ip_ecn),
+    .m_ip_length(m_udp_ip_length),
+    .m_ip_identification(m_udp_ip_identification),
+    .m_ip_flags(m_udp_ip_flags),
+    .m_ip_fragment_offset(m_udp_ip_fragment_offset),
+    .m_ip_ttl(m_udp_ip_ttl),
+    .m_ip_protocol(m_udp_ip_protocol),
+    .m_ip_header_checksum(m_udp_ip_header_checksum),
+    .m_ip_source_ip(m_udp_ip_source_ip),
+    .m_ip_dest_ip(m_udp_ip_dest_ip),
+    .m_udp_source_port(m_udp_source_port),
+    .m_udp_dest_port(m_udp_dest_port),
+    .m_udp_length(m_udp_length),
+    .m_udp_checksum(m_udp_checksum),
+    .m_udp_payload_axis_tdata(m_udp_payload_axis_tdata),
+    .m_udp_payload_axis_tvalid(m_udp_payload_axis_tvalid),
+    .m_udp_payload_axis_tready(m_udp_payload_axis_tready),
+    .m_udp_payload_axis_tlast(m_udp_payload_axis_tlast),
+    .m_udp_payload_axis_tuser(m_udp_payload_axis_tuser),
+    .busy(rx_busy),
+    .error_header_early_termination(rx_error_header_early_termination),
+    .error_payload_early_termination(rx_error_payload_early_termination)
+);
+
+generate
+    if (CHECKSUM_GEN_ENABLE) begin : gen_checksum
+        udp_checksum_gen #(
+            .PAYLOAD_FIFO_DEPTH(CHECKSUM_PAYLOAD_FIFO_DEPTH),
+            .HEADER_FIFO_DEPTH(CHECKSUM_HEADER_FIFO_DEPTH)
+        ) udp_checksum_gen_inst (
+            .clk(clk),
+            .rst(rst),
+            .s_udp_hdr_valid(s_udp_hdr_valid),
+            .s_udp_hdr_ready(s_udp_hdr_ready),
+            .s_eth_dest_mac(s_udp_eth_dest_mac),
+            .s_eth_src_mac(s_udp_eth_src_mac),
+            .s_eth_type(s_udp_eth_type),
+            .s_ip_version(s_udp_ip_version),
+            .s_ip_ihl(s_udp_ip_ihl),
+            .s_ip_dscp(s_udp_ip_dscp),
+            .s_ip_ecn(s_udp_ip_ecn),
+            .s_ip_identification(s_udp_ip_identification),
+            .s_ip_flags(s_udp_ip_flags),
+            .s_ip_fragment_offset(s_udp_ip_fragment_offset),
+            .s_ip_ttl(s_udp_ip_ttl),
+            .s_ip_header_checksum(s_udp_ip_header_checksum),
+            .s_ip_source_ip(s_udp_ip_source_ip),
+            .s_ip_dest_ip(s_udp_ip_dest_ip),
+            .s_udp_source_port(s_udp_source_port),
+            .s_udp_dest_port(s_udp_dest_port),
+            .s_udp_payload_axis_tdata(s_udp_payload_axis_tdata),
+            .s_udp_payload_axis_tvalid(s_udp_payload_axis_tvalid),
+            .s_udp_payload_axis_tready(s_udp_payload_axis_tready),
+            .s_udp_payload_axis_tlast(s_udp_payload_axis_tlast),
+            .s_udp_payload_axis_tuser(s_udp_payload_axis_tuser),
+            .m_udp_hdr_valid(tx_udp_hdr_valid),
+            .m_udp_hdr_ready(tx_udp_hdr_ready),
+            .m_eth_dest_mac(tx_udp_eth_dest_mac),
+            .m_eth_src_mac(tx_udp_eth_src_mac),
+            .m_eth_type(tx_udp_eth_type),
+            .m_ip_version(tx_udp_ip_version),
+            .m_ip_ihl(tx_udp_ip_ihl),
+            .m_ip_dscp(tx_udp_ip_dscp),
+            .m_ip_ecn(tx_udp_ip_ecn),
+            .m_ip_length(),
+            .m_ip_identification(tx_udp_ip_identification),
+            .m_ip_flags(tx_udp_ip_flags),
+            .m_ip_fragment_offset(tx_udp_ip_fragment_offset),
+            .m_ip_ttl(tx_udp_ip_ttl),
+            .m_ip_protocol(),
+            .m_ip_header_checksum(tx_udp_ip_header_checksum),
+            .m_ip_source_ip(tx_udp_ip_source_ip),
+            .m_ip_dest_ip(tx_udp_ip_dest_ip),
+            .m_udp_source_port(tx_udp_source_port),
+            .m_udp_dest_port(tx_udp_dest_port),
+            .m_udp_length(tx_udp_length),
+            .m_udp_checksum(tx_udp_checksum),
+            .m_udp_payload_axis_tdata(tx_udp_payload_axis_tdata),
+            .m_udp_payload_axis_tvalid(tx_udp_payload_axis_tvalid),
+            .m_udp_payload_axis_tready(tx_udp_payload_axis_tready),
+            .m_udp_payload_axis_tlast(tx_udp_payload_axis_tlast),
+            .m_udp_payload_axis_tuser(tx_udp_payload_axis_tuser),
+            .busy()
+        );
+    end else begin : no_checksum
+        assign tx_udp_hdr_valid = s_udp_hdr_valid;
+        assign s_udp_hdr_ready = 1'b1;
+        assign tx_udp_eth_dest_mac = s_udp_eth_dest_mac;
+        assign tx_udp_eth_src_mac = s_udp_eth_src_mac;
+        assign tx_udp_eth_type = s_udp_eth_type;
+        assign tx_udp_ip_version = s_udp_ip_version;
+        assign tx_udp_ip_ihl = s_udp_ip_ihl;
+        assign tx_udp_ip_dscp = s_udp_ip_dscp;
+        assign tx_udp_ip_ecn = s_udp_ip_ecn;
+        assign tx_udp_ip_identification = s_udp_ip_identification;
+        assign tx_udp_ip_flags = s_udp_ip_flags;
+        assign tx_udp_ip_fragment_offset = s_udp_ip_fragment_offset;
+        assign tx_udp_ip_ttl = s_udp_ip_ttl;
+        assign tx_udp_ip_header_checksum = s_udp_ip_header_checksum;
+        assign tx_udp_ip_source_ip = s_udp_ip_source_ip;
+        assign tx_udp_ip_dest_ip = s_udp_ip_dest_ip;
+        assign tx_udp_source_port = s_udp_source_port;
+        assign tx_udp_dest_port = s_udp_dest_port;
+        assign tx_udp_length = s_udp_length;
+        assign tx_udp_checksum = s_udp_checksum;
+        assign tx_udp_payload_axis_tdata = s_udp_payload_axis_tdata;
+        assign tx_udp_payload_axis_tvalid = s_udp_payload_axis_tvalid;
+        assign s_udp_payload_axis_tready = tx_udp_payload_axis_tready;
+        assign tx_udp_payload_axis_tlast = s_udp_payload_axis_tlast;
+        assign tx_udp_payload_axis_tuser = s_udp_payload_axis_tuser;
+    end
+endgenerate
+
+udp_ip_tx udp_ip_tx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_udp_hdr_valid(tx_udp_hdr_valid),
+    .s_udp_hdr_ready(tx_udp_hdr_ready),
+    .s_eth_dest_mac(tx_udp_eth_dest_mac),
+    .s_eth_src_mac(tx_udp_eth_src_mac),
+    .s_eth_type(tx_udp_eth_type),
+    .s_ip_version(tx_udp_ip_version),
+    .s_ip_ihl(tx_udp_ip_ihl),
+    .s_ip_dscp(tx_udp_ip_dscp),
+    .s_ip_ecn(tx_udp_ip_ecn),
+    .s_ip_identification(tx_udp_ip_identification),
+    .s_ip_flags(tx_udp_ip_flags),
+    .s_ip_fragment_offset(tx_udp_ip_fragment_offset),
+    .s_ip_ttl(tx_udp_ip_ttl),
+    .s_ip_protocol(8'h11),
+    .s_ip_header_checksum(tx_udp_ip_header_checksum),
+    .s_ip_source_ip(tx_udp_ip_source_ip),
+    .s_ip_dest_ip(tx_udp_ip_dest_ip),
+    .s_udp_source_port(tx_udp_source_port),
+    .s_udp_dest_port(tx_udp_dest_port),
+    .s_udp_length(tx_udp_length),
+    .s_udp_checksum(tx_udp_checksum),
+    .s_udp_payload_axis_tdata(tx_udp_payload_axis_tdata),
+    .s_udp_payload_axis_tvalid(tx_udp_payload_axis_tvalid),
+    .s_udp_payload_axis_tready(tx_udp_payload_axis_tready),
+    .s_udp_payload_axis_tlast(tx_udp_payload_axis_tlast),
+    .s_udp_payload_axis_tuser(tx_udp_payload_axis_tuser),
+    .m_ip_hdr_valid(m_ip_hdr_valid),
+    .m_ip_hdr_ready(m_ip_hdr_ready),
+    .m_eth_dest_mac(m_ip_eth_dest_mac),
+    .m_eth_src_mac(m_ip_eth_src_mac),
+    .m_eth_type(m_ip_eth_type),
+    .m_ip_version(m_ip_version),
+    .m_ip_ihl(m_ip_ihl),
+    .m_ip_dscp(m_ip_dscp),
+    .m_ip_ecn(m_ip_ecn),
+    .m_ip_length(m_ip_length),
+    .m_ip_identification(m_ip_identification),
+    .m_ip_flags(m_ip_flags),
+    .m_ip_fragment_offset(m_ip_fragment_offset),
+    .m_ip_ttl(m_ip_ttl),
+    .m_ip_protocol(m_ip_protocol),
+    .m_ip_header_checksum(m_ip_header_checksum),
+    .m_ip_source_ip(m_ip_source_ip),
+    .m_ip_dest_ip(m_ip_dest_ip),
+    .m_ip_payload_axis_tdata(m_ip_payload_axis_tdata),
+    .m_ip_payload_axis_tvalid(m_ip_payload_axis_tvalid),
+    .m_ip_payload_axis_tready(m_ip_payload_axis_tready),
+    .m_ip_payload_axis_tlast(m_ip_payload_axis_tlast),
+    .m_ip_payload_axis_tuser(m_ip_payload_axis_tuser),
+    .busy(tx_busy),
+    .error_payload_early_termination(tx_error_payload_early_termination)
+);
+
+endmodule
+
+`resetall
+
+@@ hint
+The branch is a list of `assign`s, one per wire of the bundle. Take the list of `tx_udp_*` wires at the top of the starter and give each its `s_udp_*` partner.
+
+@@ hint
+Two of the bundle's wires are inputs of `udp_ip_tx` that run the other way: `tx_udp_hdr_ready` and `tx_udp_payload_axis_tready`. Their `assign`s have `s_udp_` on the left.
+
+For the testbench: gate the source's valids with a flag per instance, so that only the instance you mean takes each datagram.
+
+@@ hint
+```verilog
+assign tx_udp_hdr_valid = s_udp_hdr_valid;
+assign s_udp_hdr_ready = tx_udp_hdr_ready;
+assign tx_udp_eth_dest_mac = s_udp_eth_dest_mac;
+...
+assign tx_udp_payload_axis_tvalid = s_udp_payload_axis_tvalid;
+assign s_udp_payload_axis_tready = tx_udp_payload_axis_tready;
+```

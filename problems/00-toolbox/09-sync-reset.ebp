@@ -1,0 +1,522 @@
+@@ meta
+title: Reset: assert at once, release on an edge
+top: sync_reset
+clock: clk
+source: lib/axis/rtl/sync_reset.v; example/KC705/fpga_rgmii/rtl/fpga.v feeds it ~mmcm_locked with N = 4, and its output resets the whole core.
+
+@@ lesson
+## The moment reset lets go
+
+Every design in this course has a `rst` input, and so far your testbenches drove it neatly, between clock edges. On a board it comes from somewhere less polite: a push button, or the "locked" signal of the clock generator, which says the clock is stable. Neither knows anything about your clock's edges.
+
+Asserting reset at a random moment is harmless: everything goes to its reset value. *Releasing* it at a random moment is not. A flip-flop needs its reset input to be steady for a short time around the clock edge, just like its data input. If the release lands right on an edge, some flip-flops leave reset on that edge and others on the next. A state machine whose state bits start one cycle apart can wake up in a state that does not exist.
+
+## Two jobs, two kinds of timing
+
+So a good reset does two things differently:
+
+1. It **asserts asynchronously**: the moment the request arrives, without waiting for a clock edge. When the clock generator loses lock, the clock may be gone, and a reset that waits for an edge would never come.
+2. It **releases synchronously**: always just after a clock edge, and only after the release has been through a synchronizer, so that every flip-flop in the domain leaves reset on the same edge.
+
+## Asynchronous assertion
+
+Verilog says "act on this signal too, not only on the clock" by putting it in the sensitivity list:
+
+```verilog
+always @(posedge clk or posedge rst) begin
+    if (rst) begin
+        sync_reg <= {N{1'b1}};      // the moment rst rises
+    end else begin
+        sync_reg <= {sync_reg[N-2:0], 1'b0};
+    end
+end
+```
+
+The block now wakes up on a rising edge of `rst` as well as of `clk`. If `rst` is high, every stage is set to 1 at once. `{N{1'b1}}` is a **replication**: N copies of `1'b1`, so the width follows the parameter.
+
+Here, unlike in your state machines, the reset test must come *first*, as the `if`: the tools recognize this exact shape as a flip-flop with an asynchronous set.
+
+## Synchronous release
+
+While `rst` stays low, each clock edge shifts a 0 in at the bottom: `{sync_reg[N-2:0], 1'b0}` is the register moved up by one place. `out` is the top bit, so it stays high until the first 0 has climbed through all N stages:
+
+```verilog
+(* srl_style = "register" *)
+reg [N-1:0] sync_reg = {N{1'b1}};
+
+assign out = sync_reg[N-1];
+```
+
+This is the synchronizer from the last lesson, with a constant 0 as its input. The release of `rst` may come at any moment; the 0s only move on clock edges. So `out` always falls just after an edge, N edges after the release:
+
+```wave
+clk  pppppppp
+rst  01.0....
+s0   01..0...
+s1   01...0..
+out  01...0..
+```
+
+With N = 2, `rst` rises during cycle 1 and `out` follows at once, with no edge needed. `rst` falls during cycle 3; the first 0 enters on the edge that starts cycle 4 and reaches `out` on the edge after that.
+
+## Starting up
+
+Look at the declaration again: `sync_reg` starts at all ones. So `out` is high from the moment the FPGA starts, before anyone has pressed anything, and falls cleanly N edges later. The design gets a proper reset even if `rst` never rises at all.
+
+> **In the real code:** `lib/axis/rtl/sync_reset.v` is exactly this module, down to the name `sync_reg` and the attribute `(* srl_style = "register" *)` above it, which your design carries too. It tells Vivado to keep each stage a flip-flop of its own, never a shift register built from a LUT, which has no asynchronous set. Its constraint file, `sync_reset.tcl`, finds the flip-flops by that name.
+
+The output of `sync_reset`, `rst_int` in the KC705 example, is synchronous to `clk_int`, and every module of the core uses it in a synchronous `if (rst)` at the end of its clocked block, as you have been doing.
+
+## Where it stops working
+
+A synchronized reset belongs to one clock. Use it in a second domain and the release is random again as seen from there:
+
+```verilog
+sync_reset rx_sync (.clk(rx_clk), .rst(~locked), .out(rx_rst));
+always @(posedge tx_clk) if (rx_rst) ...   // wrong clock: tx needs its own sync_reset
+```
+
+Each clock domain gets its own `sync_reset`, fed from the same raw request. The MAC in stage 4 has two.
+
+## Why not make every reset asynchronous?
+
+Because the problem was never the assertion. An asynchronous reset in every flip-flop still has a random release, and it costs routing to every one of them. One `sync_reset` per domain, then synchronous resets everywhere else, gives clean releases for the price of a few flip-flops.
+
+## Testing a reset
+
+Two things are new for your testbenches. First, look at `out` at moments that are not clock edges: raise `rst` a nanosecond after a falling edge and check `out` a nanosecond later, long before the next rising edge:
+
+```verilog
+@(negedge clk);
+#1 rst = 1'b1;       // the next rising edge is still 3 ns away
+#1 if (out !== 1'b1) begin
+    $display("t=%0d ns: out did not rise with rst", $time);
+    errors = errors + 1;
+end
+```
+
+Second, check what happens before the testbench does anything:
+
+```verilog
+initial begin
+    #1;
+    if (out !== 1'b1) begin
+        $display("out is %b at power-up, expected 1", out);
+        errors = errors + 1;
+    end
+end
+```
+
+Then count rising edges after the release, and check that `out` falls on the N-th and not a moment earlier, with at least two values of N.
+
+**The plan for your testbench.** From the shell: the clock, `rst` low from the start, and two instances with `N = 2` and `N = 4`. Check both outputs one nanosecond into the run, before any clock edge: both must be high. Let five clocks go by with `repeat` and check that both are low. Raise `rst` one nanosecond after a falling edge and check both outputs a nanosecond later. Then lower it again and check each output after every falling edge: high until its own `N`-th rising edge, low from then on.
+
+## Summary
+
+- Assert reset asynchronously, so that it works even without a clock.
+- Release it synchronously, through a chain of N flip-flops, so that the whole domain leaves reset on one edge.
+- `always @(posedge clk or posedge rst)` with the `if (rst)` first builds flip-flops with an asynchronous set or reset.
+- Start the chain at all ones, so that power-up is a reset too.
+- One `sync_reset` per clock domain.
+
+:::quiz
+`rst` rises 1 ns after a falling edge of `clk`. When does `out` rise?
+:::answer
+At once, 1 ns after the falling edge, without waiting for the next rising edge. The sensitivity list includes `posedge rst`.
+:::
+
+:::quiz
+Why does `out` fall N edges after `rst` falls, and not at the moment `rst` falls?
+:::answer
+Because the 0 that ends the reset enters the chain on a clock edge and needs N edges to reach the top. So `out` always falls just after a clock edge, never at a random moment.
+:::
+
+@@ task
+Build `sync_reset`, as in verilog-ethernet: a reset that asserts at once and releases N clock edges later.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `N` | 2 | number of register stages, 2 or more |
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk` | input | 1 | the clock of the domain to reset |
+| `rst` | input | 1 | reset request, active high, at any moment |
+| `out` | output | 1 | reset for `clk`'s domain, active high |
+
+1. When `rst` rises, `out` rises at once, without waiting for a clock edge.
+2. While `rst` is high, `out` stays high.
+3. After `rst` falls, `out` stays high for `N` more rising edges of `clk` and falls just after the `N`-th.
+4. At power-up, before `rst` has ever been high, `out` is high, and falls just after the `N`-th rising edge.
+
+Use a register of `N` bits that starts at all ones, an `always @(posedge clk or posedge rst)` block, and take `out` from the top bit.
+
+Why this module: the MAC and the rest of the core leave reset through it, once per clock domain.
+
+## The testbench
+
+Your part of the design is only nine lines, so the weight of this problem is on the testbench. Module `tb`. Check `out` between clock edges as well as after them, and before anything has been driven. Test at least two values of `N`. The planted bugs are:
+
+- a reset that only rises at the next clock edge
+- a chain of one register, so that `out` falls one edge after the release
+- a register that starts at 0, so that `out` is low at power-up
+- a chain of two registers, whatever `N` says
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module sync_reset #(
+    parameter N = 2
+) (
+    input  wire clk,
+    input  wire rst,
+    output wire out
+);
+
+// Your code here: an N-bit register that starts at all ones, set at once by rst,
+// shifting in a 0 on every clock edge otherwise; out is its top bit.
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module sync_reset #(
+    parameter N = 2
+) (
+    input  wire clk,
+    input  wire rst,
+    output wire out
+);
+
+(* srl_style = "register" *)
+reg [N-1:0] sync_reg = {N{1'b1}};
+
+assign out = sync_reg[N-1];
+
+always @(posedge clk or posedge rst) begin
+    if (rst) begin
+        sync_reg <= {N{1'b1}};
+    end else begin
+        sync_reg <= {sync_reg[N-2:0], 1'b0};
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg  clk = 1'b0;
+reg  rst = 1'b0;
+wire out2;
+wire out4;
+
+integer errors = 0;
+integer i;
+
+sync_reset #(.N(2)) dut2 (.clk(clk), .rst(rst), .out(out2));
+sync_reset #(.N(4)) dut4 (.clk(clk), .rst(rst), .out(out4));
+
+always #4 clk = ~clk;
+
+task check;
+    input exp2;
+    input exp4;
+    begin
+        if (out2 !== exp2 || out4 !== exp4) begin
+            $display("t=%0d ns: out = %b / %b, expected %b / %b", $time, out2, out4, exp2, exp4);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    // power-up: both high before anything happens, so the register must start at all ones
+    #1 check(1'b1, 1'b1);
+    repeat (5) @(negedge clk);
+    check(1'b0, 1'b0);
+
+    // assertion: rst rises between edges and out follows at once, not at the next edge
+    #1 rst = 1'b1;
+    #1 check(1'b1, 1'b1);
+    @(negedge clk);
+    #1 rst = 1'b0;
+
+    // release: N = 2 falls after its second edge, N = 4 after its fourth, not before
+    for (i = 1; i <= 5; i = i + 1) begin
+        @(negedge clk);
+        check(i < 2, i < 4);
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The register is the whole module. Its initial value of all ones makes power-up a reset; `posedge rst` in the sensitivity list makes the assertion immediate; the shift with a 0 at the bottom makes the release wait for `N` edges. The `if (rst)` has to come first here: that is the shape the tools turn into flip-flops with an asynchronous set.
+
+The model testbench checks two instances, `N = 2` and `N = 4`, from the same `rst`. Each part is aimed at one planted bug:
+
+- **The check at 1 ns** catches the register that starts at 0.
+- **Raising `rst` 1 ns after a falling edge and checking 1 ns later** catches the reset that waits for a clock edge: the next rising edge is still 2 ns away.
+- **Counting edges after the release with `N = 2`** catches the one-register chain, which falls after the first edge.
+- **`N = 4` falling after exactly four edges** catches the chain hard-wired to two registers. The attribute `(* srl_style = "register" *)` keeps every stage a flip-flop of its own, as in the real file.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg  clk = 1'b0;
+reg  rst = 1'b0;
+wire out_a;
+wire out_b;
+wire out_c;
+
+integer errors = 0;
+integer checks = 0;
+integer i;
+integer seed = 9;
+
+// the smallest legal chain, the depth the KC705 example uses, and a deep one
+sync_reset #(.N(2)) dut_a (.clk(clk), .rst(rst), .out(out_a));
+sync_reset #(.N(4)) dut_b (.clk(clk), .rst(rst), .out(out_b));
+sync_reset #(.N(7)) dut_c (.clk(clk), .rst(rst), .out(out_c));
+
+always #4 clk = ~clk;
+
+// model: count the rising edges that have passed with rst low since rst was last high
+// (power-up counts as a reset). out must be high while rst is high or fewer than N
+// such edges have passed.
+integer since = 0;
+
+always @(posedge clk)
+    if (!rst) since = since + 1;
+
+always @(posedge rst)
+    since = 0;
+
+task check;
+    begin
+        checks = checks + 1;
+        if (out_a !== (rst || since < 2) || out_b !== (rst || since < 4) || out_c !== (rst || since < 7)) begin
+            if (errors < 6)
+                $display("t=%0d ns: rst = %b, edges since release = %0d: out = %b %b %b, expected %b %b %b",
+                         $time, rst, since, out_a, out_b, out_c, rst || since < 2, rst || since < 4, rst || since < 7);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+// check on every falling edge, and half a nanosecond after rst changes. rst only changes on
+// whole nanoseconds that are not a clock edge (edges fall on multiples of 4 ns), so no check
+// ever shares an instant with an edge or with a change of rst.
+always @(negedge clk) check;
+always @(rst) begin
+    #0.5 check;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    // directed: power-up, before any reset
+    #1 check;
+    repeat (9) @(negedge clk);
+
+    // directed: a short assertion between edges, released before any edge comes
+    #1 rst = 1'b1;
+    #2 rst = 1'b0;
+    repeat (9) @(negedge clk);
+
+    // directed: a long reset, released at three different points of the cycle
+    #1 rst = 1'b1;
+    repeat (3) @(negedge clk);
+    #2 rst = 1'b0;
+    repeat (9) @(negedge clk);
+    #5 rst = 1'b1;
+    repeat (2) @(negedge clk);
+    #7 rst = 1'b0;
+    repeat (9) @(negedge clk);
+
+    // directed: a new reset while the release is still climbing the chains
+    #1 rst = 1'b1;
+    #2 rst = 1'b0;
+    repeat (3) @(negedge clk);
+    #1 rst = 1'b1;
+    #1 rst = 1'b0;
+    repeat (9) @(negedge clk);
+
+    // random: pulses of random length at random whole nanoseconds, never on a clock edge
+    for (i = 0; i < 400; i = i + 1) begin
+        #($unsigned($random(seed)) % 60 + 1);
+        while ($time % 4 == 0) #1;
+        rst = 1'b1;
+        #($unsigned($random(seed)) % 20 + 1);
+        while ($time % 4 == 0) #1;
+        rst = 1'b0;
+    end
+    repeat (9) @(negedge clk);
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches in %0d checks", errors, checks);
+    $finish;
+end
+
+endmodule
+
+@@ mutant The reset only rises at the next clock edge: rst is not in the sensitivity list
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module sync_reset #(
+    parameter N = 2
+) (
+    input  wire clk,
+    input  wire rst,
+    output wire out
+);
+
+(* srl_style = "register" *)
+reg [N-1:0] sync_reg = {N{1'b1}};
+
+assign out = sync_reg[N-1];
+
+always @(posedge clk) begin
+    if (rst) begin
+        sync_reg <= {N{1'b1}};
+    end else begin
+        sync_reg <= {sync_reg[N-2:0], 1'b0};
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant A chain of one register: out falls one edge after the release
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module sync_reset #(
+    parameter N = 2
+) (
+    input  wire clk,
+    input  wire rst,
+    output wire out
+);
+
+(* srl_style = "register" *)
+reg [N-1:0] sync_reg = {N{1'b1}};
+
+assign out = sync_reg[0];
+
+always @(posedge clk or posedge rst) begin
+    if (rst) begin
+        sync_reg <= {N{1'b1}};
+    end else begin
+        sync_reg <= {sync_reg[N-2:0], 1'b0};
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The register starts at 0, so out is low at power-up until rst has been high
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module sync_reset #(
+    parameter N = 2
+) (
+    input  wire clk,
+    input  wire rst,
+    output wire out
+);
+
+(* srl_style = "register" *)
+reg [N-1:0] sync_reg = {N{1'b0}};
+
+assign out = sync_reg[N-1];
+
+always @(posedge clk or posedge rst) begin
+    if (rst) begin
+        sync_reg <= {N{1'b1}};
+    end else begin
+        sync_reg <= {sync_reg[N-2:0], 1'b0};
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Only right when N is 2: two registers are hard-wired
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module sync_reset #(
+    parameter N = 2
+) (
+    input  wire clk,
+    input  wire rst,
+    output wire out
+);
+
+(* srl_style = "register" *)
+reg [1:0] sync_reg = 2'b11;
+
+assign out = sync_reg[1];
+
+always @(posedge clk or posedge rst) begin
+    if (rst) begin
+        sync_reg <= 2'b11;
+    end else begin
+        sync_reg <= {sync_reg[0], 1'b0};
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+One `N`-bit register does it all. Think about its initial value, about which events wake up its block, and about which way it shifts.
+
+@@ hint
+Declare the register with `(* srl_style = "register" *)` above it, as in the lesson, and start it at `{N{1'b1}}`; wake the block on `posedge clk or posedge rst`, set all ones when `rst` is high, otherwise shift a 0 in at the bottom; `out` is bit `N-1`. For the testbench: check `out` at 1 ns, before anything happens; raise `rst` between edges and check `out` 1 ns later; then count edges after the release with two values of `N`.
+
+@@ hint
+```verilog
+always @(posedge clk or posedge rst)
+    if (rst) sync_reg <= {N{1'b1}};
+    else     sync_reg <= {sync_reg[N-2:0], 1'b0};
+assign out = sync_reg[N-1];
+```

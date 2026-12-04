@@ -1,0 +1,1813 @@
+@@ meta
+title: The ARP cache: a hashed table
+top: arp_cache
+clock: clk
+time_limit: 4ms
+uses: 09-lfsr-full
+source: rtl/arp_cache.v: valid_mem, ip_addr_mem and mac_addr_mem indexed by the low bits of a CRC-32 (rd_hash, wr_hash), and the clear sweep; tests/interop/stack/arp_same_stream.py compares the two on every cycle.
+
+@@ lesson
+## Remembering the answers
+
+Once the board has asked "who has 192.168.1.100?" and heard the answer, it should not ask again for the next datagram, or the next thousand. Every question costs a broadcast and a round trip, and a UDP echo that asked before every reply would be twice as slow. So the answers are kept in a table of IPv4 addresses and the MAC addresses that go with them, the **ARP cache**.
+
+The table learns from every ARP packet that arrives, not only from replies. A request from the PC carries the PC's own two addresses as sender. When the PC asks for the board, the board learns where the PC is without asking.
+
+## Where to look
+
+verilog-ethernet's `arp` keeps 512 entries. Comparing a wanted address with all 512 at once would take 512 comparators; comparing them one after another would take 512 cycles. Instead, the address itself says where to look. A **hash** turns the 32-bit address into a 9-bit index, and the pair is stored at that index and nowhere else.
+
+The hash is a CRC-32, computed by your `lfsr` from stage 2, 32 data bits at once, starting from all ones:
+
+```verilog
+lfsr #(.LFSR_WIDTH(32), .LFSR_POLY(32'h4c11db7), .LFSR_CONFIG("GALOIS"),
+       .LFSR_FEED_FORWARD(0), .REVERSE(1), .DATA_WIDTH(32), .STYLE("AUTO"))
+rd_hash (
+    .data_in(query_request_ip),
+    .state_in(32'hffffffff),
+    .data_out(),
+    .state_out(query_request_hash)
+);
+```
+
+The low bits of `query_request_hash` are the index: `rd_ptr_next = query_request_hash[CACHE_ADDR_WIDTH-1:0]`. A second instance, `wr_hash`, does the same for addresses being written. The CRC is a good hash because every input bit affects many output bits: 192.168.1.1, .2 and .3 land in entries 480, 14 and 363 of a 512-entry table.
+
+## Collisions
+
+With 16 entries, 192.168.1.100 and 192.168.1.10 both land in entry 1 (`python -c "import zlib; print(zlib.crc32(bytes([100,1,168,192])) ^ 0xFFFFFFFF)"` shows the CRC; its low four bits are 1). They cannot both be in the table. The later one replaces the earlier: the cache forgets an address it learned before. So each entry stores the IPv4 address as well, and an answer counts only if it is the address that was asked for:
+
+```verilog
+if (valid_mem[rd_ptr_reg] && ip_addr_mem[rd_ptr_reg] == query_ip_reg) begin
+    query_response_error_next = 1'b0;
+end else begin
+    query_response_error_next = 1'b1;
+end
+```
+
+`query_response_error` set means "not known". That is not a failure: the `arp` module asks on the wire, and the answer goes into the entry again. A cache that skipped the address check would hand out the wrong station's MAC address, and the board would send frames to the wrong place.
+
+## A query takes two cycles
+
+A query is a handshake with the address, then a response. Taking the request remembers the address and moves the read pointer to its entry. One cycle later the entry has been read, the comparison above is made, and the response goes up:
+
+```verilog
+if (query_ip_valid_reg && (~query_request_valid || query_response_ready)) begin
+    query_response_valid_next = 1'b1;
+    query_ip_valid_next = 1'b0;
+    ...
+end
+```
+
+Here two queries follow each other in a 16-entry table that holds the PC: 192.168.1.100, then 192.168.1.10, which lands in the same entry. Only the last byte of each address is shown:
+
+```wave
+clk          ppppppp
+query_valid  1.0....
+query_ip     ==xxxxx  64 0A
+rd_ptr_reg   ==.....  0 1
+resp_valid   0.1.0..
+resp_error   xx01xxx
+resp_mac     xx=.xxx  01
+```
+
+`rd_ptr_reg` moves to entry 1 when the first query is taken and stays there for the second. Each answer goes up two cycles after its query was offered. The first has the error clear and the PC's MAC address, ending `01`. The second has the error set, although the entry's MAC address is still on `resp_mac`: the address check is what refuses it.
+
+The response stays up until it is taken: `query_response_valid_next = query_response_valid_reg & ~query_response_ready` is the default. The condition `(~query_request_valid || query_response_ready)` keeps a new query from replacing a response that nobody has taken yet.
+
+## Writing and forgetting
+
+A write is taken in one cycle and written into its entry, chosen by `wr_hash`, in the next. `clear_cache` forgets everything with a sweep: the write pointer walks through every entry, one per cycle, writing `valid` as 0, and both inputs are closed until it has finished:
+
+```verilog
+end else if (clear_cache_reg) begin
+    wr_ptr_next = wr_ptr_reg + 1;
+    clear_cache_next = wr_ptr_next != 0;
+    mem_write = 1'b1;
+end
+```
+
+The reset starts the same sweep, so a cache of 512 entries answers nothing for the first 512 cycles after a reset. A testbench has to wait for `write_request_ready` before its first write.
+
+> **In the real code:** this is `rtl/arp_cache.v`, unchanged in behaviour; the `arp` module of verilog-ethernet instantiates it with `CACHE_ADDR_WIDTH` 9. Icarus warns that the combinational block "is sensitive to all words" of `valid_mem` and `ip_addr_mem`: the answer reads one entry chosen by a register, and the warning is harmless.
+
+## Testing it
+
+Choose addresses that collide on purpose. A testbench can find the entry with a CRC written in the testbench itself, bit by bit: the register after the address's four bytes, last byte first, from all ones, without the final inversion. Or compute pairs once with Python, as above. The query task holds the response off for a few cycles when asked to:
+
+```verilog
+query_response_ready = (wait_cycles == 0);
+@(posedge clk);
+while (!query_request_ready) @(posedge clk);
+@(negedge clk);
+query_request_valid = 1'b0;
+repeat (wait_cycles) @(negedge clk);
+query_response_ready = 1'b1;
+```
+
+**The plan for your testbench.** Use 16 entries, and wait for the sweep after reset. Write the PC, 192.168.1.100 at 02:00:00:00:00:01, and find it. Ask for 192.168.1.10, which shares its entry: a miss. Ask for the PC again and take the response five cycles late: it must still be the PC's. Pulse `clear_cache`, wait for the sweep, and ask for the PC: a miss. Keep a time-out, since a lost response leaves a query waiting forever.
+
+## Summary
+
+- The ARP cache keeps IPv4 to MAC pairs, learned from every ARP packet.
+- The low bits of a CRC-32 of the address pick the one entry where it may be.
+- Two addresses can share an entry; each entry keeps its address so that a query answers only for it.
+- A query answers one cycle after it is taken; `clear_cache` and the reset sweep every entry.
+
+:::quiz
+In a cache with 512 entries, the PC's address and the gateway's address happen to share an entry. The board talks to both, in turns. What happens?
+:::answer
+Each answer replaces the other in the shared entry, so every turn misses, and the board sends an ARP request each time before it can send. It works, only slowly; a larger table or another hash would avoid it.
+:::
+
+@@ task
+Finish `arp_cache`. The starter has the ports, the table, the two `lfsr` hashes, the write half of the combinational block, the sweep and the clocked block. Write the query half: its defaults, the answer, and a new query, about 16 lines. The weight of this problem is on the testbench.
+
+## The design
+
+Module `arp_cache`:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `CACHE_ADDR_WIDTH` | 9 | the table has 2 to the power `CACHE_ADDR_WIDTH` entries |
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk`, `rst` | input | 1, 1 | clock and synchronous reset |
+| `query_request_valid`, `query_request_ready`, `query_request_ip` | in, out, in | 1, 1, 32 | ask for an address |
+| `query_response_valid`, `query_response_ready` | output, input | 1, 1 | the answer's handshake |
+| `query_response_error`, `query_response_mac` | output | 1, 48 | 1: not known; otherwise the MAC address |
+| `write_request_valid`, `write_request_ready`, `write_request_ip`, `write_request_mac` | in, out, in, in | 1, 1, 32, 48 | learn a pair |
+| `clear_cache` | input | 1 | forget everything |
+
+1. Defaults: `query_ip_valid_next = query_ip_valid_reg`; `query_request_ready_next = (~query_ip_valid_reg || ~query_request_valid || query_response_ready) && !clear_cache_next`; `query_response_valid_next = query_response_valid_reg & ~query_response_ready`; `query_response_error_next = query_response_error_reg`.
+2. If `query_ip_valid_reg && (~query_request_valid || query_response_ready)`: the response goes up (`query_response_valid_next = 1`, `query_ip_valid_next = 0`), with the error clear only if the entry at `rd_ptr_reg` is valid and holds `query_ip_reg`.
+3. If a request is taken under the same condition: `store_query = 1`, `query_ip_valid_next = 1`, `rd_ptr_next = query_request_hash[CACHE_ADDR_WIDTH-1:0]`.
+
+Why this module: `arp` asks it before every frame the board sends to an IPv4 address.
+
+## The testbench
+
+Module `tb`. Write pairs, query them and addresses that collide with them, take a response late, and clear the cache. The planted bugs are:
+
+- a cache that writes every pair into entry 0
+- a cache that answers from a valid entry without checking its address
+- a cache whose sweep marks every entry valid instead of clearing it
+- a cache that drops a response that is not taken at once
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arp_cache #(
+    parameter CACHE_ADDR_WIDTH = 9
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    // look up an IPv4 address
+    input  wire        query_request_valid,
+    output wire        query_request_ready,
+    input  wire [31:0] query_request_ip,
+    output wire        query_response_valid,
+    input  wire        query_response_ready,
+    output wire        query_response_error,
+    output wire [47:0] query_response_mac,
+
+    // learn an address pair
+    input  wire        write_request_valid,
+    output wire        write_request_ready,
+    input  wire [31:0] write_request_ip,
+    input  wire [47:0] write_request_mac,
+
+    // forget everything
+    input  wire        clear_cache
+);
+
+reg mem_write = 1'b0;
+reg store_query = 1'b0;
+reg store_write = 1'b0;
+
+reg query_ip_valid_reg = 1'b0, query_ip_valid_next;
+reg [31:0] query_ip_reg = 32'd0;
+reg write_ip_valid_reg = 1'b0, write_ip_valid_next;
+reg [31:0] write_ip_reg = 32'd0;
+reg [47:0] write_mac_reg = 48'd0;
+reg clear_cache_reg = 1'b0, clear_cache_next;
+
+reg [CACHE_ADDR_WIDTH-1:0] wr_ptr_reg = {CACHE_ADDR_WIDTH{1'b0}}, wr_ptr_next;
+reg [CACHE_ADDR_WIDTH-1:0] rd_ptr_reg = {CACHE_ADDR_WIDTH{1'b0}}, rd_ptr_next;
+
+// the table: one entry per hash value
+reg        valid_mem [(2**CACHE_ADDR_WIDTH)-1:0];
+reg [31:0] ip_addr_mem [(2**CACHE_ADDR_WIDTH)-1:0];
+reg [47:0] mac_addr_mem [(2**CACHE_ADDR_WIDTH)-1:0];
+
+reg query_request_ready_reg = 1'b0, query_request_ready_next;
+
+reg query_response_valid_reg = 1'b0, query_response_valid_next;
+reg query_response_error_reg = 1'b0, query_response_error_next;
+reg [47:0] query_response_mac_reg = 48'd0;
+
+reg write_request_ready_reg = 1'b0, write_request_ready_next;
+
+wire [31:0] query_request_hash;
+wire [31:0] write_request_hash;
+
+assign query_request_ready = query_request_ready_reg;
+
+assign query_response_valid = query_response_valid_reg;
+assign query_response_error = query_response_error_reg;
+assign query_response_mac = query_response_mac_reg;
+
+assign write_request_ready = write_request_ready_reg;
+
+// the index of an address is the low bits of its CRC-32
+lfsr #(
+    .LFSR_WIDTH(32),
+    .LFSR_POLY(32'h4c11db7),
+    .LFSR_CONFIG("GALOIS"),
+    .LFSR_FEED_FORWARD(0),
+    .REVERSE(1),
+    .DATA_WIDTH(32),
+    .STYLE("AUTO")
+)
+rd_hash (
+    .data_in(query_request_ip),
+    .state_in(32'hffffffff),
+    .data_out(),
+    .state_out(query_request_hash)
+);
+
+lfsr #(
+    .LFSR_WIDTH(32),
+    .LFSR_POLY(32'h4c11db7),
+    .LFSR_CONFIG("GALOIS"),
+    .LFSR_FEED_FORWARD(0),
+    .REVERSE(1),
+    .DATA_WIDTH(32),
+    .STYLE("AUTO")
+)
+wr_hash (
+    .data_in(write_request_ip),
+    .state_in(32'hffffffff),
+    .data_out(),
+    .state_out(write_request_hash)
+);
+
+integer i;
+
+initial begin
+    for (i = 0; i < 2**CACHE_ADDR_WIDTH; i = i + 1) begin
+        valid_mem[i] = 1'b0;
+        ip_addr_mem[i] = 32'd0;
+        mac_addr_mem[i] = 48'd0;
+    end
+end
+
+always @* begin
+    mem_write = 1'b0;
+    store_query = 1'b0;
+    store_write = 1'b0;
+
+    wr_ptr_next = wr_ptr_reg;
+    rd_ptr_next = rd_ptr_reg;
+
+    clear_cache_next = clear_cache_reg | clear_cache;
+
+    // Your code here: the query. Defaults for query_ip_valid_next, query_request_ready_next,
+    // query_response_valid_next and query_response_error_next; the answer once the entry has
+    // been read; and a new query (remember the address, read its entry).
+    query_ip_valid_next = query_ip_valid_reg;
+    query_request_ready_next = 1'b0;
+    query_response_valid_next = 1'b0;
+    query_response_error_next = query_response_error_reg;
+
+    write_ip_valid_next = write_ip_valid_reg;
+
+    write_request_ready_next = !clear_cache_next;
+
+    if (write_ip_valid_reg) begin
+        // write the pair taken last cycle into its entry
+        write_ip_valid_next = 1'b0;
+        mem_write = 1'b1;
+    end
+
+    if (write_request_valid && write_request_ready) begin
+        store_write = 1'b1;
+        write_ip_valid_next = 1'b1;
+        wr_ptr_next = write_request_hash[CACHE_ADDR_WIDTH-1:0];
+    end
+
+    if (clear_cache) begin
+        // start a sweep through the table, from entry 0
+        clear_cache_next = 1'b1;
+        wr_ptr_next = {CACHE_ADDR_WIDTH{1'b0}};
+    end else if (clear_cache_reg) begin
+        wr_ptr_next = wr_ptr_reg + 1;
+        clear_cache_next = wr_ptr_next != 0;
+        mem_write = 1'b1;
+    end
+end
+
+always @(posedge clk) begin
+    query_ip_valid_reg <= query_ip_valid_next;
+    query_request_ready_reg <= query_request_ready_next;
+    query_response_valid_reg <= query_response_valid_next;
+    write_ip_valid_reg <= write_ip_valid_next;
+    write_request_ready_reg <= write_request_ready_next;
+    clear_cache_reg <= clear_cache_next;
+    wr_ptr_reg <= wr_ptr_next;
+
+    query_response_error_reg <= query_response_error_next;
+
+    if (store_query) begin
+        query_ip_reg <= query_request_ip;
+    end
+
+    if (store_write) begin
+        write_ip_reg <= write_request_ip;
+        write_mac_reg <= write_request_mac;
+    end
+
+    rd_ptr_reg <= rd_ptr_next;
+
+    query_response_mac_reg <= mac_addr_mem[rd_ptr_reg];
+
+    if (mem_write) begin
+        valid_mem[wr_ptr_reg] <= !clear_cache_reg;
+        ip_addr_mem[wr_ptr_reg] <= write_ip_reg;
+        mac_addr_mem[wr_ptr_reg] <= write_mac_reg;
+    end
+
+    // after a reset the table is swept clean before it answers
+    if (rst) begin
+        query_ip_valid_reg <= 1'b0;
+        query_request_ready_reg <= 1'b0;
+        query_response_valid_reg <= 1'b0;
+        write_ip_valid_reg <= 1'b0;
+        write_request_ready_reg <= 1'b0;
+        clear_cache_reg <= 1'b1;
+        wr_ptr_reg <= {CACHE_ADDR_WIDTH{1'b0}};
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arp_cache #(
+    parameter CACHE_ADDR_WIDTH = 9
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    // look up an IPv4 address
+    input  wire        query_request_valid,
+    output wire        query_request_ready,
+    input  wire [31:0] query_request_ip,
+    output wire        query_response_valid,
+    input  wire        query_response_ready,
+    output wire        query_response_error,
+    output wire [47:0] query_response_mac,
+
+    // learn an address pair
+    input  wire        write_request_valid,
+    output wire        write_request_ready,
+    input  wire [31:0] write_request_ip,
+    input  wire [47:0] write_request_mac,
+
+    // forget everything
+    input  wire        clear_cache
+);
+
+reg mem_write = 1'b0;
+reg store_query = 1'b0;
+reg store_write = 1'b0;
+
+reg query_ip_valid_reg = 1'b0, query_ip_valid_next;
+reg [31:0] query_ip_reg = 32'd0;
+reg write_ip_valid_reg = 1'b0, write_ip_valid_next;
+reg [31:0] write_ip_reg = 32'd0;
+reg [47:0] write_mac_reg = 48'd0;
+reg clear_cache_reg = 1'b0, clear_cache_next;
+
+reg [CACHE_ADDR_WIDTH-1:0] wr_ptr_reg = {CACHE_ADDR_WIDTH{1'b0}}, wr_ptr_next;
+reg [CACHE_ADDR_WIDTH-1:0] rd_ptr_reg = {CACHE_ADDR_WIDTH{1'b0}}, rd_ptr_next;
+
+// the table: one entry per hash value
+reg        valid_mem [(2**CACHE_ADDR_WIDTH)-1:0];
+reg [31:0] ip_addr_mem [(2**CACHE_ADDR_WIDTH)-1:0];
+reg [47:0] mac_addr_mem [(2**CACHE_ADDR_WIDTH)-1:0];
+
+reg query_request_ready_reg = 1'b0, query_request_ready_next;
+
+reg query_response_valid_reg = 1'b0, query_response_valid_next;
+reg query_response_error_reg = 1'b0, query_response_error_next;
+reg [47:0] query_response_mac_reg = 48'd0;
+
+reg write_request_ready_reg = 1'b0, write_request_ready_next;
+
+wire [31:0] query_request_hash;
+wire [31:0] write_request_hash;
+
+assign query_request_ready = query_request_ready_reg;
+
+assign query_response_valid = query_response_valid_reg;
+assign query_response_error = query_response_error_reg;
+assign query_response_mac = query_response_mac_reg;
+
+assign write_request_ready = write_request_ready_reg;
+
+// the index of an address is the low bits of its CRC-32
+lfsr #(
+    .LFSR_WIDTH(32),
+    .LFSR_POLY(32'h4c11db7),
+    .LFSR_CONFIG("GALOIS"),
+    .LFSR_FEED_FORWARD(0),
+    .REVERSE(1),
+    .DATA_WIDTH(32),
+    .STYLE("AUTO")
+)
+rd_hash (
+    .data_in(query_request_ip),
+    .state_in(32'hffffffff),
+    .data_out(),
+    .state_out(query_request_hash)
+);
+
+lfsr #(
+    .LFSR_WIDTH(32),
+    .LFSR_POLY(32'h4c11db7),
+    .LFSR_CONFIG("GALOIS"),
+    .LFSR_FEED_FORWARD(0),
+    .REVERSE(1),
+    .DATA_WIDTH(32),
+    .STYLE("AUTO")
+)
+wr_hash (
+    .data_in(write_request_ip),
+    .state_in(32'hffffffff),
+    .data_out(),
+    .state_out(write_request_hash)
+);
+
+integer i;
+
+initial begin
+    for (i = 0; i < 2**CACHE_ADDR_WIDTH; i = i + 1) begin
+        valid_mem[i] = 1'b0;
+        ip_addr_mem[i] = 32'd0;
+        mac_addr_mem[i] = 48'd0;
+    end
+end
+
+always @* begin
+    mem_write = 1'b0;
+    store_query = 1'b0;
+    store_write = 1'b0;
+
+    wr_ptr_next = wr_ptr_reg;
+    rd_ptr_next = rd_ptr_reg;
+
+    clear_cache_next = clear_cache_reg | clear_cache;
+
+    query_ip_valid_next = query_ip_valid_reg;
+
+    query_request_ready_next = (~query_ip_valid_reg || ~query_request_valid || query_response_ready) && !clear_cache_next;
+
+    query_response_valid_next = query_response_valid_reg & ~query_response_ready;
+    query_response_error_next = query_response_error_reg;
+
+    if (query_ip_valid_reg && (~query_request_valid || query_response_ready)) begin
+        // the entry at rd_ptr_reg has been read: does it hold this address?
+        query_response_valid_next = 1'b1;
+        query_ip_valid_next = 1'b0;
+        if (valid_mem[rd_ptr_reg] && ip_addr_mem[rd_ptr_reg] == query_ip_reg) begin
+            query_response_error_next = 1'b0;
+        end else begin
+            query_response_error_next = 1'b1;
+        end
+    end
+
+    if (query_request_valid && query_request_ready && (~query_ip_valid_reg || ~query_request_valid || query_response_ready)) begin
+        // a new query: remember the address and read its entry
+        store_query = 1'b1;
+        query_ip_valid_next = 1'b1;
+        rd_ptr_next = query_request_hash[CACHE_ADDR_WIDTH-1:0];
+    end
+
+    write_ip_valid_next = write_ip_valid_reg;
+
+    write_request_ready_next = !clear_cache_next;
+
+    if (write_ip_valid_reg) begin
+        // write the pair taken last cycle into its entry
+        write_ip_valid_next = 1'b0;
+        mem_write = 1'b1;
+    end
+
+    if (write_request_valid && write_request_ready) begin
+        store_write = 1'b1;
+        write_ip_valid_next = 1'b1;
+        wr_ptr_next = write_request_hash[CACHE_ADDR_WIDTH-1:0];
+    end
+
+    if (clear_cache) begin
+        // start a sweep through the table, from entry 0
+        clear_cache_next = 1'b1;
+        wr_ptr_next = {CACHE_ADDR_WIDTH{1'b0}};
+    end else if (clear_cache_reg) begin
+        wr_ptr_next = wr_ptr_reg + 1;
+        clear_cache_next = wr_ptr_next != 0;
+        mem_write = 1'b1;
+    end
+end
+
+always @(posedge clk) begin
+    query_ip_valid_reg <= query_ip_valid_next;
+    query_request_ready_reg <= query_request_ready_next;
+    query_response_valid_reg <= query_response_valid_next;
+    write_ip_valid_reg <= write_ip_valid_next;
+    write_request_ready_reg <= write_request_ready_next;
+    clear_cache_reg <= clear_cache_next;
+    wr_ptr_reg <= wr_ptr_next;
+
+    query_response_error_reg <= query_response_error_next;
+
+    if (store_query) begin
+        query_ip_reg <= query_request_ip;
+    end
+
+    if (store_write) begin
+        write_ip_reg <= write_request_ip;
+        write_mac_reg <= write_request_mac;
+    end
+
+    rd_ptr_reg <= rd_ptr_next;
+
+    query_response_mac_reg <= mac_addr_mem[rd_ptr_reg];
+
+    if (mem_write) begin
+        valid_mem[wr_ptr_reg] <= !clear_cache_reg;
+        ip_addr_mem[wr_ptr_reg] <= write_ip_reg;
+        mac_addr_mem[wr_ptr_reg] <= write_mac_reg;
+    end
+
+    // after a reset the table is swept clean before it answers
+    if (rst) begin
+        query_ip_valid_reg <= 1'b0;
+        query_request_ready_reg <= 1'b0;
+        query_response_valid_reg <= 1'b0;
+        write_ip_valid_reg <= 1'b0;
+        write_request_ready_reg <= 1'b0;
+        clear_cache_reg <= 1'b1;
+        wr_ptr_reg <= {CACHE_ADDR_WIDTH{1'b0}};
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+reg         query_request_valid = 1'b0;
+wire        query_request_ready;
+reg  [31:0] query_request_ip = 32'd0;
+wire        query_response_valid;
+reg         query_response_ready = 1'b1;
+wire        query_response_error;
+wire [47:0] query_response_mac;
+reg         write_request_valid = 1'b0;
+wire        write_request_ready;
+reg  [31:0] write_request_ip = 32'd0;
+reg  [47:0] write_request_mac = 48'd0;
+reg         clear_cache = 1'b0;
+
+// sixteen entries: 192.168.1.100 and 192.168.1.10 share entry 1
+arp_cache #(.CACHE_ADDR_WIDTH(4)) dut (
+    .clk(clk), .rst(rst),
+    .query_request_valid(query_request_valid), .query_request_ready(query_request_ready),
+    .query_request_ip(query_request_ip),
+    .query_response_valid(query_response_valid), .query_response_ready(query_response_ready),
+    .query_response_error(query_response_error), .query_response_mac(query_response_mac),
+    .write_request_valid(write_request_valid), .write_request_ready(write_request_ready),
+    .write_request_ip(write_request_ip), .write_request_mac(write_request_mac),
+    .clear_cache(clear_cache)
+);
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+reg        hit;
+reg [47:0] mac;
+
+task write;
+    input [31:0] ip;
+    input [47:0] m;
+    begin
+        @(negedge clk);
+        write_request_valid = 1'b1;
+        write_request_ip = ip;
+        write_request_mac = m;
+        @(posedge clk);
+        while (!write_request_ready) @(posedge clk);
+        @(negedge clk);
+        write_request_valid = 1'b0;
+        repeat (3) @(negedge clk);
+    end
+endtask
+
+// ask for `ip`; the response is taken `wait_cycles` cycles after the request
+task query;
+    input [31:0] ip;
+    input integer wait_cycles;
+    begin
+        @(negedge clk);
+        query_request_valid = 1'b1;
+        query_request_ip = ip;
+        query_response_ready = (wait_cycles == 0);
+        @(posedge clk);
+        while (!query_request_ready) @(posedge clk);
+        @(negedge clk);
+        query_request_valid = 1'b0;
+        repeat (wait_cycles) @(negedge clk);
+        query_response_ready = 1'b1;
+        @(posedge clk);
+        while (!query_response_valid) @(posedge clk);
+        hit = !query_response_error;
+        mac = query_response_mac;
+    end
+endtask
+
+task fail_if;
+    input bad;
+    input [8*60-1:0] what;
+    begin
+        if (bad) begin
+            errors = errors + 1;
+            $display("t=%0d ns: %0s", $time, what);
+        end
+    end
+endtask
+
+initial begin
+    #100000;
+    $display("TEST FAILED: timed out");
+    $finish;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (4) @(posedge clk);
+    @(negedge clk) rst = 1'b0;
+    @(posedge clk);
+    while (!write_request_ready) @(posedge clk);   // the sweep after reset
+
+    // 1. learn the PC's address, then find it
+    write(32'hC0A80164, 48'h020000000001);
+    query(32'hC0A80164, 0);
+    fail_if(!hit || mac !== 48'h020000000001, "192.168.1.100 is found, with its MAC address");
+
+    // 2. 192.168.1.10 lands in the same entry, which holds the PC: a miss, not the PC's address
+    query(32'hC0A8010A, 0);
+    fail_if(hit, "192.168.1.10 is not in the table");
+
+    // 3. a response not taken for five cycles is still there
+    query(32'hC0A80164, 5);
+    fail_if(!hit || mac !== 48'h020000000001, "the late response is the PC's");
+
+    // 4. after clear_cache, the PC is forgotten
+    @(negedge clk) clear_cache = 1'b1;
+    @(negedge clk) clear_cache = 1'b0;
+    @(posedge clk);
+    while (!write_request_ready) @(posedge clk);
+    query(32'hC0A80164, 0);
+    fail_if(hit, "nothing is found after clear_cache");
+
+    if (errors == 0) $display("TEST PASSED");
+    else $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The query half is a two-stage pipe: take the address and read its entry, then compare and answer. The condition `(~query_request_valid || query_response_ready)` on both stages is what stops a new query from running over an answer that is still waiting.
+
+- **Learning and finding the PC** catches the cache that writes everything into entry 0: the PC's entry is 1 in a 16-entry table, and the query reads entry 1.
+- **192.168.1.10** shares the PC's entry: the cache that does not compare addresses answers with the PC's MAC address.
+- **The late response** catches the cache that drops it: the testbench waits for a response that never comes, and the time-out ends the run.
+- **After `clear_cache`**, the PC must be gone; the sweep that marks entries valid leaves a valid entry holding the last address written.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg clk = 1'b0;
+reg rst = 1'b1;
+always #4 clk = ~clk;
+
+wire [31:0] errors1, errors4;
+wire        done1, done4, directed1, directed4;
+
+// the smallest table, two entries, and one of sixteen
+tb_cache_side #(.W(1), .SEED(704)) side1 (.clk(clk), .rst(rst), .errors(errors1), .done(done1), .directed(directed1));
+tb_cache_side #(.W(4), .SEED(705)) side4 (.clk(clk), .rst(rst), .errors(errors4), .done(done4), .directed(directed4));
+
+initial begin
+    #3000000;
+    $display("t=%0d ns: the cache stopped answering", $time);
+    $display("TEST FAILED: timed out");
+    $finish;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (4) @(posedge clk);
+    @(negedge clk) rst = 1'b0;
+    wait (directed1 && directed4);
+    $dumpoff;
+    wait (done1 && done4);
+    if (errors1 + errors4 == 0) $display("TEST PASSED");
+    else $display("TEST FAILED: %0d errors", errors1 + errors4);
+    $finish;
+end
+
+endmodule
+
+// One arp_cache with 2**W entries, its own stimulus, and a model of the table. The model finds
+// an address's entry with a CRC-32 written here bit by bit: the register after the four bytes of
+// the address, last byte first, starting from all ones, without the final inversion.
+module tb_cache_side #(
+    parameter W = 4,
+    parameter SEED = 1
+) (
+    input  wire        clk,
+    input  wire        rst,
+    output reg  [31:0] errors,
+    output reg         done,
+    output reg         directed
+);
+
+reg         qv = 1'b0, qr = 1'b1, wv = 1'b0, clr = 1'b0;
+reg  [31:0] qip = 32'd0, wip = 32'd0;
+reg  [47:0] wmac = 48'd0;
+wire        qrdy, rv, re, wrdy;
+wire [47:0] rmac;
+
+arp_cache #(.CACHE_ADDR_WIDTH(W)) dut (
+    .clk(clk), .rst(rst),
+    .query_request_valid(qv), .query_request_ready(qrdy), .query_request_ip(qip),
+    .query_response_valid(rv), .query_response_ready(qr), .query_response_error(re), .query_response_mac(rmac),
+    .write_request_valid(wv), .write_request_ready(wrdy), .write_request_ip(wip), .write_request_mac(wmac),
+    .clear_cache(clr)
+);
+
+integer seed = SEED;
+integer i, n;
+reg        m_valid [0:(1<<W)-1];
+reg [31:0] m_ip [0:(1<<W)-1];
+reg [47:0] m_mac [0:(1<<W)-1];
+
+function [31:0] crc_reg;
+    input [31:0] ip;
+    integer b, j;
+    reg [7:0] d;
+    begin
+        crc_reg = 32'hFFFFFFFF;
+        for (b = 0; b < 4; b = b + 1) begin
+            d = ip[8 * b +: 8];
+            crc_reg = crc_reg ^ d;
+            for (j = 0; j < 8; j = j + 1)
+                crc_reg = crc_reg[0] ? (crc_reg >> 1) ^ 32'hEDB88320 : crc_reg >> 1;
+        end
+    end
+endfunction
+
+function [W-1:0] index;
+    input [31:0] ip;
+    reg [31:0] c;
+    begin
+        c = crc_reg(ip);
+        index = c[W-1:0];
+    end
+endfunction
+
+task fail;
+    input [8*80-1:0] what;
+    begin
+        errors = errors + 1;
+        if (errors <= 6) $display("t=%0d ns: [%0d entries] %0s", $time, 1 << W, what);
+    end
+endtask
+
+task write;
+    input [31:0] ip;
+    input [47:0] mac;
+    begin
+        @(negedge clk);
+        wv = 1'b1;
+        wip = ip;
+        wmac = mac;
+        @(posedge clk);
+        while (!wrdy) @(posedge clk);
+        @(negedge clk);
+        wv = 1'b0;
+        repeat (3) @(negedge clk);
+        m_valid[index(ip)] = 1'b1;
+        m_ip[index(ip)] = ip;
+        m_mac[index(ip)] = mac;
+    end
+endtask
+
+task query;      // the answer must agree with the model; `slow` holds the response off a while
+    input [31:0] ip;
+    input slow;
+    reg hit;
+    begin
+        hit = m_valid[index(ip)] && m_ip[index(ip)] == ip;
+        @(negedge clk);
+        qv = 1'b1;
+        qip = ip;
+        qr = !slow;
+        @(posedge clk);
+        while (!qrdy) @(posedge clk);
+        @(negedge clk);
+        qv = 1'b0;
+        if (slow) begin
+            repeat (6) @(negedge clk);
+            qr = 1'b1;
+        end
+        @(posedge clk);
+        while (!rv) @(posedge clk);
+        if (re !== !hit) fail(hit ? "a miss where the table holds the address" : "a hit where the table does not hold the address");
+        else if (hit && rmac !== m_mac[index(ip)]) fail("a hit with the wrong MAC address");
+        @(negedge clk);
+        qr = 1'b1;
+    end
+endtask
+
+task clear;
+    begin
+        @(negedge clk);
+        clr = 1'b1;
+        @(negedge clk);
+        clr = 1'b0;
+        @(posedge clk);
+        while (!wrdy) @(posedge clk);
+        for (n = 0; n < (1 << W); n = n + 1) m_valid[n] = 1'b0;
+    end
+endtask
+
+initial begin
+    errors = 0;
+    done = 1'b0;
+    directed = 1'b0;
+    for (n = 0; n < (1 << W); n = n + 1) m_valid[n] = 1'b0;
+    wait (!rst);
+    @(posedge clk);
+    while (!wrdy) @(posedge clk);          // the sweep after reset
+
+    // the PC, 192.168.1.100, learned and found; 192.168.1.10 shares its entry in 16 and 2 entries
+    query(32'hC0A80164, 1'b0);
+    write(32'hC0A80164, 48'h020000000001);
+    query(32'hC0A80164, 1'b0);
+    query(32'hC0A8010A, 1'b0);
+    write(32'hC0A8010A, 48'h02000000000A);
+    query(32'hC0A80164, 1'b0);
+    query(32'hC0A8010A, 1'b0);
+    // 192.168.1.128 and 192.168.1.2 share an entry in 16; and a response that is not taken at once
+    write(32'hC0A80180, 48'h020000000080);
+    write(32'hC0A80102, 48'h020000000002);
+    query(32'hC0A80180, 1'b0);
+    query(32'hC0A80102, 1'b1);
+    // forget everything
+    clear;
+    query(32'hC0A80102, 1'b0);
+    query(32'hC0A8010A, 1'b0);
+
+    // random writes and queries over twenty addresses
+    directed = 1'b1;
+    for (i = 0; i < 400; i = i + 1) begin
+        n = $unsigned($random(seed)) % 20;
+        if ($unsigned($random(seed)) % 3 == 0) write(32'hC0A80100 + n * 3, {16'h0200, 24'h0, n[7:0] ^ i[7:0]});
+        else query(32'hC0A80100 + n * 3, ($unsigned($random(seed)) % 4) == 0);
+        if ($unsigned($random(seed)) % 100 == 0) clear;
+    end
+    done = 1'b1;
+end
+
+endmodule
+
+@@ mutant Every pair is written into entry 0
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arp_cache #(
+    parameter CACHE_ADDR_WIDTH = 9
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    // look up an IPv4 address
+    input  wire        query_request_valid,
+    output wire        query_request_ready,
+    input  wire [31:0] query_request_ip,
+    output wire        query_response_valid,
+    input  wire        query_response_ready,
+    output wire        query_response_error,
+    output wire [47:0] query_response_mac,
+
+    // learn an address pair
+    input  wire        write_request_valid,
+    output wire        write_request_ready,
+    input  wire [31:0] write_request_ip,
+    input  wire [47:0] write_request_mac,
+
+    // forget everything
+    input  wire        clear_cache
+);
+
+reg mem_write = 1'b0;
+reg store_query = 1'b0;
+reg store_write = 1'b0;
+
+reg query_ip_valid_reg = 1'b0, query_ip_valid_next;
+reg [31:0] query_ip_reg = 32'd0;
+reg write_ip_valid_reg = 1'b0, write_ip_valid_next;
+reg [31:0] write_ip_reg = 32'd0;
+reg [47:0] write_mac_reg = 48'd0;
+reg clear_cache_reg = 1'b0, clear_cache_next;
+
+reg [CACHE_ADDR_WIDTH-1:0] wr_ptr_reg = {CACHE_ADDR_WIDTH{1'b0}}, wr_ptr_next;
+reg [CACHE_ADDR_WIDTH-1:0] rd_ptr_reg = {CACHE_ADDR_WIDTH{1'b0}}, rd_ptr_next;
+
+// the table: one entry per hash value
+reg        valid_mem [(2**CACHE_ADDR_WIDTH)-1:0];
+reg [31:0] ip_addr_mem [(2**CACHE_ADDR_WIDTH)-1:0];
+reg [47:0] mac_addr_mem [(2**CACHE_ADDR_WIDTH)-1:0];
+
+reg query_request_ready_reg = 1'b0, query_request_ready_next;
+
+reg query_response_valid_reg = 1'b0, query_response_valid_next;
+reg query_response_error_reg = 1'b0, query_response_error_next;
+reg [47:0] query_response_mac_reg = 48'd0;
+
+reg write_request_ready_reg = 1'b0, write_request_ready_next;
+
+wire [31:0] query_request_hash;
+wire [31:0] write_request_hash;
+
+assign query_request_ready = query_request_ready_reg;
+
+assign query_response_valid = query_response_valid_reg;
+assign query_response_error = query_response_error_reg;
+assign query_response_mac = query_response_mac_reg;
+
+assign write_request_ready = write_request_ready_reg;
+
+// the index of an address is the low bits of its CRC-32
+lfsr #(
+    .LFSR_WIDTH(32),
+    .LFSR_POLY(32'h4c11db7),
+    .LFSR_CONFIG("GALOIS"),
+    .LFSR_FEED_FORWARD(0),
+    .REVERSE(1),
+    .DATA_WIDTH(32),
+    .STYLE("AUTO")
+)
+rd_hash (
+    .data_in(query_request_ip),
+    .state_in(32'hffffffff),
+    .data_out(),
+    .state_out(query_request_hash)
+);
+
+lfsr #(
+    .LFSR_WIDTH(32),
+    .LFSR_POLY(32'h4c11db7),
+    .LFSR_CONFIG("GALOIS"),
+    .LFSR_FEED_FORWARD(0),
+    .REVERSE(1),
+    .DATA_WIDTH(32),
+    .STYLE("AUTO")
+)
+wr_hash (
+    .data_in(write_request_ip),
+    .state_in(32'hffffffff),
+    .data_out(),
+    .state_out(write_request_hash)
+);
+
+integer i;
+
+initial begin
+    for (i = 0; i < 2**CACHE_ADDR_WIDTH; i = i + 1) begin
+        valid_mem[i] = 1'b0;
+        ip_addr_mem[i] = 32'd0;
+        mac_addr_mem[i] = 48'd0;
+    end
+end
+
+always @* begin
+    mem_write = 1'b0;
+    store_query = 1'b0;
+    store_write = 1'b0;
+
+    wr_ptr_next = wr_ptr_reg;
+    rd_ptr_next = rd_ptr_reg;
+
+    clear_cache_next = clear_cache_reg | clear_cache;
+
+    query_ip_valid_next = query_ip_valid_reg;
+
+    query_request_ready_next = (~query_ip_valid_reg || ~query_request_valid || query_response_ready) && !clear_cache_next;
+
+    query_response_valid_next = query_response_valid_reg & ~query_response_ready;
+    query_response_error_next = query_response_error_reg;
+
+    if (query_ip_valid_reg && (~query_request_valid || query_response_ready)) begin
+        // the entry at rd_ptr_reg has been read: does it hold this address?
+        query_response_valid_next = 1'b1;
+        query_ip_valid_next = 1'b0;
+        if (valid_mem[rd_ptr_reg] && ip_addr_mem[rd_ptr_reg] == query_ip_reg) begin
+            query_response_error_next = 1'b0;
+        end else begin
+            query_response_error_next = 1'b1;
+        end
+    end
+
+    if (query_request_valid && query_request_ready && (~query_ip_valid_reg || ~query_request_valid || query_response_ready)) begin
+        // a new query: remember the address and read its entry
+        store_query = 1'b1;
+        query_ip_valid_next = 1'b1;
+        rd_ptr_next = query_request_hash[CACHE_ADDR_WIDTH-1:0];
+    end
+
+    write_ip_valid_next = write_ip_valid_reg;
+
+    write_request_ready_next = !clear_cache_next;
+
+    if (write_ip_valid_reg) begin
+        // write the pair taken last cycle into its entry
+        write_ip_valid_next = 1'b0;
+        mem_write = 1'b1;
+    end
+
+    if (write_request_valid && write_request_ready) begin
+        store_write = 1'b1;
+        write_ip_valid_next = 1'b1;
+        wr_ptr_next = {CACHE_ADDR_WIDTH{1'b0}};
+    end
+
+    if (clear_cache) begin
+        // start a sweep through the table, from entry 0
+        clear_cache_next = 1'b1;
+        wr_ptr_next = {CACHE_ADDR_WIDTH{1'b0}};
+    end else if (clear_cache_reg) begin
+        wr_ptr_next = wr_ptr_reg + 1;
+        clear_cache_next = wr_ptr_next != 0;
+        mem_write = 1'b1;
+    end
+end
+
+always @(posedge clk) begin
+    query_ip_valid_reg <= query_ip_valid_next;
+    query_request_ready_reg <= query_request_ready_next;
+    query_response_valid_reg <= query_response_valid_next;
+    write_ip_valid_reg <= write_ip_valid_next;
+    write_request_ready_reg <= write_request_ready_next;
+    clear_cache_reg <= clear_cache_next;
+    wr_ptr_reg <= wr_ptr_next;
+
+    query_response_error_reg <= query_response_error_next;
+
+    if (store_query) begin
+        query_ip_reg <= query_request_ip;
+    end
+
+    if (store_write) begin
+        write_ip_reg <= write_request_ip;
+        write_mac_reg <= write_request_mac;
+    end
+
+    rd_ptr_reg <= rd_ptr_next;
+
+    query_response_mac_reg <= mac_addr_mem[rd_ptr_reg];
+
+    if (mem_write) begin
+        valid_mem[wr_ptr_reg] <= !clear_cache_reg;
+        ip_addr_mem[wr_ptr_reg] <= write_ip_reg;
+        mac_addr_mem[wr_ptr_reg] <= write_mac_reg;
+    end
+
+    // after a reset the table is swept clean before it answers
+    if (rst) begin
+        query_ip_valid_reg <= 1'b0;
+        query_request_ready_reg <= 1'b0;
+        query_response_valid_reg <= 1'b0;
+        write_ip_valid_reg <= 1'b0;
+        write_request_ready_reg <= 1'b0;
+        clear_cache_reg <= 1'b1;
+        wr_ptr_reg <= {CACHE_ADDR_WIDTH{1'b0}};
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant A valid entry answers without its address being checked
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arp_cache #(
+    parameter CACHE_ADDR_WIDTH = 9
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    // look up an IPv4 address
+    input  wire        query_request_valid,
+    output wire        query_request_ready,
+    input  wire [31:0] query_request_ip,
+    output wire        query_response_valid,
+    input  wire        query_response_ready,
+    output wire        query_response_error,
+    output wire [47:0] query_response_mac,
+
+    // learn an address pair
+    input  wire        write_request_valid,
+    output wire        write_request_ready,
+    input  wire [31:0] write_request_ip,
+    input  wire [47:0] write_request_mac,
+
+    // forget everything
+    input  wire        clear_cache
+);
+
+reg mem_write = 1'b0;
+reg store_query = 1'b0;
+reg store_write = 1'b0;
+
+reg query_ip_valid_reg = 1'b0, query_ip_valid_next;
+reg [31:0] query_ip_reg = 32'd0;
+reg write_ip_valid_reg = 1'b0, write_ip_valid_next;
+reg [31:0] write_ip_reg = 32'd0;
+reg [47:0] write_mac_reg = 48'd0;
+reg clear_cache_reg = 1'b0, clear_cache_next;
+
+reg [CACHE_ADDR_WIDTH-1:0] wr_ptr_reg = {CACHE_ADDR_WIDTH{1'b0}}, wr_ptr_next;
+reg [CACHE_ADDR_WIDTH-1:0] rd_ptr_reg = {CACHE_ADDR_WIDTH{1'b0}}, rd_ptr_next;
+
+// the table: one entry per hash value
+reg        valid_mem [(2**CACHE_ADDR_WIDTH)-1:0];
+reg [31:0] ip_addr_mem [(2**CACHE_ADDR_WIDTH)-1:0];
+reg [47:0] mac_addr_mem [(2**CACHE_ADDR_WIDTH)-1:0];
+
+reg query_request_ready_reg = 1'b0, query_request_ready_next;
+
+reg query_response_valid_reg = 1'b0, query_response_valid_next;
+reg query_response_error_reg = 1'b0, query_response_error_next;
+reg [47:0] query_response_mac_reg = 48'd0;
+
+reg write_request_ready_reg = 1'b0, write_request_ready_next;
+
+wire [31:0] query_request_hash;
+wire [31:0] write_request_hash;
+
+assign query_request_ready = query_request_ready_reg;
+
+assign query_response_valid = query_response_valid_reg;
+assign query_response_error = query_response_error_reg;
+assign query_response_mac = query_response_mac_reg;
+
+assign write_request_ready = write_request_ready_reg;
+
+// the index of an address is the low bits of its CRC-32
+lfsr #(
+    .LFSR_WIDTH(32),
+    .LFSR_POLY(32'h4c11db7),
+    .LFSR_CONFIG("GALOIS"),
+    .LFSR_FEED_FORWARD(0),
+    .REVERSE(1),
+    .DATA_WIDTH(32),
+    .STYLE("AUTO")
+)
+rd_hash (
+    .data_in(query_request_ip),
+    .state_in(32'hffffffff),
+    .data_out(),
+    .state_out(query_request_hash)
+);
+
+lfsr #(
+    .LFSR_WIDTH(32),
+    .LFSR_POLY(32'h4c11db7),
+    .LFSR_CONFIG("GALOIS"),
+    .LFSR_FEED_FORWARD(0),
+    .REVERSE(1),
+    .DATA_WIDTH(32),
+    .STYLE("AUTO")
+)
+wr_hash (
+    .data_in(write_request_ip),
+    .state_in(32'hffffffff),
+    .data_out(),
+    .state_out(write_request_hash)
+);
+
+integer i;
+
+initial begin
+    for (i = 0; i < 2**CACHE_ADDR_WIDTH; i = i + 1) begin
+        valid_mem[i] = 1'b0;
+        ip_addr_mem[i] = 32'd0;
+        mac_addr_mem[i] = 48'd0;
+    end
+end
+
+always @* begin
+    mem_write = 1'b0;
+    store_query = 1'b0;
+    store_write = 1'b0;
+
+    wr_ptr_next = wr_ptr_reg;
+    rd_ptr_next = rd_ptr_reg;
+
+    clear_cache_next = clear_cache_reg | clear_cache;
+
+    query_ip_valid_next = query_ip_valid_reg;
+
+    query_request_ready_next = (~query_ip_valid_reg || ~query_request_valid || query_response_ready) && !clear_cache_next;
+
+    query_response_valid_next = query_response_valid_reg & ~query_response_ready;
+    query_response_error_next = query_response_error_reg;
+
+    if (query_ip_valid_reg && (~query_request_valid || query_response_ready)) begin
+        // the entry at rd_ptr_reg has been read: does it hold this address?
+        query_response_valid_next = 1'b1;
+        query_ip_valid_next = 1'b0;
+        if (valid_mem[rd_ptr_reg]) begin
+            query_response_error_next = 1'b0;
+        end else begin
+            query_response_error_next = 1'b1;
+        end
+    end
+
+    if (query_request_valid && query_request_ready && (~query_ip_valid_reg || ~query_request_valid || query_response_ready)) begin
+        // a new query: remember the address and read its entry
+        store_query = 1'b1;
+        query_ip_valid_next = 1'b1;
+        rd_ptr_next = query_request_hash[CACHE_ADDR_WIDTH-1:0];
+    end
+
+    write_ip_valid_next = write_ip_valid_reg;
+
+    write_request_ready_next = !clear_cache_next;
+
+    if (write_ip_valid_reg) begin
+        // write the pair taken last cycle into its entry
+        write_ip_valid_next = 1'b0;
+        mem_write = 1'b1;
+    end
+
+    if (write_request_valid && write_request_ready) begin
+        store_write = 1'b1;
+        write_ip_valid_next = 1'b1;
+        wr_ptr_next = write_request_hash[CACHE_ADDR_WIDTH-1:0];
+    end
+
+    if (clear_cache) begin
+        // start a sweep through the table, from entry 0
+        clear_cache_next = 1'b1;
+        wr_ptr_next = {CACHE_ADDR_WIDTH{1'b0}};
+    end else if (clear_cache_reg) begin
+        wr_ptr_next = wr_ptr_reg + 1;
+        clear_cache_next = wr_ptr_next != 0;
+        mem_write = 1'b1;
+    end
+end
+
+always @(posedge clk) begin
+    query_ip_valid_reg <= query_ip_valid_next;
+    query_request_ready_reg <= query_request_ready_next;
+    query_response_valid_reg <= query_response_valid_next;
+    write_ip_valid_reg <= write_ip_valid_next;
+    write_request_ready_reg <= write_request_ready_next;
+    clear_cache_reg <= clear_cache_next;
+    wr_ptr_reg <= wr_ptr_next;
+
+    query_response_error_reg <= query_response_error_next;
+
+    if (store_query) begin
+        query_ip_reg <= query_request_ip;
+    end
+
+    if (store_write) begin
+        write_ip_reg <= write_request_ip;
+        write_mac_reg <= write_request_mac;
+    end
+
+    rd_ptr_reg <= rd_ptr_next;
+
+    query_response_mac_reg <= mac_addr_mem[rd_ptr_reg];
+
+    if (mem_write) begin
+        valid_mem[wr_ptr_reg] <= !clear_cache_reg;
+        ip_addr_mem[wr_ptr_reg] <= write_ip_reg;
+        mac_addr_mem[wr_ptr_reg] <= write_mac_reg;
+    end
+
+    // after a reset the table is swept clean before it answers
+    if (rst) begin
+        query_ip_valid_reg <= 1'b0;
+        query_request_ready_reg <= 1'b0;
+        query_response_valid_reg <= 1'b0;
+        write_ip_valid_reg <= 1'b0;
+        write_request_ready_reg <= 1'b0;
+        clear_cache_reg <= 1'b1;
+        wr_ptr_reg <= {CACHE_ADDR_WIDTH{1'b0}};
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The clear sweep marks every entry valid instead of clearing it
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arp_cache #(
+    parameter CACHE_ADDR_WIDTH = 9
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    // look up an IPv4 address
+    input  wire        query_request_valid,
+    output wire        query_request_ready,
+    input  wire [31:0] query_request_ip,
+    output wire        query_response_valid,
+    input  wire        query_response_ready,
+    output wire        query_response_error,
+    output wire [47:0] query_response_mac,
+
+    // learn an address pair
+    input  wire        write_request_valid,
+    output wire        write_request_ready,
+    input  wire [31:0] write_request_ip,
+    input  wire [47:0] write_request_mac,
+
+    // forget everything
+    input  wire        clear_cache
+);
+
+reg mem_write = 1'b0;
+reg store_query = 1'b0;
+reg store_write = 1'b0;
+
+reg query_ip_valid_reg = 1'b0, query_ip_valid_next;
+reg [31:0] query_ip_reg = 32'd0;
+reg write_ip_valid_reg = 1'b0, write_ip_valid_next;
+reg [31:0] write_ip_reg = 32'd0;
+reg [47:0] write_mac_reg = 48'd0;
+reg clear_cache_reg = 1'b0, clear_cache_next;
+
+reg [CACHE_ADDR_WIDTH-1:0] wr_ptr_reg = {CACHE_ADDR_WIDTH{1'b0}}, wr_ptr_next;
+reg [CACHE_ADDR_WIDTH-1:0] rd_ptr_reg = {CACHE_ADDR_WIDTH{1'b0}}, rd_ptr_next;
+
+// the table: one entry per hash value
+reg        valid_mem [(2**CACHE_ADDR_WIDTH)-1:0];
+reg [31:0] ip_addr_mem [(2**CACHE_ADDR_WIDTH)-1:0];
+reg [47:0] mac_addr_mem [(2**CACHE_ADDR_WIDTH)-1:0];
+
+reg query_request_ready_reg = 1'b0, query_request_ready_next;
+
+reg query_response_valid_reg = 1'b0, query_response_valid_next;
+reg query_response_error_reg = 1'b0, query_response_error_next;
+reg [47:0] query_response_mac_reg = 48'd0;
+
+reg write_request_ready_reg = 1'b0, write_request_ready_next;
+
+wire [31:0] query_request_hash;
+wire [31:0] write_request_hash;
+
+assign query_request_ready = query_request_ready_reg;
+
+assign query_response_valid = query_response_valid_reg;
+assign query_response_error = query_response_error_reg;
+assign query_response_mac = query_response_mac_reg;
+
+assign write_request_ready = write_request_ready_reg;
+
+// the index of an address is the low bits of its CRC-32
+lfsr #(
+    .LFSR_WIDTH(32),
+    .LFSR_POLY(32'h4c11db7),
+    .LFSR_CONFIG("GALOIS"),
+    .LFSR_FEED_FORWARD(0),
+    .REVERSE(1),
+    .DATA_WIDTH(32),
+    .STYLE("AUTO")
+)
+rd_hash (
+    .data_in(query_request_ip),
+    .state_in(32'hffffffff),
+    .data_out(),
+    .state_out(query_request_hash)
+);
+
+lfsr #(
+    .LFSR_WIDTH(32),
+    .LFSR_POLY(32'h4c11db7),
+    .LFSR_CONFIG("GALOIS"),
+    .LFSR_FEED_FORWARD(0),
+    .REVERSE(1),
+    .DATA_WIDTH(32),
+    .STYLE("AUTO")
+)
+wr_hash (
+    .data_in(write_request_ip),
+    .state_in(32'hffffffff),
+    .data_out(),
+    .state_out(write_request_hash)
+);
+
+integer i;
+
+initial begin
+    for (i = 0; i < 2**CACHE_ADDR_WIDTH; i = i + 1) begin
+        valid_mem[i] = 1'b0;
+        ip_addr_mem[i] = 32'd0;
+        mac_addr_mem[i] = 48'd0;
+    end
+end
+
+always @* begin
+    mem_write = 1'b0;
+    store_query = 1'b0;
+    store_write = 1'b0;
+
+    wr_ptr_next = wr_ptr_reg;
+    rd_ptr_next = rd_ptr_reg;
+
+    clear_cache_next = clear_cache_reg | clear_cache;
+
+    query_ip_valid_next = query_ip_valid_reg;
+
+    query_request_ready_next = (~query_ip_valid_reg || ~query_request_valid || query_response_ready) && !clear_cache_next;
+
+    query_response_valid_next = query_response_valid_reg & ~query_response_ready;
+    query_response_error_next = query_response_error_reg;
+
+    if (query_ip_valid_reg && (~query_request_valid || query_response_ready)) begin
+        // the entry at rd_ptr_reg has been read: does it hold this address?
+        query_response_valid_next = 1'b1;
+        query_ip_valid_next = 1'b0;
+        if (valid_mem[rd_ptr_reg] && ip_addr_mem[rd_ptr_reg] == query_ip_reg) begin
+            query_response_error_next = 1'b0;
+        end else begin
+            query_response_error_next = 1'b1;
+        end
+    end
+
+    if (query_request_valid && query_request_ready && (~query_ip_valid_reg || ~query_request_valid || query_response_ready)) begin
+        // a new query: remember the address and read its entry
+        store_query = 1'b1;
+        query_ip_valid_next = 1'b1;
+        rd_ptr_next = query_request_hash[CACHE_ADDR_WIDTH-1:0];
+    end
+
+    write_ip_valid_next = write_ip_valid_reg;
+
+    write_request_ready_next = !clear_cache_next;
+
+    if (write_ip_valid_reg) begin
+        // write the pair taken last cycle into its entry
+        write_ip_valid_next = 1'b0;
+        mem_write = 1'b1;
+    end
+
+    if (write_request_valid && write_request_ready) begin
+        store_write = 1'b1;
+        write_ip_valid_next = 1'b1;
+        wr_ptr_next = write_request_hash[CACHE_ADDR_WIDTH-1:0];
+    end
+
+    if (clear_cache) begin
+        // start a sweep through the table, from entry 0
+        clear_cache_next = 1'b1;
+        wr_ptr_next = {CACHE_ADDR_WIDTH{1'b0}};
+    end else if (clear_cache_reg) begin
+        wr_ptr_next = wr_ptr_reg + 1;
+        clear_cache_next = wr_ptr_next != 0;
+        mem_write = 1'b1;
+    end
+end
+
+always @(posedge clk) begin
+    query_ip_valid_reg <= query_ip_valid_next;
+    query_request_ready_reg <= query_request_ready_next;
+    query_response_valid_reg <= query_response_valid_next;
+    write_ip_valid_reg <= write_ip_valid_next;
+    write_request_ready_reg <= write_request_ready_next;
+    clear_cache_reg <= clear_cache_next;
+    wr_ptr_reg <= wr_ptr_next;
+
+    query_response_error_reg <= query_response_error_next;
+
+    if (store_query) begin
+        query_ip_reg <= query_request_ip;
+    end
+
+    if (store_write) begin
+        write_ip_reg <= write_request_ip;
+        write_mac_reg <= write_request_mac;
+    end
+
+    rd_ptr_reg <= rd_ptr_next;
+
+    query_response_mac_reg <= mac_addr_mem[rd_ptr_reg];
+
+    if (mem_write) begin
+        valid_mem[wr_ptr_reg] <= 1'b1;
+        ip_addr_mem[wr_ptr_reg] <= write_ip_reg;
+        mac_addr_mem[wr_ptr_reg] <= write_mac_reg;
+    end
+
+    // after a reset the table is swept clean before it answers
+    if (rst) begin
+        query_ip_valid_reg <= 1'b0;
+        query_request_ready_reg <= 1'b0;
+        query_response_valid_reg <= 1'b0;
+        write_ip_valid_reg <= 1'b0;
+        write_request_ready_reg <= 1'b0;
+        clear_cache_reg <= 1'b1;
+        wr_ptr_reg <= {CACHE_ADDR_WIDTH{1'b0}};
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant A response that is not taken at once is lost
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arp_cache #(
+    parameter CACHE_ADDR_WIDTH = 9
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    // look up an IPv4 address
+    input  wire        query_request_valid,
+    output wire        query_request_ready,
+    input  wire [31:0] query_request_ip,
+    output wire        query_response_valid,
+    input  wire        query_response_ready,
+    output wire        query_response_error,
+    output wire [47:0] query_response_mac,
+
+    // learn an address pair
+    input  wire        write_request_valid,
+    output wire        write_request_ready,
+    input  wire [31:0] write_request_ip,
+    input  wire [47:0] write_request_mac,
+
+    // forget everything
+    input  wire        clear_cache
+);
+
+reg mem_write = 1'b0;
+reg store_query = 1'b0;
+reg store_write = 1'b0;
+
+reg query_ip_valid_reg = 1'b0, query_ip_valid_next;
+reg [31:0] query_ip_reg = 32'd0;
+reg write_ip_valid_reg = 1'b0, write_ip_valid_next;
+reg [31:0] write_ip_reg = 32'd0;
+reg [47:0] write_mac_reg = 48'd0;
+reg clear_cache_reg = 1'b0, clear_cache_next;
+
+reg [CACHE_ADDR_WIDTH-1:0] wr_ptr_reg = {CACHE_ADDR_WIDTH{1'b0}}, wr_ptr_next;
+reg [CACHE_ADDR_WIDTH-1:0] rd_ptr_reg = {CACHE_ADDR_WIDTH{1'b0}}, rd_ptr_next;
+
+// the table: one entry per hash value
+reg        valid_mem [(2**CACHE_ADDR_WIDTH)-1:0];
+reg [31:0] ip_addr_mem [(2**CACHE_ADDR_WIDTH)-1:0];
+reg [47:0] mac_addr_mem [(2**CACHE_ADDR_WIDTH)-1:0];
+
+reg query_request_ready_reg = 1'b0, query_request_ready_next;
+
+reg query_response_valid_reg = 1'b0, query_response_valid_next;
+reg query_response_error_reg = 1'b0, query_response_error_next;
+reg [47:0] query_response_mac_reg = 48'd0;
+
+reg write_request_ready_reg = 1'b0, write_request_ready_next;
+
+wire [31:0] query_request_hash;
+wire [31:0] write_request_hash;
+
+assign query_request_ready = query_request_ready_reg;
+
+assign query_response_valid = query_response_valid_reg;
+assign query_response_error = query_response_error_reg;
+assign query_response_mac = query_response_mac_reg;
+
+assign write_request_ready = write_request_ready_reg;
+
+// the index of an address is the low bits of its CRC-32
+lfsr #(
+    .LFSR_WIDTH(32),
+    .LFSR_POLY(32'h4c11db7),
+    .LFSR_CONFIG("GALOIS"),
+    .LFSR_FEED_FORWARD(0),
+    .REVERSE(1),
+    .DATA_WIDTH(32),
+    .STYLE("AUTO")
+)
+rd_hash (
+    .data_in(query_request_ip),
+    .state_in(32'hffffffff),
+    .data_out(),
+    .state_out(query_request_hash)
+);
+
+lfsr #(
+    .LFSR_WIDTH(32),
+    .LFSR_POLY(32'h4c11db7),
+    .LFSR_CONFIG("GALOIS"),
+    .LFSR_FEED_FORWARD(0),
+    .REVERSE(1),
+    .DATA_WIDTH(32),
+    .STYLE("AUTO")
+)
+wr_hash (
+    .data_in(write_request_ip),
+    .state_in(32'hffffffff),
+    .data_out(),
+    .state_out(write_request_hash)
+);
+
+integer i;
+
+initial begin
+    for (i = 0; i < 2**CACHE_ADDR_WIDTH; i = i + 1) begin
+        valid_mem[i] = 1'b0;
+        ip_addr_mem[i] = 32'd0;
+        mac_addr_mem[i] = 48'd0;
+    end
+end
+
+always @* begin
+    mem_write = 1'b0;
+    store_query = 1'b0;
+    store_write = 1'b0;
+
+    wr_ptr_next = wr_ptr_reg;
+    rd_ptr_next = rd_ptr_reg;
+
+    clear_cache_next = clear_cache_reg | clear_cache;
+
+    query_ip_valid_next = query_ip_valid_reg;
+
+    query_request_ready_next = (~query_ip_valid_reg || ~query_request_valid || query_response_ready) && !clear_cache_next;
+
+    query_response_valid_next = 1'b0;
+    query_response_error_next = query_response_error_reg;
+
+    if (query_ip_valid_reg && (~query_request_valid || query_response_ready)) begin
+        // the entry at rd_ptr_reg has been read: does it hold this address?
+        query_response_valid_next = 1'b1;
+        query_ip_valid_next = 1'b0;
+        if (valid_mem[rd_ptr_reg] && ip_addr_mem[rd_ptr_reg] == query_ip_reg) begin
+            query_response_error_next = 1'b0;
+        end else begin
+            query_response_error_next = 1'b1;
+        end
+    end
+
+    if (query_request_valid && query_request_ready && (~query_ip_valid_reg || ~query_request_valid || query_response_ready)) begin
+        // a new query: remember the address and read its entry
+        store_query = 1'b1;
+        query_ip_valid_next = 1'b1;
+        rd_ptr_next = query_request_hash[CACHE_ADDR_WIDTH-1:0];
+    end
+
+    write_ip_valid_next = write_ip_valid_reg;
+
+    write_request_ready_next = !clear_cache_next;
+
+    if (write_ip_valid_reg) begin
+        // write the pair taken last cycle into its entry
+        write_ip_valid_next = 1'b0;
+        mem_write = 1'b1;
+    end
+
+    if (write_request_valid && write_request_ready) begin
+        store_write = 1'b1;
+        write_ip_valid_next = 1'b1;
+        wr_ptr_next = write_request_hash[CACHE_ADDR_WIDTH-1:0];
+    end
+
+    if (clear_cache) begin
+        // start a sweep through the table, from entry 0
+        clear_cache_next = 1'b1;
+        wr_ptr_next = {CACHE_ADDR_WIDTH{1'b0}};
+    end else if (clear_cache_reg) begin
+        wr_ptr_next = wr_ptr_reg + 1;
+        clear_cache_next = wr_ptr_next != 0;
+        mem_write = 1'b1;
+    end
+end
+
+always @(posedge clk) begin
+    query_ip_valid_reg <= query_ip_valid_next;
+    query_request_ready_reg <= query_request_ready_next;
+    query_response_valid_reg <= query_response_valid_next;
+    write_ip_valid_reg <= write_ip_valid_next;
+    write_request_ready_reg <= write_request_ready_next;
+    clear_cache_reg <= clear_cache_next;
+    wr_ptr_reg <= wr_ptr_next;
+
+    query_response_error_reg <= query_response_error_next;
+
+    if (store_query) begin
+        query_ip_reg <= query_request_ip;
+    end
+
+    if (store_write) begin
+        write_ip_reg <= write_request_ip;
+        write_mac_reg <= write_request_mac;
+    end
+
+    rd_ptr_reg <= rd_ptr_next;
+
+    query_response_mac_reg <= mac_addr_mem[rd_ptr_reg];
+
+    if (mem_write) begin
+        valid_mem[wr_ptr_reg] <= !clear_cache_reg;
+        ip_addr_mem[wr_ptr_reg] <= write_ip_reg;
+        mac_addr_mem[wr_ptr_reg] <= write_mac_reg;
+    end
+
+    // after a reset the table is swept clean before it answers
+    if (rst) begin
+        query_ip_valid_reg <= 1'b0;
+        query_request_ready_reg <= 1'b0;
+        query_response_valid_reg <= 1'b0;
+        write_ip_valid_reg <= 1'b0;
+        write_request_ready_reg <= 1'b0;
+        clear_cache_reg <= 1'b1;
+        wr_ptr_reg <= {CACHE_ADDR_WIDTH{1'b0}};
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+Four default lines, then two `if`s: the answer first, then the new query, each with the condition `(~query_request_valid || query_response_ready)`.
+
+@@ hint
+The answer compares the entry with the address that was asked for: `valid_mem[rd_ptr_reg] && ip_addr_mem[rd_ptr_reg] == query_ip_reg`. The new query stores the address and sets `rd_ptr_next` from `query_request_hash`.
+
+For the testbench: 192.168.1.100 and 192.168.1.10 share entry 1 of a 16-entry table; a miss on the second after writing the first is the test of the address check.
+
+@@ hint
+```verilog
+if (query_request_valid && query_request_ready && (~query_ip_valid_reg || ~query_request_valid || query_response_ready)) begin
+    store_query = 1'b1;
+    query_ip_valid_next = 1'b1;
+    rd_ptr_next = query_request_hash[CACHE_ADDR_WIDTH-1:0];
+end
+```

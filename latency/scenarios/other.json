@@ -1,0 +1,32 @@
+{
+ "name": "other",
+ "order": 6,
+ "title": "Other traffic",
+ "about": "64-byte echo datagrams at 50 percent load with other frames between them, one after half of the datagrams: ARP requests for the core's address, datagrams to a closed port, datagrams to port 1234 for another MAC address, and datagrams with a bad FCS. Only the echo datagrams are timed; the others are counted.",
+ "pattern": "other",
+ "sizes": [
+  [
+   64,
+   1
+  ]
+ ],
+ "load": 0.5,
+ "other_share": 0.5,
+ "others": [
+  "arp",
+  "closed",
+  "othermac",
+  "badfcs"
+ ],
+ "clock": {
+  "rx_ppm": -5,
+  "rx_phase_ns": 1.37
+ },
+ "seed": 1,
+ "quick": 3000,
+ "full": 10000,
+ "why": {
+  "baseline": "The frames between the echo datagrams cost the timed ones nothing here: 1850.0 to 1858.0 ns. The core answers the ARP requests (1258 replies) and, unlike the stage 11 core, echoes the datagrams sent to another MAC address (1270 frames out), since the stack checks no destination address; it drops the datagrams to a closed port and those with a bad FCS. At 50 percent load those replies leave in the gaps.",
+  "fast": "The only scenario where the stage 11 core waits: 506.0 ns at least, 1178.0 ns at most. Its slow path answers the ARP requests (1258 replies), and an echo that comes while such a reply is going out waits for it in the arbiter and the transmitter (one 64-byte frame and its gap, about 670 ns at most). It answers a datagram with a bad FCS too, since its reply is under way before the FCS comes, and marks that echo as an error (1239 marked); it does not echo datagrams for another MAC address."
+ }
+}

@@ -1,0 +1,1362 @@
+@@ meta
+title: UDP echo: turning a datagram around
+top: udp_echo
+clock: clk
+uses: 07-memories, 06-sync-fifo, 07-axis-fifo
+time_limit: 5ms
+source: the echo of verilog-ethernet's example designs (example/KC705/fpga_rgmii/rtl/fpga_core.v and the others), inline there with the same register names and an axis_fifo of 8192 bytes; here a module of its own.
+
+@@ lesson
+## A program on top of the stack
+
+`udp_complete` hands every datagram it receives up on its `m_udp_*` ports, and sends whatever arrives on its `s_udp_*` ports. Something has to sit on top of it. The course's board runs the simplest program there is: an **echo**, which sends each datagram straight back to whoever sent it. It is the program of verilog-ethernet's example designs, and it suits stage 11: when a reply's latency is measured, nothing but the stack stands between request and answer.
+
+The rule fits in one sentence: a datagram to port 1234 goes back from port 1234 to the port it came from, with the same payload, and a datagram to any other port gets nothing.
+
+## The reply's header
+
+Everything the reply needs is in the request's header, so the reply's fields are wires:
+
+```verilog
+assign m_udp_ip_source_ip = local_ip;
+assign m_udp_ip_dest_ip = s_udp_ip_source_ip;
+assign m_udp_source_port = s_udp_dest_port;
+assign m_udp_dest_port = s_udp_source_port;
+assign m_udp_length = s_udp_length;
+assign m_udp_checksum = 16'd0;
+```
+
+The two ports change places, the sender becomes the destination, and the source is the board's own address. The checksum is 0 because `udp_checksum_gen` works it out over the reply ([[05-udp-checksum-gen]]); the time to live is 64 and the DSCP and ECN fields 0, as in the real file. There is no MAC address here: `ip` asks `arp` for the PC's.
+
+## Two decisions, one rule
+
+The header decides while it is up. Its destination port either matches or it does not:
+
+```verilog
+wire match_cond = s_udp_dest_port == PORT;
+wire no_match = !match_cond;
+
+assign m_udp_hdr_valid = s_udp_hdr_valid && match_cond;
+assign s_udp_hdr_ready = (m_udp_hdr_ready && match_cond) || no_match;
+```
+
+For a match the request's header and the reply's change hands in the same cycle: the valid goes straight up, and the request is taken when `udp_complete` takes the reply. For any other port the header is taken at once, and nothing goes up.
+
+The payload needs the same decision, but it comes after the header, and by the time its last bytes pass, the header on offer may already be the next datagram's. This is the problem of the classifiers in [[03-ethertype-demux]] and [[07-udp-complete]], and the cure is theirs: the payload's first byte loads the choice into two registers, which hold it until the payload's last byte has been taken.
+
+```verilog
+if (s_udp_payload_axis_tvalid) begin
+    if ((!match_cond_reg && !no_match_reg) ||
+        (s_udp_payload_axis_tready && s_udp_payload_axis_tlast)) begin
+        match_cond_next = match_cond;
+        no_match_next = no_match;
+    end
+end else begin
+    match_cond_next = 1'b0;
+    no_match_next = 1'b0;
+end
+```
+
+The payload's ready and the FIFO's valid use the registers, never the live decision:
+
+```verilog
+assign s_udp_payload_axis_tready = (fifo_tready && match_cond_reg) || no_match_reg;
+// and on the FIFO: .s_axis_tvalid(s_udp_payload_axis_tvalid && match_cond_reg)
+```
+
+Here is the running datagram, `hey` to port 1234, going through, with the FIFO's output always ready:
+
+```wave
+clk              ppppppppppp
+s_udp_hdr_valid  10.........
+s_udp_hdr_ready  1..........
+s_..._tvalid     01...0.....
+match_cond_reg   0.1...0....
+s_..._tready     0.1...0....
+byte_taken       xx===xxxxxx  68 65 79
+m_..._tdata      xxxx===xxxx  68 65 79
+```
+
+In cycle 0 the header is up and taken at once, and the reply's header goes up in the same cycle. In cycle 1 the first byte, `68`, is offered, but neither register holds a choice yet, so the ready is low: the first byte of every payload waits one cycle while the choice is loaded. From cycle 2 `match_cond_reg` is high and the three bytes are taken, one per cycle; with the last one, in cycle 4, the choice is loaded again from the same header. In cycle 5 no byte is offered, and both registers clear. The FIFO hands each byte on two cycles after it was taken.
+
+## Where it stops working
+
+Why not use the live decision for the payload too?
+
+```verilog
+assign s_udp_payload_axis_tready = (fifo_tready && match_cond) || no_match;
+```
+
+Mostly it works: while a payload passes, the header on offer is its own. It fails when the FIFO is full and the last bytes of a payload wait, because `udp_ip_rx` reads the next datagram's header while its last one or two bytes still sit in its output registers ([[02-udp-ip-rx]]). If that datagram is to another port, `no_match` goes high and the waiting bytes are taken and dropped: the reply loses its end, and its `tlast` with it.
+
+## Why a FIFO
+
+The reply must wait whenever the transmit side is busy, sending the last reply or waiting for an ARP answer, and the receive side should not wait with it. The FIFO holds the payloads in between: 8192 bytes in the real file (`FIFO_DEPTH` here), five datagrams of the largest size. It is your `axis_fifo` from [[07-axis-fifo]], already in the starter.
+
+> **In the real code:** `example/KC705/fpga_rgmii/rtl/fpga_core.v` has these lines inline, with the same register names. Its header ready is `(tx_eth_hdr_ready && match_cond) || no_match`: the ready of the Ethernet header at the bottom of the stack instead of the reply's own. The two differ while the checksum generator is busy with an earlier payload: the request is taken although its reply is not, that reply's header is lost, and its payload later leaves under the next reply's header. `tests/interop/stack/core_echo.py --frames 100` sends both cores an ARP request and 100 datagrams back to back: the real one sends 81 echoes of the 84 due, the fourth to the wrong port; with the reply's own ready (`--his-fix 1`) it sends exactly what this core sends.
+
+## Testing it
+
+The testbench plays `udp_complete` on both sides: it offers a header until it is taken, then the payload, byte by byte, and checks the replies against what it sent. Two of the planted bugs only show under pressure. The ports are only seen to change places when the datagram comes from a port other than 1234. The kept choice only matters when the FIFO is full and the next header is up, so build the echo with a FIFO of 4 bytes, hold the output's ready low, and offer the next header while the payload is still stuck:
+
+```verilog
+m_r = 1'b0;                      // the FIFO fills after five bytes
+send_hdr(16'd1234, 16'd1234, 16'd10);
+fork
+    send_pl(8'hA0, 10);          // ten bytes, the last ones stuck
+    begin
+        repeat (12) @(negedge clk);
+        s_dp = 16'd80;           // the next header, to another port
+        s_hv = 1'b1;
+        repeat (20) @(negedge clk);
+        m_r = 1'b1;              // let it all out
+    end
+join
+```
+
+**The plan for your testbench.** First a datagram from port 50000 to port 1234 with three bytes: one reply header, from port 1234 to port 50000, to the sender's address, and the same three bytes with `tlast` on the third. Then a datagram to port 80 followed by one to port 1234: exactly one more reply header, and the second datagram's bytes come back, so the one to port 80 neither went up nor held anything up. Last, the stuck payload above, with the echo built for a FIFO of 4 bytes: after the release, all ten bytes come back, in order, with `tlast` on the tenth, and the four bytes that follow for port 80 do not.
+
+## Summary
+
+- The echo sends every datagram to port 1234 back to its sender, ports swapped; `udp_complete` fills in the checksum and finds the MAC address.
+- The header is decided while it is up; the payload keeps the choice made at its first byte, as in the classifiers of [[03-ethertype-demux]] and [[07-udp-complete]].
+- A FIFO holds the payloads while replies wait to be sent.
+
+:::quiz
+A datagram to port 80 arrives while three replies are waiting in the FIFO for the transmit side. What happens to it?
+:::answer
+Its header is taken at once (`no_match`), and its payload is taken byte by byte and thrown away (`no_match_reg`), whatever the FIFO is doing. Nothing of it reaches the FIFO, and the replies keep their order.
+:::
+
+@@ task
+Finish `udp_echo`. The starter has the ports, the two registers that keep the payload's choice, and the payload FIFO: your `axis_fifo` of [[07-axis-fifo]], whose input valid already uses `match_cond_reg`. Write the decision, the reply's header, the payload's ready and the two blocks that keep the choice.
+
+## The design
+
+Module `udp_echo`:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `PORT` | 1234 | the UDP port that is echoed |
+| `FIFO_DEPTH` | 8192 | bytes the payload FIFO holds |
+
+| Port | Direction | Meaning |
+|---|---|---|
+| `clk`, `rst` | in | clock, synchronous reset |
+| `local_ip` | in | the board's IPv4 address |
+| `s_udp_hdr_valid`, `s_udp_hdr_ready` | in, out | a datagram's header from `udp_complete` |
+| `s_udp_ip_source_ip`, `s_udp_source_port`, `s_udp_dest_port`, `s_udp_length` | in | its fields |
+| `s_udp_payload_axis_*` | in (`tready` out) | its payload |
+| `m_udp_hdr_valid`, `m_udp_hdr_ready` | out, in | the reply's header to `udp_complete` |
+| `m_udp_ip_dscp`, `m_udp_ip_ecn`, `m_udp_ip_ttl`, `m_udp_ip_source_ip`, `m_udp_ip_dest_ip`, `m_udp_source_port`, `m_udp_dest_port`, `m_udp_length`, `m_udp_checksum` | out | its fields |
+| `m_udp_payload_axis_*` | out (`tready` in) | the reply's payload, from the FIFO |
+
+1. `match_cond` is high when `s_udp_dest_port == PORT`; `no_match` is its opposite.
+2. `m_udp_hdr_valid = s_udp_hdr_valid && match_cond`; `s_udp_hdr_ready = (m_udp_hdr_ready && match_cond) || no_match`.
+3. The reply's fields: DSCP 0, ECN 0, TTL 64, source address `local_ip`, destination address the request's source address, source port the request's destination port, destination port the request's source port, the request's length, checksum 0.
+4. `match_cond_reg` and `no_match_reg` take `match_cond` and `no_match` when a payload byte is valid and either neither is set or the byte being taken is a payload's last; both clear when no payload byte is valid, and on reset. Write them as `_next` values in one `always @*` with defaults and one clocked block with the reset at the end.
+5. `s_udp_payload_axis_tready = (fifo_tready && match_cond_reg) || no_match_reg`.
+
+Why this module: it is the program the board runs, and the one whose replies stage 11 measures.
+
+## The testbench
+
+Module `tb`. Play `udp_complete` on both sides. The planted bugs are:
+
+- an echo that sends the reply to the port the datagram was sent to
+- an echo that never takes the payload of a datagram to another port
+- an echo whose payload follows the header that is up now instead of the kept choice
+- an echo that passes on the header of a datagram to any port
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// UDP echo: every datagram to PORT goes back to its sender; any other datagram is dropped
+module udp_echo #(
+    parameter PORT = 1234,
+    parameter FIFO_DEPTH = 8192
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    // our own address: the source of every reply
+    input  wire [31:0] local_ip,
+
+    // datagrams in, from udp_complete's m_udp_* outputs
+    input  wire        s_udp_hdr_valid,
+    output wire        s_udp_hdr_ready,
+    input  wire [31:0] s_udp_ip_source_ip,
+    input  wire [15:0] s_udp_source_port,
+    input  wire [15:0] s_udp_dest_port,
+    input  wire [15:0] s_udp_length,
+    input  wire [7:0]  s_udp_payload_axis_tdata,
+    input  wire        s_udp_payload_axis_tvalid,
+    output wire        s_udp_payload_axis_tready,
+    input  wire        s_udp_payload_axis_tlast,
+    input  wire        s_udp_payload_axis_tuser,
+
+    // replies out, to udp_complete's s_udp_* inputs
+    output wire        m_udp_hdr_valid,
+    input  wire        m_udp_hdr_ready,
+    output wire [5:0]  m_udp_ip_dscp,
+    output wire [1:0]  m_udp_ip_ecn,
+    output wire [7:0]  m_udp_ip_ttl,
+    output wire [31:0] m_udp_ip_source_ip,
+    output wire [31:0] m_udp_ip_dest_ip,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum,
+    output wire [7:0]  m_udp_payload_axis_tdata,
+    output wire        m_udp_payload_axis_tvalid,
+    input  wire        m_udp_payload_axis_tready,
+    output wire        m_udp_payload_axis_tlast,
+    output wire        m_udp_payload_axis_tuser
+);
+
+// the payload keeps the choice made at its first byte until its last byte has gone
+reg match_cond_reg = 1'b0, match_cond_next;
+reg no_match_reg = 1'b0, no_match_next;
+
+wire fifo_tready;
+
+// Write here: match_cond and no_match from the header's destination port; the reply's header
+// (valid, ready and the ten fields); the payload's ready; and the two blocks that keep the
+// choice in match_cond_reg and no_match_reg.
+
+axis_fifo #(
+    .DEPTH(FIFO_DEPTH)
+)
+udp_payload_fifo (
+    .clk(clk),
+    .rst(rst),
+    .s_axis_tdata(s_udp_payload_axis_tdata),
+    .s_axis_tvalid(s_udp_payload_axis_tvalid && match_cond_reg),
+    .s_axis_tready(fifo_tready),
+    .s_axis_tlast(s_udp_payload_axis_tlast),
+    .s_axis_tuser(s_udp_payload_axis_tuser),
+    .m_axis_tdata(m_udp_payload_axis_tdata),
+    .m_axis_tvalid(m_udp_payload_axis_tvalid),
+    .m_axis_tready(m_udp_payload_axis_tready),
+    .m_axis_tlast(m_udp_payload_axis_tlast),
+    .m_axis_tuser(m_udp_payload_axis_tuser)
+);
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+/*
+ * UDP echo: every datagram to PORT goes back to where it came from, from the same port, with the
+ * same payload; datagrams to any other port are taken and dropped. The payload waits in a FIFO
+ * while udp_complete builds the reply's header. The logic of fpga_core.v in verilog-ethernet's
+ * examples (example/KC705/fpga_rgmii/rtl), as a module of its own.
+ */
+module udp_echo #(
+    parameter PORT = 1234,
+    parameter FIFO_DEPTH = 8192
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    // our own address: the source of every reply
+    input  wire [31:0] local_ip,
+
+    // datagrams in, from udp_complete's m_udp_* outputs
+    input  wire        s_udp_hdr_valid,
+    output wire        s_udp_hdr_ready,
+    input  wire [31:0] s_udp_ip_source_ip,
+    input  wire [15:0] s_udp_source_port,
+    input  wire [15:0] s_udp_dest_port,
+    input  wire [15:0] s_udp_length,
+    input  wire [7:0]  s_udp_payload_axis_tdata,
+    input  wire        s_udp_payload_axis_tvalid,
+    output wire        s_udp_payload_axis_tready,
+    input  wire        s_udp_payload_axis_tlast,
+    input  wire        s_udp_payload_axis_tuser,
+
+    // replies out, to udp_complete's s_udp_* inputs
+    output wire        m_udp_hdr_valid,
+    input  wire        m_udp_hdr_ready,
+    output wire [5:0]  m_udp_ip_dscp,
+    output wire [1:0]  m_udp_ip_ecn,
+    output wire [7:0]  m_udp_ip_ttl,
+    output wire [31:0] m_udp_ip_source_ip,
+    output wire [31:0] m_udp_ip_dest_ip,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum,
+    output wire [7:0]  m_udp_payload_axis_tdata,
+    output wire        m_udp_payload_axis_tvalid,
+    input  wire        m_udp_payload_axis_tready,
+    output wire        m_udp_payload_axis_tlast,
+    output wire        m_udp_payload_axis_tuser
+);
+
+// the header decides, while it is up
+wire match_cond = s_udp_dest_port == PORT;
+wire no_match = !match_cond;
+
+// the payload keeps the choice made at its first byte until its last byte has gone
+reg match_cond_reg = 1'b0, match_cond_next;
+reg no_match_reg = 1'b0, no_match_next;
+
+wire fifo_tready;
+
+// the reply: back to the sender, ports swapped, same length; udp_complete fills in the checksum
+assign m_udp_hdr_valid = s_udp_hdr_valid && match_cond;
+assign s_udp_hdr_ready = (m_udp_hdr_ready && match_cond) || no_match;
+assign m_udp_ip_dscp = 6'd0;
+assign m_udp_ip_ecn = 2'd0;
+assign m_udp_ip_ttl = 8'd64;
+assign m_udp_ip_source_ip = local_ip;
+assign m_udp_ip_dest_ip = s_udp_ip_source_ip;
+assign m_udp_source_port = s_udp_dest_port;
+assign m_udp_dest_port = s_udp_source_port;
+assign m_udp_length = s_udp_length;
+assign m_udp_checksum = 16'd0;
+
+// a matching payload goes into the FIFO; any other is taken and dropped
+assign s_udp_payload_axis_tready = (fifo_tready && match_cond_reg) || no_match_reg;
+
+always @* begin
+    match_cond_next = match_cond_reg;
+    no_match_next = no_match_reg;
+
+    if (s_udp_payload_axis_tvalid) begin
+        if ((!match_cond_reg && !no_match_reg) ||
+            (s_udp_payload_axis_tready && s_udp_payload_axis_tlast)) begin
+            match_cond_next = match_cond;
+            no_match_next = no_match;
+        end
+    end else begin
+        match_cond_next = 1'b0;
+        no_match_next = 1'b0;
+    end
+end
+
+always @(posedge clk) begin
+    match_cond_reg <= match_cond_next;
+    no_match_reg <= no_match_next;
+
+    if (rst) begin
+        match_cond_reg <= 1'b0;
+        no_match_reg <= 1'b0;
+    end
+end
+
+axis_fifo #(
+    .DEPTH(FIFO_DEPTH)
+)
+udp_payload_fifo (
+    .clk(clk),
+    .rst(rst),
+    .s_axis_tdata(s_udp_payload_axis_tdata),
+    .s_axis_tvalid(s_udp_payload_axis_tvalid && match_cond_reg),
+    .s_axis_tready(fifo_tready),
+    .s_axis_tlast(s_udp_payload_axis_tlast),
+    .s_axis_tuser(s_udp_payload_axis_tuser),
+    .m_axis_tdata(m_udp_payload_axis_tdata),
+    .m_axis_tvalid(m_udp_payload_axis_tvalid),
+    .m_axis_tready(m_udp_payload_axis_tready),
+    .m_axis_tlast(m_udp_payload_axis_tlast),
+    .m_axis_tuser(m_udp_payload_axis_tuser)
+);
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg clk = 1'b0;
+reg rst = 1'b1;
+always #4 clk = ~clk;
+
+// the stack's side of the echo: datagrams in, replies out
+reg         s_hv = 1'b0;
+wire        s_hr;
+reg  [31:0] s_sip = 32'd0;
+reg  [15:0] s_sp = 16'd0, s_dp = 16'd0, s_len = 16'd0;
+reg  [7:0]  s_d = 8'd0;
+reg         s_v = 1'b0, s_l = 1'b0;
+wire        s_r;
+wire        m_hv, m_v, m_l, m_u;
+reg         m_hr = 1'b1, m_r = 1'b1;
+wire [5:0]  m_dscp;
+wire [1:0]  m_ecn;
+wire [7:0]  m_ttl, m_d;
+wire [31:0] m_sip, m_dip;
+wire [15:0] m_sp, m_dp, m_len, m_cs;
+
+// a FIFO of 4 bytes, so that a held output fills it quickly
+udp_echo #(.PORT(1234), .FIFO_DEPTH(4)) dut (
+    .clk(clk), .rst(rst), .local_ip(32'hC0A80180),
+    .s_udp_hdr_valid(s_hv), .s_udp_hdr_ready(s_hr), .s_udp_ip_source_ip(s_sip),
+    .s_udp_source_port(s_sp), .s_udp_dest_port(s_dp), .s_udp_length(s_len),
+    .s_udp_payload_axis_tdata(s_d), .s_udp_payload_axis_tvalid(s_v), .s_udp_payload_axis_tready(s_r),
+    .s_udp_payload_axis_tlast(s_l), .s_udp_payload_axis_tuser(1'b0),
+    .m_udp_hdr_valid(m_hv), .m_udp_hdr_ready(m_hr), .m_udp_ip_dscp(m_dscp), .m_udp_ip_ecn(m_ecn),
+    .m_udp_ip_ttl(m_ttl), .m_udp_ip_source_ip(m_sip), .m_udp_ip_dest_ip(m_dip),
+    .m_udp_source_port(m_sp), .m_udp_dest_port(m_dp), .m_udp_length(m_len), .m_udp_checksum(m_cs),
+    .m_udp_payload_axis_tdata(m_d), .m_udp_payload_axis_tvalid(m_v), .m_udp_payload_axis_tready(m_r),
+    .m_udp_payload_axis_tlast(m_l), .m_udp_payload_axis_tuser(m_u)
+);
+
+integer errors = 0;
+integer stuck;
+// counts every error, and prints the first eight
+task check(input bad, input [8*64-1:0] what);
+    begin
+        if (bad) begin
+            if (errors < 8) $display("t=%0d ns: %0s", $time, what);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+// a header, held until the echo takes it
+task send_hdr(input [15:0] sp, input [15:0] dp, input [15:0] len);
+    begin
+        s_sip = 32'hC0A80164;
+        s_sp = sp;
+        s_dp = dp;
+        s_len = len + 16'd8;
+        s_hv = 1'b1;
+        stuck = 0;
+        @(posedge clk);
+        while (!s_hr && stuck < 1000) begin
+            stuck = stuck + 1;
+            @(posedge clk);
+        end
+        check(!s_hr, "a header was never taken");
+        @(negedge clk);
+        s_hv = 1'b0;
+    end
+endtask
+
+// a payload of len bytes: first, first + 1, ...
+task send_pl(input [7:0] first, input integer len);
+    integer k;
+    begin
+        for (k = 0; k < len; k = k + 1) begin
+            s_d = first + k;
+            s_l = (k == len - 1);
+            s_v = 1'b1;
+            stuck = 0;
+            @(posedge clk);
+            while (!s_r && stuck < 1000) begin
+                stuck = stuck + 1;
+                @(posedge clk);
+            end
+            check(!s_r, "a payload byte was never taken");
+            @(negedge clk);
+        end
+        s_v = 1'b0;
+        s_l = 1'b0;
+    end
+endtask
+
+// what comes out: the reply headers and the reply bytes, counted and kept
+integer n_hdr = 0, n_byte = 0;
+reg [15:0] hdr_sp [0:7];
+reg [15:0] hdr_dp [0:7];
+reg [7:0]  got [0:63];
+reg        got_last [0:63];
+always @(posedge clk) begin
+    if (m_hv && m_hr) begin
+        hdr_sp[n_hdr] = m_sp;
+        hdr_dp[n_hdr] = m_dp;
+        n_hdr = n_hdr + 1;
+    end
+    if (m_v && m_r) begin
+        got[n_byte] = m_d;
+        got_last[n_byte] = m_l;
+        n_byte = n_byte + 1;
+    end
+end
+
+integer i, waited;
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (3) @(negedge clk);
+    rst = 1'b0;
+    repeat (3) @(negedge clk);
+
+    // Story 1: a datagram from port 50000 to 1234 goes back from 1234 to 50000.
+    send_hdr(16'd50000, 16'd1234, 16'd3);
+    send_pl(8'h68, 3);
+    repeat (10) @(negedge clk);
+    check(n_hdr !== 1 || hdr_sp[0] !== 16'd1234 || hdr_dp[0] !== 16'd50000,
+          "the reply does not go from port 1234 to port 50000");
+    check(n_byte !== 3 || got[0] !== 8'h68 || got[2] !== 8'h6A || !got_last[2], "the reply's payload differs");
+
+    // Story 2: a datagram to port 80 gets no reply and does not hold up the next one.
+    send_hdr(16'd1234, 16'd80, 16'd5);
+    send_pl(8'h10, 5);
+    send_hdr(16'd1234, 16'd1234, 16'd2);
+    send_pl(8'h20, 2);
+    repeat (10) @(negedge clk);
+    check(n_hdr !== 2, "a reply header too many or too few after ports 80 and 1234");
+    check(n_byte !== 5 || got[3] !== 8'h20, "the datagram after the one to port 80 is not echoed");
+
+    // Story 3: the output holds off, the FIFO fills, and the next header (to port 80) is up while
+    // the last bytes of a 10-byte payload wait. They still belong to the first datagram.
+    m_r = 1'b0;
+    send_hdr(16'd1234, 16'd1234, 16'd10);
+    fork
+        send_pl(8'hA0, 10);
+        begin
+            repeat (12) @(negedge clk);
+            s_sp = 16'd1234;
+            s_dp = 16'd80;
+            s_len = 16'd12;
+            s_hv = 1'b1;
+            repeat (20) @(negedge clk);
+            m_r = 1'b1;
+        end
+    join
+    s_hv = 1'b0;
+    send_pl(8'hB0, 4);
+    waited = 0;
+    while (n_byte < 15 && waited < 200) begin
+        @(negedge clk);
+        waited = waited + 1;
+    end
+    check(n_byte !== 15, "the 10 bytes of the first datagram did not all come back");
+    if (n_byte == 15) begin
+        for (i = 0; i < 10; i = i + 1)
+            check(got[5 + i] !== 8'hA0 + i, "a byte of the 10-byte reply differs");
+        check(!got_last[14], "the 10-byte reply has no tlast on its last byte");
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The header's handshake goes straight through because the reply's header is the request's header with its fields moved around: nothing has to be stored, so nothing is. The payload is different: it arrives after the header, so the decision has to be kept, and it has to wait while the transmit side is busy, so it needs a FIFO.
+
+The model testbench has one story per planted bug. Story 1 sends from port 50000, which is the only way a reply to the wrong port shows. Story 2 puts a datagram to port 80 between two others: a header passed on shows as a reply header too many, and a payload never taken shows as a datagram after it that never comes back. Story 3 builds the echo with a FIFO of four bytes and holds the output, so that the next header is up while the payload's last bytes are stuck, the one moment the kept choice matters.
+
+> **For advanced readers:** the reference testbench runs two echoes side by side, one with `PORT` 1234 and the smallest FIFO, one with `PORT` 7 (the port of the echo service of RFC 862) and 8192 bytes, and sends 200 random datagrams to each, with gaps in the payload and a stack that is not always ready.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+// one udp_echo with its own stimulus, model and checks; the testbench runs two settings
+module check_echo #(
+    parameter PORT = 1234,
+    parameter DEPTH = 4,
+    parameter SEED = 1
+) (
+    input  wire clk,
+    input  wire rst,
+    output reg  done = 1'b0,
+    output reg  [31:0] errors = 0
+);
+
+reg         s_hv = 1'b0;
+wire        s_hr;
+reg  [31:0] s_sip = 32'd0;
+reg  [15:0] s_sp = 16'd0, s_dp = 16'd0, s_len = 16'd0;
+reg  [7:0]  s_d = 8'd0;
+reg         s_v = 1'b0, s_l = 1'b0, s_u = 1'b0;
+wire        s_r;
+wire        m_hv;
+reg         m_hr = 1'b1;
+wire [5:0]  m_dscp;
+wire [1:0]  m_ecn;
+wire [7:0]  m_ttl;
+wire [31:0] m_sip, m_dip;
+wire [15:0] m_sp, m_dp, m_len, m_cs;
+wire [7:0]  m_d;
+wire        m_v, m_l, m_u;
+reg         m_r = 1'b1;
+
+udp_echo #(.PORT(PORT), .FIFO_DEPTH(DEPTH)) dut (
+    .clk(clk), .rst(rst), .local_ip(32'hC0A80180),
+    .s_udp_hdr_valid(s_hv), .s_udp_hdr_ready(s_hr), .s_udp_ip_source_ip(s_sip),
+    .s_udp_source_port(s_sp), .s_udp_dest_port(s_dp), .s_udp_length(s_len),
+    .s_udp_payload_axis_tdata(s_d), .s_udp_payload_axis_tvalid(s_v), .s_udp_payload_axis_tready(s_r),
+    .s_udp_payload_axis_tlast(s_l), .s_udp_payload_axis_tuser(s_u),
+    .m_udp_hdr_valid(m_hv), .m_udp_hdr_ready(m_hr), .m_udp_ip_dscp(m_dscp), .m_udp_ip_ecn(m_ecn),
+    .m_udp_ip_ttl(m_ttl), .m_udp_ip_source_ip(m_sip), .m_udp_ip_dest_ip(m_dip),
+    .m_udp_source_port(m_sp), .m_udp_dest_port(m_dp), .m_udp_length(m_len), .m_udp_checksum(m_cs),
+    .m_udp_payload_axis_tdata(m_d), .m_udp_payload_axis_tvalid(m_v), .m_udp_payload_axis_tready(m_r),
+    .m_udp_payload_axis_tlast(m_l), .m_udp_payload_axis_tuser(m_u)
+);
+
+integer seed = SEED;
+integer shown = 0;
+task fail(input [8*72-1:0] what);
+    begin
+        errors = errors + 1;
+        if (shown < 6) begin
+            $display("t=%0d ns: PORT %0d DEPTH %0d: %0s", $time, PORT, DEPTH, what);
+            shown = shown + 1;
+        end
+    end
+endtask
+
+// the model: every datagram to PORT is one reply, its header and its bytes, in order
+reg [79:0] want_hdr [0:1023];          // dest ip, source port, dest port
+reg [15:0] want_len [0:1023];
+reg [7:0]  want_byte [0:65535];
+reg        want_last [0:65535];
+integer n_hdr = 0, n_byte = 0, got_hdr = 0, got_byte = 0;
+
+// a datagram's payload, made up before it is sent
+reg [7:0] pl [0:255];
+
+// the header, as udp_complete offers it: up until it is taken
+task send_hdr(input [31:0] sip, input [15:0] sp, input [15:0] dp, input integer len);
+    begin
+        if (dp == PORT) begin
+            want_hdr[n_hdr] = {sip, dp, sp};
+            want_len[n_hdr] = len + 8;
+            n_hdr = n_hdr + 1;
+        end
+        s_sip = sip;
+        s_sp = sp;
+        s_dp = dp;
+        s_len = len + 8;
+        s_hv = 1'b1;
+        @(posedge clk);
+        while (!s_hr) @(posedge clk);
+        @(negedge clk);
+        s_hv = 1'b0;
+    end
+endtask
+
+// the payload, byte by byte, with a gap now and then when gaps is set
+task send_pl(input integer len, input [15:0] dp, input gaps);
+    integer k;
+    begin
+        for (k = 0; k < len; k = k + 1) begin
+            if (dp == PORT) begin
+                want_byte[n_byte] = pl[k];
+                want_last[n_byte] = (k == len - 1);
+                n_byte = n_byte + 1;
+            end
+            if (gaps) begin
+                while ($random(seed) % 4 == 0) begin
+                    s_v = 1'b0;
+                    @(negedge clk);
+                end
+            end
+            s_d = pl[k];
+            s_l = (k == len - 1);
+            s_v = 1'b1;
+            @(posedge clk);
+            while (!s_r) @(posedge clk);
+            @(negedge clk);
+        end
+        s_v = 1'b0;
+        s_l = 1'b0;
+    end
+endtask
+
+task datagram(input [31:0] sip, input [15:0] sp, input [15:0] dp, input integer len, input gaps);
+    integer k;
+    begin
+        for (k = 0; k < len; k = k + 1) pl[k] = $random(seed);
+        send_hdr(sip, sp, dp, len);
+        send_pl(len, dp, gaps);
+    end
+endtask
+
+// the replies: each header against the model, each byte against the model
+always @(posedge clk) begin
+    if (!rst && m_hv && m_hr) begin
+        if (got_hdr >= n_hdr) fail("a reply header that no datagram to the port asked for");
+        else if ({m_dip, m_sp, m_dp} !== want_hdr[got_hdr] || m_len !== want_len[got_hdr] ||
+                 m_sip !== 32'hC0A80180 || m_ttl !== 8'd64 || m_cs !== 16'd0 || m_dscp !== 6'd0 || m_ecn !== 2'd0)
+            fail("a reply header with a wrong field");
+        got_hdr = got_hdr + 1;
+    end
+    if (!rst && m_v && m_r) begin
+        if (got_byte >= n_byte) fail("a reply byte that no datagram to the port sent");
+        else if (m_d !== want_byte[got_byte] || m_l !== want_last[got_byte])
+            fail("a reply byte or its tlast differs from the datagram's");
+        got_byte = got_byte + 1;
+    end
+end
+
+// the output's readiness: always, or random
+reg random_ready = 1'b0;
+always @(negedge clk) begin
+    if (random_ready) begin
+        m_r = ($random(seed) % 3) != 0;
+        m_hr = ($random(seed) % 4) != 0;
+    end
+end
+
+task drain;
+    integer w;
+    begin
+        w = 0;
+        while ((got_byte < n_byte || got_hdr < n_hdr) && w < 20000) begin
+            @(negedge clk);
+            w = w + 1;
+        end
+        if (got_byte < n_byte || got_hdr < n_hdr) fail("replies missing: the echo stopped");
+    end
+endtask
+
+integer i, len;
+reg [15:0] dp;
+
+initial begin
+    @(negedge rst);
+    repeat (3) @(negedge clk);
+    // the reply goes back to the sender's address and port
+    datagram(32'hC0A80164, 16'd50000, PORT, 3, 1'b0);
+    drain;
+    // a datagram to another port is taken and dropped, and the next one is echoed
+    datagram(32'hC0A80164, 16'd1234, 16'd80, 5, 1'b0);
+    datagram(32'h0A000005, 16'd7, PORT, 1, 1'b0);
+    drain;
+    // the reply header waits for the stack; the request header waits with it
+    m_hr = 1'b0;
+    fork
+        datagram(32'hC0A80164, 16'd40000, PORT, 4, 1'b0);
+        begin
+            repeat (30) @(negedge clk);
+            m_hr = 1'b1;
+        end
+    join
+    drain;
+    // the last bytes of a payload wait while the next datagram's header, to another port, is up:
+    // they still belong to the first one. The output holds off until the FIFO is full.
+    m_r = 1'b0;
+    for (i = 0; i < 10; i = i + 1) pl[i] = 8'hA0 + i;
+    send_hdr(32'hC0A80164, 16'd1111, PORT, 10);
+    fork
+        send_pl(10, PORT, 1'b0);
+        begin
+            repeat (DEPTH + 8) @(negedge clk);
+            s_sip = 32'hC0A80164;
+            s_sp = 16'd2222;
+            s_dp = 16'd80;
+            s_len = 16'd12;
+            s_hv = 1'b1;
+            repeat (20) @(negedge clk);
+            m_r = 1'b1;
+        end
+    join
+    @(posedge clk);
+    while (!s_hr) @(posedge clk);
+    @(negedge clk);
+    s_hv = 1'b0;
+    for (i = 0; i < 4; i = i + 1) pl[i] = 8'hB0 + i;
+    send_pl(4, 16'd80, 1'b0);
+    drain;
+    // random: ports, lengths, gaps, and a stack that is not always ready
+    random_ready = 1'b1;
+    for (i = 0; i < 200; i = i + 1) begin
+        len = 1 + ($random(seed) & 31);
+        dp = ($random(seed) & 1) ? PORT : (16'd1000 + ($random(seed) & 255));
+        datagram($random(seed), $random(seed), dp, len, 1'b1);
+    end
+    random_ready = 1'b0;
+    m_r = 1'b1;
+    m_hr = 1'b1;
+    drain;
+    if (got_hdr !== n_hdr || got_byte !== n_byte) fail("the number of replies differs from the model's");
+    done = 1'b1;
+end
+
+endmodule
+
+module tb;
+
+reg clk = 1'b0;
+reg rst = 1'b1;
+always #4 clk = ~clk;
+
+wire done_a, done_b;
+wire [31:0] err_a, err_b;
+integer w;
+
+// the course's setting with the smallest FIFO, and the real file's port 7 setting with its depth
+check_echo #(.PORT(1234), .DEPTH(4), .SEED(11)) dut_small (.clk(clk), .rst(rst), .done(done_a), .errors(err_a));
+check_echo #(.PORT(7), .DEPTH(8192), .SEED(22)) dut_large (.clk(clk), .rst(rst), .done(done_b), .errors(err_b));
+
+// the diagram keeps the directed part; the random part is checked in the text
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    #6000 $dumpoff;
+end
+
+initial begin
+    repeat (5) @(negedge clk);
+    rst = 1'b0;
+    w = 0;
+    while (!(done_a && done_b) && w < 200000) begin
+        @(negedge clk);
+        w = w + 1;
+    end
+    if (!(done_a && done_b))
+        $display("t=%0d ns: the testbench did not finish: the echo stopped taking datagrams", $time);
+    if (done_a && done_b && err_a == 0 && err_b == 0) $display("TEST PASSED");
+    else $display("TEST FAILED: %0d and %0d errors", err_a, err_b);
+    $finish;
+end
+
+endmodule
+
+@@ mutant The reply goes to the port the datagram was sent to, not the port it came from
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+/*
+ * UDP echo: every datagram to PORT goes back to where it came from, from the same port, with the
+ * same payload; datagrams to any other port are taken and dropped. The payload waits in a FIFO
+ * while udp_complete builds the reply's header. The logic of fpga_core.v in verilog-ethernet's
+ * examples (example/KC705/fpga_rgmii/rtl), as a module of its own.
+ */
+module udp_echo #(
+    parameter PORT = 1234,
+    parameter FIFO_DEPTH = 8192
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    // our own address: the source of every reply
+    input  wire [31:0] local_ip,
+
+    // datagrams in, from udp_complete's m_udp_* outputs
+    input  wire        s_udp_hdr_valid,
+    output wire        s_udp_hdr_ready,
+    input  wire [31:0] s_udp_ip_source_ip,
+    input  wire [15:0] s_udp_source_port,
+    input  wire [15:0] s_udp_dest_port,
+    input  wire [15:0] s_udp_length,
+    input  wire [7:0]  s_udp_payload_axis_tdata,
+    input  wire        s_udp_payload_axis_tvalid,
+    output wire        s_udp_payload_axis_tready,
+    input  wire        s_udp_payload_axis_tlast,
+    input  wire        s_udp_payload_axis_tuser,
+
+    // replies out, to udp_complete's s_udp_* inputs
+    output wire        m_udp_hdr_valid,
+    input  wire        m_udp_hdr_ready,
+    output wire [5:0]  m_udp_ip_dscp,
+    output wire [1:0]  m_udp_ip_ecn,
+    output wire [7:0]  m_udp_ip_ttl,
+    output wire [31:0] m_udp_ip_source_ip,
+    output wire [31:0] m_udp_ip_dest_ip,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum,
+    output wire [7:0]  m_udp_payload_axis_tdata,
+    output wire        m_udp_payload_axis_tvalid,
+    input  wire        m_udp_payload_axis_tready,
+    output wire        m_udp_payload_axis_tlast,
+    output wire        m_udp_payload_axis_tuser
+);
+
+// the header decides, while it is up
+wire match_cond = s_udp_dest_port == PORT;
+wire no_match = !match_cond;
+
+// the payload keeps the choice made at its first byte until its last byte has gone
+reg match_cond_reg = 1'b0, match_cond_next;
+reg no_match_reg = 1'b0, no_match_next;
+
+wire fifo_tready;
+
+// the reply: back to the sender, ports swapped, same length; udp_complete fills in the checksum
+assign m_udp_hdr_valid = s_udp_hdr_valid && match_cond;
+assign s_udp_hdr_ready = (m_udp_hdr_ready && match_cond) || no_match;
+assign m_udp_ip_dscp = 6'd0;
+assign m_udp_ip_ecn = 2'd0;
+assign m_udp_ip_ttl = 8'd64;
+assign m_udp_ip_source_ip = local_ip;
+assign m_udp_ip_dest_ip = s_udp_ip_source_ip;
+assign m_udp_source_port = s_udp_dest_port;
+assign m_udp_dest_port = s_udp_dest_port;
+assign m_udp_length = s_udp_length;
+assign m_udp_checksum = 16'd0;
+
+// a matching payload goes into the FIFO; any other is taken and dropped
+assign s_udp_payload_axis_tready = (fifo_tready && match_cond_reg) || no_match_reg;
+
+always @* begin
+    match_cond_next = match_cond_reg;
+    no_match_next = no_match_reg;
+
+    if (s_udp_payload_axis_tvalid) begin
+        if ((!match_cond_reg && !no_match_reg) ||
+            (s_udp_payload_axis_tready && s_udp_payload_axis_tlast)) begin
+            match_cond_next = match_cond;
+            no_match_next = no_match;
+        end
+    end else begin
+        match_cond_next = 1'b0;
+        no_match_next = 1'b0;
+    end
+end
+
+always @(posedge clk) begin
+    match_cond_reg <= match_cond_next;
+    no_match_reg <= no_match_next;
+
+    if (rst) begin
+        match_cond_reg <= 1'b0;
+        no_match_reg <= 1'b0;
+    end
+end
+
+axis_fifo #(
+    .DEPTH(FIFO_DEPTH)
+)
+udp_payload_fifo (
+    .clk(clk),
+    .rst(rst),
+    .s_axis_tdata(s_udp_payload_axis_tdata),
+    .s_axis_tvalid(s_udp_payload_axis_tvalid && match_cond_reg),
+    .s_axis_tready(fifo_tready),
+    .s_axis_tlast(s_udp_payload_axis_tlast),
+    .s_axis_tuser(s_udp_payload_axis_tuser),
+    .m_axis_tdata(m_udp_payload_axis_tdata),
+    .m_axis_tvalid(m_udp_payload_axis_tvalid),
+    .m_axis_tready(m_udp_payload_axis_tready),
+    .m_axis_tlast(m_udp_payload_axis_tlast),
+    .m_axis_tuser(m_udp_payload_axis_tuser)
+);
+
+endmodule
+
+`resetall
+
+@@ mutant The payload of a datagram to another port is never taken, so the echo stops
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+/*
+ * UDP echo: every datagram to PORT goes back to where it came from, from the same port, with the
+ * same payload; datagrams to any other port are taken and dropped. The payload waits in a FIFO
+ * while udp_complete builds the reply's header. The logic of fpga_core.v in verilog-ethernet's
+ * examples (example/KC705/fpga_rgmii/rtl), as a module of its own.
+ */
+module udp_echo #(
+    parameter PORT = 1234,
+    parameter FIFO_DEPTH = 8192
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    // our own address: the source of every reply
+    input  wire [31:0] local_ip,
+
+    // datagrams in, from udp_complete's m_udp_* outputs
+    input  wire        s_udp_hdr_valid,
+    output wire        s_udp_hdr_ready,
+    input  wire [31:0] s_udp_ip_source_ip,
+    input  wire [15:0] s_udp_source_port,
+    input  wire [15:0] s_udp_dest_port,
+    input  wire [15:0] s_udp_length,
+    input  wire [7:0]  s_udp_payload_axis_tdata,
+    input  wire        s_udp_payload_axis_tvalid,
+    output wire        s_udp_payload_axis_tready,
+    input  wire        s_udp_payload_axis_tlast,
+    input  wire        s_udp_payload_axis_tuser,
+
+    // replies out, to udp_complete's s_udp_* inputs
+    output wire        m_udp_hdr_valid,
+    input  wire        m_udp_hdr_ready,
+    output wire [5:0]  m_udp_ip_dscp,
+    output wire [1:0]  m_udp_ip_ecn,
+    output wire [7:0]  m_udp_ip_ttl,
+    output wire [31:0] m_udp_ip_source_ip,
+    output wire [31:0] m_udp_ip_dest_ip,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum,
+    output wire [7:0]  m_udp_payload_axis_tdata,
+    output wire        m_udp_payload_axis_tvalid,
+    input  wire        m_udp_payload_axis_tready,
+    output wire        m_udp_payload_axis_tlast,
+    output wire        m_udp_payload_axis_tuser
+);
+
+// the header decides, while it is up
+wire match_cond = s_udp_dest_port == PORT;
+wire no_match = !match_cond;
+
+// the payload keeps the choice made at its first byte until its last byte has gone
+reg match_cond_reg = 1'b0, match_cond_next;
+reg no_match_reg = 1'b0, no_match_next;
+
+wire fifo_tready;
+
+// the reply: back to the sender, ports swapped, same length; udp_complete fills in the checksum
+assign m_udp_hdr_valid = s_udp_hdr_valid && match_cond;
+assign s_udp_hdr_ready = (m_udp_hdr_ready && match_cond) || no_match;
+assign m_udp_ip_dscp = 6'd0;
+assign m_udp_ip_ecn = 2'd0;
+assign m_udp_ip_ttl = 8'd64;
+assign m_udp_ip_source_ip = local_ip;
+assign m_udp_ip_dest_ip = s_udp_ip_source_ip;
+assign m_udp_source_port = s_udp_dest_port;
+assign m_udp_dest_port = s_udp_source_port;
+assign m_udp_length = s_udp_length;
+assign m_udp_checksum = 16'd0;
+
+// a matching payload goes into the FIFO; any other is taken and dropped
+assign s_udp_payload_axis_tready = fifo_tready && match_cond_reg;
+
+always @* begin
+    match_cond_next = match_cond_reg;
+    no_match_next = no_match_reg;
+
+    if (s_udp_payload_axis_tvalid) begin
+        if ((!match_cond_reg && !no_match_reg) ||
+            (s_udp_payload_axis_tready && s_udp_payload_axis_tlast)) begin
+            match_cond_next = match_cond;
+            no_match_next = no_match;
+        end
+    end else begin
+        match_cond_next = 1'b0;
+        no_match_next = 1'b0;
+    end
+end
+
+always @(posedge clk) begin
+    match_cond_reg <= match_cond_next;
+    no_match_reg <= no_match_next;
+
+    if (rst) begin
+        match_cond_reg <= 1'b0;
+        no_match_reg <= 1'b0;
+    end
+end
+
+axis_fifo #(
+    .DEPTH(FIFO_DEPTH)
+)
+udp_payload_fifo (
+    .clk(clk),
+    .rst(rst),
+    .s_axis_tdata(s_udp_payload_axis_tdata),
+    .s_axis_tvalid(s_udp_payload_axis_tvalid && match_cond_reg),
+    .s_axis_tready(fifo_tready),
+    .s_axis_tlast(s_udp_payload_axis_tlast),
+    .s_axis_tuser(s_udp_payload_axis_tuser),
+    .m_axis_tdata(m_udp_payload_axis_tdata),
+    .m_axis_tvalid(m_udp_payload_axis_tvalid),
+    .m_axis_tready(m_udp_payload_axis_tready),
+    .m_axis_tlast(m_udp_payload_axis_tlast),
+    .m_axis_tuser(m_udp_payload_axis_tuser)
+);
+
+endmodule
+
+`resetall
+
+@@ mutant The payload follows the header that is up now, not the choice made at its first byte
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+/*
+ * UDP echo: every datagram to PORT goes back to where it came from, from the same port, with the
+ * same payload; datagrams to any other port are taken and dropped. The payload waits in a FIFO
+ * while udp_complete builds the reply's header. The logic of fpga_core.v in verilog-ethernet's
+ * examples (example/KC705/fpga_rgmii/rtl), as a module of its own.
+ */
+module udp_echo #(
+    parameter PORT = 1234,
+    parameter FIFO_DEPTH = 8192
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    // our own address: the source of every reply
+    input  wire [31:0] local_ip,
+
+    // datagrams in, from udp_complete's m_udp_* outputs
+    input  wire        s_udp_hdr_valid,
+    output wire        s_udp_hdr_ready,
+    input  wire [31:0] s_udp_ip_source_ip,
+    input  wire [15:0] s_udp_source_port,
+    input  wire [15:0] s_udp_dest_port,
+    input  wire [15:0] s_udp_length,
+    input  wire [7:0]  s_udp_payload_axis_tdata,
+    input  wire        s_udp_payload_axis_tvalid,
+    output wire        s_udp_payload_axis_tready,
+    input  wire        s_udp_payload_axis_tlast,
+    input  wire        s_udp_payload_axis_tuser,
+
+    // replies out, to udp_complete's s_udp_* inputs
+    output wire        m_udp_hdr_valid,
+    input  wire        m_udp_hdr_ready,
+    output wire [5:0]  m_udp_ip_dscp,
+    output wire [1:0]  m_udp_ip_ecn,
+    output wire [7:0]  m_udp_ip_ttl,
+    output wire [31:0] m_udp_ip_source_ip,
+    output wire [31:0] m_udp_ip_dest_ip,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum,
+    output wire [7:0]  m_udp_payload_axis_tdata,
+    output wire        m_udp_payload_axis_tvalid,
+    input  wire        m_udp_payload_axis_tready,
+    output wire        m_udp_payload_axis_tlast,
+    output wire        m_udp_payload_axis_tuser
+);
+
+// the header decides, while it is up
+wire match_cond = s_udp_dest_port == PORT;
+wire no_match = !match_cond;
+
+// the payload keeps the choice made at its first byte until its last byte has gone
+reg match_cond_reg = 1'b0, match_cond_next;
+reg no_match_reg = 1'b0, no_match_next;
+
+wire fifo_tready;
+
+// the reply: back to the sender, ports swapped, same length; udp_complete fills in the checksum
+assign m_udp_hdr_valid = s_udp_hdr_valid && match_cond;
+assign s_udp_hdr_ready = (m_udp_hdr_ready && match_cond) || no_match;
+assign m_udp_ip_dscp = 6'd0;
+assign m_udp_ip_ecn = 2'd0;
+assign m_udp_ip_ttl = 8'd64;
+assign m_udp_ip_source_ip = local_ip;
+assign m_udp_ip_dest_ip = s_udp_ip_source_ip;
+assign m_udp_source_port = s_udp_dest_port;
+assign m_udp_dest_port = s_udp_source_port;
+assign m_udp_length = s_udp_length;
+assign m_udp_checksum = 16'd0;
+
+// a matching payload goes into the FIFO; any other is taken and dropped
+assign s_udp_payload_axis_tready = (fifo_tready && match_cond) || no_match;
+
+always @* begin
+    match_cond_next = match_cond_reg;
+    no_match_next = no_match_reg;
+
+    if (s_udp_payload_axis_tvalid) begin
+        if ((!match_cond_reg && !no_match_reg) ||
+            (s_udp_payload_axis_tready && s_udp_payload_axis_tlast)) begin
+            match_cond_next = match_cond;
+            no_match_next = no_match;
+        end
+    end else begin
+        match_cond_next = 1'b0;
+        no_match_next = 1'b0;
+    end
+end
+
+always @(posedge clk) begin
+    match_cond_reg <= match_cond_next;
+    no_match_reg <= no_match_next;
+
+    if (rst) begin
+        match_cond_reg <= 1'b0;
+        no_match_reg <= 1'b0;
+    end
+end
+
+axis_fifo #(
+    .DEPTH(FIFO_DEPTH)
+)
+udp_payload_fifo (
+    .clk(clk),
+    .rst(rst),
+    .s_axis_tdata(s_udp_payload_axis_tdata),
+    .s_axis_tvalid(s_udp_payload_axis_tvalid && match_cond),
+    .s_axis_tready(fifo_tready),
+    .s_axis_tlast(s_udp_payload_axis_tlast),
+    .s_axis_tuser(s_udp_payload_axis_tuser),
+    .m_axis_tdata(m_udp_payload_axis_tdata),
+    .m_axis_tvalid(m_udp_payload_axis_tvalid),
+    .m_axis_tready(m_udp_payload_axis_tready),
+    .m_axis_tlast(m_udp_payload_axis_tlast),
+    .m_axis_tuser(m_udp_payload_axis_tuser)
+);
+
+endmodule
+
+`resetall
+
+@@ mutant The header of a datagram to any port goes on to the stack
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+/*
+ * UDP echo: every datagram to PORT goes back to where it came from, from the same port, with the
+ * same payload; datagrams to any other port are taken and dropped. The payload waits in a FIFO
+ * while udp_complete builds the reply's header. The logic of fpga_core.v in verilog-ethernet's
+ * examples (example/KC705/fpga_rgmii/rtl), as a module of its own.
+ */
+module udp_echo #(
+    parameter PORT = 1234,
+    parameter FIFO_DEPTH = 8192
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    // our own address: the source of every reply
+    input  wire [31:0] local_ip,
+
+    // datagrams in, from udp_complete's m_udp_* outputs
+    input  wire        s_udp_hdr_valid,
+    output wire        s_udp_hdr_ready,
+    input  wire [31:0] s_udp_ip_source_ip,
+    input  wire [15:0] s_udp_source_port,
+    input  wire [15:0] s_udp_dest_port,
+    input  wire [15:0] s_udp_length,
+    input  wire [7:0]  s_udp_payload_axis_tdata,
+    input  wire        s_udp_payload_axis_tvalid,
+    output wire        s_udp_payload_axis_tready,
+    input  wire        s_udp_payload_axis_tlast,
+    input  wire        s_udp_payload_axis_tuser,
+
+    // replies out, to udp_complete's s_udp_* inputs
+    output wire        m_udp_hdr_valid,
+    input  wire        m_udp_hdr_ready,
+    output wire [5:0]  m_udp_ip_dscp,
+    output wire [1:0]  m_udp_ip_ecn,
+    output wire [7:0]  m_udp_ip_ttl,
+    output wire [31:0] m_udp_ip_source_ip,
+    output wire [31:0] m_udp_ip_dest_ip,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum,
+    output wire [7:0]  m_udp_payload_axis_tdata,
+    output wire        m_udp_payload_axis_tvalid,
+    input  wire        m_udp_payload_axis_tready,
+    output wire        m_udp_payload_axis_tlast,
+    output wire        m_udp_payload_axis_tuser
+);
+
+// the header decides, while it is up
+wire match_cond = s_udp_dest_port == PORT;
+wire no_match = !match_cond;
+
+// the payload keeps the choice made at its first byte until its last byte has gone
+reg match_cond_reg = 1'b0, match_cond_next;
+reg no_match_reg = 1'b0, no_match_next;
+
+wire fifo_tready;
+
+// the reply: back to the sender, ports swapped, same length; udp_complete fills in the checksum
+assign m_udp_hdr_valid = s_udp_hdr_valid;
+assign s_udp_hdr_ready = (m_udp_hdr_ready && match_cond) || no_match;
+assign m_udp_ip_dscp = 6'd0;
+assign m_udp_ip_ecn = 2'd0;
+assign m_udp_ip_ttl = 8'd64;
+assign m_udp_ip_source_ip = local_ip;
+assign m_udp_ip_dest_ip = s_udp_ip_source_ip;
+assign m_udp_source_port = s_udp_dest_port;
+assign m_udp_dest_port = s_udp_source_port;
+assign m_udp_length = s_udp_length;
+assign m_udp_checksum = 16'd0;
+
+// a matching payload goes into the FIFO; any other is taken and dropped
+assign s_udp_payload_axis_tready = (fifo_tready && match_cond_reg) || no_match_reg;
+
+always @* begin
+    match_cond_next = match_cond_reg;
+    no_match_next = no_match_reg;
+
+    if (s_udp_payload_axis_tvalid) begin
+        if ((!match_cond_reg && !no_match_reg) ||
+            (s_udp_payload_axis_tready && s_udp_payload_axis_tlast)) begin
+            match_cond_next = match_cond;
+            no_match_next = no_match;
+        end
+    end else begin
+        match_cond_next = 1'b0;
+        no_match_next = 1'b0;
+    end
+end
+
+always @(posedge clk) begin
+    match_cond_reg <= match_cond_next;
+    no_match_reg <= no_match_next;
+
+    if (rst) begin
+        match_cond_reg <= 1'b0;
+        no_match_reg <= 1'b0;
+    end
+end
+
+axis_fifo #(
+    .DEPTH(FIFO_DEPTH)
+)
+udp_payload_fifo (
+    .clk(clk),
+    .rst(rst),
+    .s_axis_tdata(s_udp_payload_axis_tdata),
+    .s_axis_tvalid(s_udp_payload_axis_tvalid && match_cond_reg),
+    .s_axis_tready(fifo_tready),
+    .s_axis_tlast(s_udp_payload_axis_tlast),
+    .s_axis_tuser(s_udp_payload_axis_tuser),
+    .m_axis_tdata(m_udp_payload_axis_tdata),
+    .m_axis_tvalid(m_udp_payload_axis_tvalid),
+    .m_axis_tready(m_udp_payload_axis_tready),
+    .m_axis_tlast(m_udp_payload_axis_tlast),
+    .m_axis_tuser(m_udp_payload_axis_tuser)
+);
+
+endmodule
+
+`resetall
+
+@@ hint
+The header's part is all wires: `match_cond`, `no_match`, the reply's valid and the request's ready, and ten fields taken from the request or fixed. Only the payload needs registers.
+
+@@ hint
+The two blocks that keep the choice are those of the classifier of [[07-udp-complete]] with new names: load when a byte is valid and either nothing is held or the last byte is being taken, clear when no byte is valid. For the testbench, build the echo with `FIFO_DEPTH` 4 and hold `m_udp_payload_axis_tready` low, so that you can offer the next header while the payload is stuck.
+
+@@ hint
+```verilog
+always @* begin
+    match_cond_next = match_cond_reg;
+    no_match_next = no_match_reg;
+    if (s_udp_payload_axis_tvalid) begin
+        if ((!match_cond_reg && !no_match_reg) ||
+            (s_udp_payload_axis_tready && s_udp_payload_axis_tlast)) begin
+            match_cond_next = match_cond;
+            no_match_next = no_match;
+        end
+    end else begin
+        match_cond_next = 1'b0;
+        no_match_next = 1'b0;
+    end
+end
+```
+The clocked block copies both `_next` values and clears both registers on reset.

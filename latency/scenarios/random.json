@@ -1,0 +1,36 @@
+{
+ "name": "random",
+ "order": 3,
+ "title": "Random gaps",
+ "about": "64-byte datagrams whose gaps are drawn from a seeded exponential distribution, so that they come in clumps, at mean loads of 50 and 90 percent.",
+ "pattern": "random",
+ "sizes": [
+  [
+   64,
+   1
+  ]
+ ],
+ "clock": {
+  "rx_ppm": -5,
+  "rx_phase_ns": 1.37
+ },
+ "seed": 1,
+ "quick": 3000,
+ "full": 10000,
+ "variants": [
+  {
+   "key": "50",
+   "label": "50 percent",
+   "load": 0.5
+  },
+  {
+   "key": "90",
+   "label": "90 percent",
+   "load": 0.9
+  }
+ ],
+ "why": {
+  "baseline": "Exponential gaps put the datagrams into clumps, but no gap is shorter than the 12 idle bytes of line rate, and at line rate the core keeps up with 64-byte frames (see Steady), so the clumps make no queue: 1850.0 to 1858.0 ns at 90 percent. There is no tail.",
+  "fast": "506.0 ns for every packet at both loads."
+ }
+}

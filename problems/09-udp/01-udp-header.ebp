@@ -1,0 +1,911 @@
+@@ meta
+title: The 8 bytes of a UDP header
+top: udp_hdr_parse
+clock: clk
+source: the header fields of rtl/udp_ip_rx.v (its store_udp_* flags), without the IPv4 fields, the handshakes and the length count, which the next problem adds.
+
+@@ lesson
+## The last header
+
+The IPv4 layer delivers the running packet's payload as a stream of 11 bytes. The board still does not know what to do with them: an IPv4 address names a machine, not a program on it. The last layer of the course, UDP, adds that. Its header is the shortest yet, and every field is two bytes:
+
+```
+04 D2 04 D2 00 0B 90 99
+```
+
+| Bytes | Field | Running datagram |
+|---|---|---|
+| 0-1 | source port | `04D2` = 1234 |
+| 2-3 | destination port | `04D2` = 1234 |
+| 4-5 | length, header included | `000B` = 11 |
+| 6-7 | checksum | `9099` |
+
+Then come the 3 bytes of `hey`, and the datagram ends.
+
+A **port** names the program. The board's echo server, at the end of the course, listens on port 1234; the PC's program sent from its own port 1234, and the reply goes back to that port. Ports below 1024 are reserved for well-known services (53 is DNS), but any other number will do between two programs that agree on it.
+
+The **length** repeats something the IPv4 header already said: 31 bytes of packet, minus 20 of IPv4 header, are 11 bytes of datagram. The receiver will trust the UDP length, as the real code does, and count the payload down from it. The **checksum** covers more than this header; it is the subject of [[04-udp-checksum]] and [[05-udp-checksum-gen]]. In IPv4 it may also be `0000`, which means that the sender did not compute one.
+
+## Why so little
+
+UDP promises almost nothing. There is no connection to open, no acknowledgement, no retransmission of a lost datagram, no guarantee of order. A datagram arrives whole, or it does not arrive. The other common transport, TCP, gives all of those guarantees and pays for them with state, timers and a header of 20 bytes or more. For a board that answers small requests as fast as it can, UDP is the right choice: there is nothing to wait for, and the program above decides what a lost datagram means. That is also why the whole layer fits in a few hundred lines of Verilog.
+
+## Four fields, eight bytes
+
+You have read headers twice now. Eight bytes need a 4-bit counter, and a `case` puts each byte into its field, high byte first:
+
+```verilog
+case (ptr_reg)
+    4'd0: m_udp_source_port_next[15:8] = s_axis_tdata;
+    4'd1: m_udp_source_port_next[7:0] = s_axis_tdata;
+    ...
+    4'd6: m_udp_checksum_next[15:8] = s_axis_tdata;
+    default: ;
+endcase
+```
+
+No field shares a byte with another, so there are no concatenations on the left this time.
+
+## The header, complete
+
+As with IPv4, a payload follows, so the header is complete with its last byte, and `m_valid` pulses in the cycle after it:
+
+```verilog
+4'd7: begin
+    m_udp_checksum_next[7:0] = s_axis_tdata;
+    m_valid_next = 1'b1;
+end
+```
+
+The counter stops at 8, so that payload bytes go nowhere, and starts over at `tlast`:
+
+```verilog
+if (ptr_reg != 4'd8) ptr_next = ptr_reg + 4'd1;
+...
+if (s_axis_tlast) ptr_next = 4'd0;
+```
+
+The stop matters more here than in the IPv4 warm-up. A 4-bit counter wraps after 15, so in a datagram of 17 bytes or more the payload would land on the ports, the length and the checksum, and one of 24 bytes or more would pulse `m_valid` a second time, with byte 23.
+
+> **In the real code:** `rtl/udp_ip_rx.v`, the next problem, reads these 8 bytes with store flags (`store_udp_source_port_1`, ...), behind the IPv4 header fields it receives from `ip_complete`.
+
+## Testing it
+
+The running datagram is short, so it cannot show a counter that does not stop. A second datagram with a longer payload can: 20 bytes in all. Give it a different source port, so that the fields after the frame show which datagram they came from, and a checksum of `0000`, the legal value for "none". Note a field at the pulse, as in the IPv4 warm-up:
+
+```verilog
+always @(posedge clk) begin
+    if (m_valid) begin
+        headers = headers + 1;
+        checksum_at_valid = m_udp_checksum;
+    end
+end
+```
+
+**The plan for your testbench.** First the running datagram, 11 bytes: one header; the checksum noted at the pulse is `9099`; after the frame the ports are 1234 and 1234 and the length 11. Then a datagram from port 5678 to port 1234 with the twelve bytes of "hello, world", length 20 and checksum `0000`: a second header, and after the frame port 5678, port 1234, length 20 and checksum 0. Last, a frame of 7 bytes: no header.
+
+## Summary
+
+- The UDP header has 8 bytes: source port, destination port, length and checksum, two bytes each.
+- A port names the program; the length counts the header and the payload.
+- In IPv4 a UDP checksum of `0000` means that none was computed.
+- `m_valid` pulses with the 8th byte; the counter stops at 8 and starts over at `tlast`.
+
+:::quiz
+The board replies to the running datagram. What are the source port, destination port and length of the reply, if it echoes `hey`?
+:::answer
+Source port 1234 (the echo server's), destination port 1234 (the port the PC's program sent from) and length 11: 8 bytes of header and the same 3 bytes of payload.
+:::
+
+@@ task
+Finish `udp_hdr_parse`. The starter has the ports, the registers, the defaults of the combinational block and the clocked block. Write what happens to each byte.
+
+## The design
+
+Module `udp_hdr_parse`:
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk`, `rst` | input | 1, 1 | clock and synchronous reset |
+| `s_axis_tdata`, `s_axis_tvalid`, `s_axis_tlast` | input | 8, 1, 1 | a UDP datagram (always taken) |
+| `m_valid` | output | 1 | one-cycle pulse: the fields hold a whole header |
+| `m_udp_source_port`, `m_udp_dest_port` | output | 16, 16 | bytes 0-1 and 2-3 |
+| `m_udp_length`, `m_udp_checksum` | output | 16, 16 | bytes 4-5 and 6-7 |
+
+1. Each byte with `s_axis_tvalid` goes into its field according to `ptr_reg` (bytes 0 to 7, high byte first).
+2. `ptr_reg` counts up to 8 and stays there.
+3. With byte 7, `m_valid_next = 1`.
+4. On `s_axis_tlast`: `ptr_next = 0`.
+
+Why this module: it is the header half of `udp_ip_rx`, the next problem, without the handshakes.
+
+## The testbench
+
+Module `tb`. Send the running datagram, a longer one with no checksum, and a frame cut short, and check the fields, the moment they are complete and the number of headers. The planted bugs are:
+
+- a parser that swaps the two bytes of the destination port
+- a parser that pulses `m_valid` with byte 6, before the checksum is complete
+- a parser whose counter does not stop at 8, so that a long payload overwrites the fields
+- a parser that does not start over at the end of a frame
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The 8 bytes of a UDP header, read off a payload stream into their fields. m_valid pulses for
+// one cycle when the 8th byte has been read; the bytes after it are the datagram's payload and
+// are ignored here. The counter starts over at tlast.
+module udp_hdr_parse (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum
+);
+
+reg [3:0]  ptr_reg = 4'd0, ptr_next;
+reg        m_valid_reg = 1'b0, m_valid_next;
+reg [15:0] m_udp_source_port_reg = 16'd0, m_udp_source_port_next;
+reg [15:0] m_udp_dest_port_reg = 16'd0, m_udp_dest_port_next;
+reg [15:0] m_udp_length_reg = 16'd0, m_udp_length_next;
+reg [15:0] m_udp_checksum_reg = 16'd0, m_udp_checksum_next;
+
+assign m_valid = m_valid_reg;
+assign m_udp_source_port = m_udp_source_port_reg;
+assign m_udp_dest_port = m_udp_dest_port_reg;
+assign m_udp_length = m_udp_length_reg;
+assign m_udp_checksum = m_udp_checksum_reg;
+
+always @* begin
+    ptr_next = ptr_reg;
+    m_valid_next = 1'b0;
+    m_udp_source_port_next = m_udp_source_port_reg;
+    m_udp_dest_port_next = m_udp_dest_port_reg;
+    m_udp_length_next = m_udp_length_reg;
+    m_udp_checksum_next = m_udp_checksum_reg;
+
+    // Your code here: for each byte (s_axis_tvalid), count it in ptr_reg up to 8 and put it
+    // into its field; pulse m_valid as the 8th byte is read; start over at tlast.
+end
+
+always @(posedge clk) begin
+    ptr_reg <= ptr_next;
+    m_valid_reg <= m_valid_next;
+    m_udp_source_port_reg <= m_udp_source_port_next;
+    m_udp_dest_port_reg <= m_udp_dest_port_next;
+    m_udp_length_reg <= m_udp_length_next;
+    m_udp_checksum_reg <= m_udp_checksum_next;
+
+    if (rst) begin
+        ptr_reg <= 4'd0;
+        m_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The 8 bytes of a UDP header, read off a payload stream into their fields. m_valid pulses for
+// one cycle when the 8th byte has been read; the bytes after it are the datagram's payload and
+// are ignored here. The counter starts over at tlast.
+module udp_hdr_parse (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum
+);
+
+reg [3:0]  ptr_reg = 4'd0, ptr_next;
+reg        m_valid_reg = 1'b0, m_valid_next;
+reg [15:0] m_udp_source_port_reg = 16'd0, m_udp_source_port_next;
+reg [15:0] m_udp_dest_port_reg = 16'd0, m_udp_dest_port_next;
+reg [15:0] m_udp_length_reg = 16'd0, m_udp_length_next;
+reg [15:0] m_udp_checksum_reg = 16'd0, m_udp_checksum_next;
+
+assign m_valid = m_valid_reg;
+assign m_udp_source_port = m_udp_source_port_reg;
+assign m_udp_dest_port = m_udp_dest_port_reg;
+assign m_udp_length = m_udp_length_reg;
+assign m_udp_checksum = m_udp_checksum_reg;
+
+always @* begin
+    ptr_next = ptr_reg;
+    m_valid_next = 1'b0;
+    m_udp_source_port_next = m_udp_source_port_reg;
+    m_udp_dest_port_next = m_udp_dest_port_reg;
+    m_udp_length_next = m_udp_length_reg;
+    m_udp_checksum_next = m_udp_checksum_reg;
+
+    if (s_axis_tvalid) begin
+        // count up to 8 and stay there: the payload follows the header
+        if (ptr_reg != 4'd8) ptr_next = ptr_reg + 4'd1;
+        case (ptr_reg)
+            4'd0: m_udp_source_port_next[15:8] = s_axis_tdata;
+            4'd1: m_udp_source_port_next[7:0] = s_axis_tdata;
+            4'd2: m_udp_dest_port_next[15:8] = s_axis_tdata;
+            4'd3: m_udp_dest_port_next[7:0] = s_axis_tdata;
+            4'd4: m_udp_length_next[15:8] = s_axis_tdata;
+            4'd5: m_udp_length_next[7:0] = s_axis_tdata;
+            4'd6: m_udp_checksum_next[15:8] = s_axis_tdata;
+            4'd7: begin
+                m_udp_checksum_next[7:0] = s_axis_tdata;
+                m_valid_next = 1'b1;
+            end
+            default: ;
+        endcase
+        if (s_axis_tlast) begin
+            ptr_next = 4'd0;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    ptr_reg <= ptr_next;
+    m_valid_reg <= m_valid_next;
+    m_udp_source_port_reg <= m_udp_source_port_next;
+    m_udp_dest_port_reg <= m_udp_dest_port_next;
+    m_udp_length_reg <= m_udp_length_next;
+    m_udp_checksum_reg <= m_udp_checksum_next;
+
+    if (rst) begin
+        ptr_reg <= 4'd0;
+        m_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+reg  [7:0]  s_axis_tdata = 8'd0;
+reg         s_axis_tvalid = 1'b0;
+reg         s_axis_tlast = 1'b0;
+wire        m_valid;
+wire [15:0] m_udp_source_port, m_udp_dest_port, m_udp_length, m_udp_checksum;
+
+udp_hdr_parse dut (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_axis_tdata), .s_axis_tvalid(s_axis_tvalid), .s_axis_tlast(s_axis_tlast),
+    .m_valid(m_valid), .m_udp_source_port(m_udp_source_port), .m_udp_dest_port(m_udp_dest_port),
+    .m_udp_length(m_udp_length), .m_udp_checksum(m_udp_checksum)
+);
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer k, len;
+integer headers = 0;
+reg [7:0]  frame [0:63];
+reg [87:0] datagram;
+reg [95:0] text;
+reg [15:0] checksum_at_valid = 16'd0;
+
+// count the headers, and note the checksum the moment m_valid says the fields are complete
+always @(posedge clk) begin
+    if (m_valid) begin
+        headers = headers + 1;
+        checksum_at_valid = m_udp_checksum;
+    end
+end
+
+// frame[0..len-1], one byte per cycle
+task send;
+    begin
+        for (k = 0; k < len; k = k + 1) begin
+            @(negedge clk);
+            s_axis_tvalid = 1'b1;
+            s_axis_tdata = frame[k];
+            s_axis_tlast = (k == len - 1);
+        end
+        @(negedge clk);
+        s_axis_tvalid = 1'b0;
+        s_axis_tlast = 1'b0;
+        repeat (2) @(negedge clk);
+    end
+endtask
+
+task fail_if;
+    input bad;
+    input [8*60-1:0] what;
+    begin
+        if (bad) begin
+            errors = errors + 1;
+            $display("t=%0d ns: %0s", $time, what);
+        end
+    end
+endtask
+
+initial begin
+    #100000;
+    $display("TEST FAILED: timed out");
+    $finish;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (4) @(posedge clk);
+    @(negedge clk) rst = 1'b0;
+
+    // 1. the running datagram: port 1234 to port 1234, length 11, checksum 9099, then hey
+    datagram = 88'h04D2_04D2_000B_9099_686579;
+    for (k = 0; k < 11; k = k + 1) frame[k] = datagram[87 - 8 * k -: 8];
+    len = 11;
+    send;
+    fail_if(headers != 1, "one header for the running datagram");
+    fail_if(checksum_at_valid !== 16'h9099, "the checksum complete when m_valid pulses");
+    fail_if(m_udp_source_port !== 16'd1234 || m_udp_dest_port !== 16'd1234, "ports 1234 and 1234");
+    fail_if(m_udp_length !== 16'd11 || m_udp_checksum !== 16'h9099, "length 11, checksum 9099");
+
+    // 2. from port 5678, twelve bytes of text, no checksum (0000): 20 bytes in all
+    text = 96'h68656C6C6F2C20776F726C64;     // hello, world
+    frame[0] = 8'h16; frame[1] = 8'h2E; frame[2] = 8'h04; frame[3] = 8'hD2;
+    frame[4] = 8'h00; frame[5] = 8'h14; frame[6] = 8'h00; frame[7] = 8'h00;
+    for (k = 0; k < 12; k = k + 1) frame[8 + k] = text[95 - 8 * k -: 8];
+    len = 20;
+    send;
+    fail_if(headers != 2, "a second header");
+    fail_if(m_udp_source_port !== 16'd5678 || m_udp_dest_port !== 16'd1234, "ports 5678 and 1234 after the frame");
+    fail_if(m_udp_length !== 16'd20 || m_udp_checksum !== 16'h0000, "length 20, no checksum");
+
+    // 3. a frame that ends after 7 bytes: no header
+    len = 7;
+    send;
+    fail_if(headers != 2, "no header for 7 bytes");
+
+    if (errors == 0) $display("TEST PASSED");
+    else $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The third header reader of the course, and the simplest: four 16-bit fields, no shared bytes, the pulse with the last byte.
+
+- **The running datagram** catches the swapped destination port (`D204`, 53764, instead of 1234) and the early pulse: when `m_valid` rises after byte 6, the low byte of the checksum is still 0 from reset, so the checksum noted at the pulse reads `9000`.
+- **The 20-byte datagram** catches the counter that does not stop: bytes 16 to 19, `orld`, land on the two ports, so after the frame the source port reads `6F72`. It also catches the parser that does not start over: its counter still stands at 8 from the first datagram, so no second header comes.
+- **The 7-byte frame** checks that a header one byte short gives nothing.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+reg  [7:0]  s_axis_tdata = 8'd0;
+reg         s_axis_tvalid = 1'b0;
+reg         s_axis_tlast = 1'b0;
+wire        m_valid;
+wire [15:0] m_udp_source_port, m_udp_dest_port, m_udp_length, m_udp_checksum;
+
+udp_hdr_parse dut (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_axis_tdata), .s_axis_tvalid(s_axis_tvalid), .s_axis_tlast(s_axis_tlast),
+    .m_valid(m_valid), .m_udp_source_port(m_udp_source_port), .m_udp_dest_port(m_udp_dest_port),
+    .m_udp_length(m_udp_length), .m_udp_checksum(m_udp_checksum)
+);
+
+always #4 clk = ~clk;
+
+wire [63:0] fields = {m_udp_source_port, m_udp_dest_port, m_udp_length, m_udp_checksum};
+
+integer errors = 0;
+integer seed = 901;
+integer i, k, len;
+integer idx = 0;
+reg     gaps = 1'b0;
+reg     due = 1'b0;
+reg [7:0] frame [0:79];
+
+// the headers that must come out, 8 bytes each, in order
+reg [63:0] exp [0:1023];
+integer     exp_wr = 0, exp_rd = 0;
+
+task send;
+    begin
+        if (len >= 8) begin
+            for (k = 0; k < 8; k = k + 1) exp[exp_wr][63 - 8 * k -: 8] = frame[k];
+            exp_wr = exp_wr + 1;
+        end
+        for (k = 0; k < len; k = k + 1) begin
+            while (gaps && ($unsigned($random(seed)) % 4 == 0)) begin
+                @(negedge clk);
+                s_axis_tvalid = 1'b0;
+            end
+            @(negedge clk);
+            s_axis_tvalid = 1'b1;
+            s_axis_tdata = frame[k];
+            s_axis_tlast = (k == len - 1);
+            idx = k;
+        end
+        @(negedge clk);
+        s_axis_tvalid = 1'b0;
+        s_axis_tlast = 1'b0;
+        // after a whole header the fields keep it, whatever payload and padding followed
+        @(negedge clk);
+        if (len >= 8 && fields !== exp[exp_wr - 1]) begin
+            errors = errors + 1;
+            if (errors <= 6) $display("t=%0d ns: after a frame of %0d bytes the fields are %h, expected %h",
+                                      $time, len, fields, exp[exp_wr - 1]);
+        end
+    end
+endtask
+
+// the running datagram: 1234 to 1234, length 11, checksum 9099, then hey
+task running_datagram;
+    reg [87:0] u;
+    begin
+        u = 88'h04D2_04D2_000B_9099_686579;
+        len = 11;
+        for (k = 0; k < 11; k = k + 1) frame[k] = u[87 - 8 * k -: 8];
+    end
+endtask
+
+// m_valid in exactly the cycle after the 8th byte was taken, and with that header
+always @(posedge clk) begin
+    if (!rst) begin
+        if (m_valid !== due) begin
+            errors = errors + 1;
+            if (errors <= 6) $display("t=%0d ns: m_valid is %b, expected %b (one cycle after the 8th byte)", $time, m_valid, due);
+        end
+        if (m_valid) begin
+            if (exp_rd >= exp_wr) begin
+                errors = errors + 1;
+                if (errors <= 6) $display("t=%0d ns: m_valid for a frame without a whole header", $time);
+            end else begin
+                if (fields !== exp[exp_rd]) begin
+                    errors = errors + 1;
+                    if (errors <= 6) $display("t=%0d ns: header %0d is %h, expected %h", $time, exp_rd, fields, exp[exp_rd]);
+                end
+                exp_rd = exp_rd + 1;
+            end
+        end
+    end
+    due = s_axis_tvalid && (idx == 7);
+end
+
+initial begin
+    #1000000;
+    $display("t=%0d ns: the run did not finish", $time);
+    $display("TEST FAILED: timed out");
+    $finish;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (4) @(posedge clk);
+    @(negedge clk) rst = 1'b0;
+
+    // the running datagram, then cut to the header alone, to 7 bytes and to 1
+    running_datagram; send;
+    running_datagram; len = 8; send;
+    running_datagram; len = 7; send;
+    len = 1; frame[0] = 8'h04; send;
+    // a header with every field different from the last, and a long payload that would wrap a
+    // counter that does not stop
+    for (k = 0; k < 8; k = k + 1) frame[k] = 8'hA0 + 8'd7 * k;
+    for (k = 8; k < 70; k = k + 1) frame[k] = 8'h5A + k;
+    len = 70;
+    send;
+    repeat (5) @(posedge clk);
+    if (exp_rd != exp_wr) begin
+        errors = errors + 1;
+        $display("t=%0d ns: %0d of %0d headers came out after the directed frames", $time, exp_rd, exp_wr);
+    end
+
+    // random frames of every length, with gaps
+    $dumpoff;
+    gaps = 1'b1;
+    for (i = 0; i < 300; i = i + 1) begin
+        len = 1 + $unsigned($random(seed)) % 60;
+        for (k = 0; k < len; k = k + 1) frame[k] = $random(seed);
+        send;
+    end
+    repeat (5) @(posedge clk);
+
+    if (exp_rd != exp_wr) begin
+        errors = errors + 1;
+        $display("%0d of %0d headers came out", exp_rd, exp_wr);
+    end
+    if (errors == 0) $display("TEST PASSED");
+    else $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ mutant The two bytes of the destination port are swapped
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The 8 bytes of a UDP header, read off a payload stream into their fields. m_valid pulses for
+// one cycle when the 8th byte has been read; the bytes after it are the datagram's payload and
+// are ignored here. The counter starts over at tlast.
+module udp_hdr_parse (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum
+);
+
+reg [3:0]  ptr_reg = 4'd0, ptr_next;
+reg        m_valid_reg = 1'b0, m_valid_next;
+reg [15:0] m_udp_source_port_reg = 16'd0, m_udp_source_port_next;
+reg [15:0] m_udp_dest_port_reg = 16'd0, m_udp_dest_port_next;
+reg [15:0] m_udp_length_reg = 16'd0, m_udp_length_next;
+reg [15:0] m_udp_checksum_reg = 16'd0, m_udp_checksum_next;
+
+assign m_valid = m_valid_reg;
+assign m_udp_source_port = m_udp_source_port_reg;
+assign m_udp_dest_port = m_udp_dest_port_reg;
+assign m_udp_length = m_udp_length_reg;
+assign m_udp_checksum = m_udp_checksum_reg;
+
+always @* begin
+    ptr_next = ptr_reg;
+    m_valid_next = 1'b0;
+    m_udp_source_port_next = m_udp_source_port_reg;
+    m_udp_dest_port_next = m_udp_dest_port_reg;
+    m_udp_length_next = m_udp_length_reg;
+    m_udp_checksum_next = m_udp_checksum_reg;
+
+    if (s_axis_tvalid) begin
+        // count up to 8 and stay there: the payload follows the header
+        if (ptr_reg != 4'd8) ptr_next = ptr_reg + 4'd1;
+        case (ptr_reg)
+            4'd0: m_udp_source_port_next[15:8] = s_axis_tdata;
+            4'd1: m_udp_source_port_next[7:0] = s_axis_tdata;
+            4'd2: m_udp_dest_port_next[7:0] = s_axis_tdata;
+            4'd3: m_udp_dest_port_next[15:8] = s_axis_tdata;
+            4'd4: m_udp_length_next[15:8] = s_axis_tdata;
+            4'd5: m_udp_length_next[7:0] = s_axis_tdata;
+            4'd6: m_udp_checksum_next[15:8] = s_axis_tdata;
+            4'd7: begin
+                m_udp_checksum_next[7:0] = s_axis_tdata;
+                m_valid_next = 1'b1;
+            end
+            default: ;
+        endcase
+        if (s_axis_tlast) begin
+            ptr_next = 4'd0;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    ptr_reg <= ptr_next;
+    m_valid_reg <= m_valid_next;
+    m_udp_source_port_reg <= m_udp_source_port_next;
+    m_udp_dest_port_reg <= m_udp_dest_port_next;
+    m_udp_length_reg <= m_udp_length_next;
+    m_udp_checksum_reg <= m_udp_checksum_next;
+
+    if (rst) begin
+        ptr_reg <= 4'd0;
+        m_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant m_valid pulses with byte 6, before the checksum is complete
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The 8 bytes of a UDP header, read off a payload stream into their fields. m_valid pulses for
+// one cycle when the 8th byte has been read; the bytes after it are the datagram's payload and
+// are ignored here. The counter starts over at tlast.
+module udp_hdr_parse (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum
+);
+
+reg [3:0]  ptr_reg = 4'd0, ptr_next;
+reg        m_valid_reg = 1'b0, m_valid_next;
+reg [15:0] m_udp_source_port_reg = 16'd0, m_udp_source_port_next;
+reg [15:0] m_udp_dest_port_reg = 16'd0, m_udp_dest_port_next;
+reg [15:0] m_udp_length_reg = 16'd0, m_udp_length_next;
+reg [15:0] m_udp_checksum_reg = 16'd0, m_udp_checksum_next;
+
+assign m_valid = m_valid_reg;
+assign m_udp_source_port = m_udp_source_port_reg;
+assign m_udp_dest_port = m_udp_dest_port_reg;
+assign m_udp_length = m_udp_length_reg;
+assign m_udp_checksum = m_udp_checksum_reg;
+
+always @* begin
+    ptr_next = ptr_reg;
+    m_valid_next = 1'b0;
+    m_udp_source_port_next = m_udp_source_port_reg;
+    m_udp_dest_port_next = m_udp_dest_port_reg;
+    m_udp_length_next = m_udp_length_reg;
+    m_udp_checksum_next = m_udp_checksum_reg;
+
+    if (s_axis_tvalid) begin
+        // count up to 8 and stay there: the payload follows the header
+        if (ptr_reg != 4'd8) ptr_next = ptr_reg + 4'd1;
+        case (ptr_reg)
+            4'd0: m_udp_source_port_next[15:8] = s_axis_tdata;
+            4'd1: m_udp_source_port_next[7:0] = s_axis_tdata;
+            4'd2: m_udp_dest_port_next[15:8] = s_axis_tdata;
+            4'd3: m_udp_dest_port_next[7:0] = s_axis_tdata;
+            4'd4: m_udp_length_next[15:8] = s_axis_tdata;
+            4'd5: m_udp_length_next[7:0] = s_axis_tdata;
+            4'd6: begin
+                m_udp_checksum_next[15:8] = s_axis_tdata;
+                m_valid_next = 1'b1;
+            end
+            4'd7: m_udp_checksum_next[7:0] = s_axis_tdata;
+            default: ;
+        endcase
+        if (s_axis_tlast) begin
+            ptr_next = 4'd0;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    ptr_reg <= ptr_next;
+    m_valid_reg <= m_valid_next;
+    m_udp_source_port_reg <= m_udp_source_port_next;
+    m_udp_dest_port_reg <= m_udp_dest_port_next;
+    m_udp_length_reg <= m_udp_length_next;
+    m_udp_checksum_reg <= m_udp_checksum_next;
+
+    if (rst) begin
+        ptr_reg <= 4'd0;
+        m_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The counter does not stop at 8, so a long payload overwrites the fields
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The 8 bytes of a UDP header, read off a payload stream into their fields. m_valid pulses for
+// one cycle when the 8th byte has been read; the bytes after it are the datagram's payload and
+// are ignored here. The counter starts over at tlast.
+module udp_hdr_parse (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum
+);
+
+reg [3:0]  ptr_reg = 4'd0, ptr_next;
+reg        m_valid_reg = 1'b0, m_valid_next;
+reg [15:0] m_udp_source_port_reg = 16'd0, m_udp_source_port_next;
+reg [15:0] m_udp_dest_port_reg = 16'd0, m_udp_dest_port_next;
+reg [15:0] m_udp_length_reg = 16'd0, m_udp_length_next;
+reg [15:0] m_udp_checksum_reg = 16'd0, m_udp_checksum_next;
+
+assign m_valid = m_valid_reg;
+assign m_udp_source_port = m_udp_source_port_reg;
+assign m_udp_dest_port = m_udp_dest_port_reg;
+assign m_udp_length = m_udp_length_reg;
+assign m_udp_checksum = m_udp_checksum_reg;
+
+always @* begin
+    ptr_next = ptr_reg;
+    m_valid_next = 1'b0;
+    m_udp_source_port_next = m_udp_source_port_reg;
+    m_udp_dest_port_next = m_udp_dest_port_reg;
+    m_udp_length_next = m_udp_length_reg;
+    m_udp_checksum_next = m_udp_checksum_reg;
+
+    if (s_axis_tvalid) begin
+        // count up to 8 and stay there: the payload follows the header
+        ptr_next = ptr_reg + 4'd1;
+        case (ptr_reg)
+            4'd0: m_udp_source_port_next[15:8] = s_axis_tdata;
+            4'd1: m_udp_source_port_next[7:0] = s_axis_tdata;
+            4'd2: m_udp_dest_port_next[15:8] = s_axis_tdata;
+            4'd3: m_udp_dest_port_next[7:0] = s_axis_tdata;
+            4'd4: m_udp_length_next[15:8] = s_axis_tdata;
+            4'd5: m_udp_length_next[7:0] = s_axis_tdata;
+            4'd6: m_udp_checksum_next[15:8] = s_axis_tdata;
+            4'd7: begin
+                m_udp_checksum_next[7:0] = s_axis_tdata;
+                m_valid_next = 1'b1;
+            end
+            default: ;
+        endcase
+        if (s_axis_tlast) begin
+            ptr_next = 4'd0;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    ptr_reg <= ptr_next;
+    m_valid_reg <= m_valid_next;
+    m_udp_source_port_reg <= m_udp_source_port_next;
+    m_udp_dest_port_reg <= m_udp_dest_port_next;
+    m_udp_length_reg <= m_udp_length_next;
+    m_udp_checksum_reg <= m_udp_checksum_next;
+
+    if (rst) begin
+        ptr_reg <= 4'd0;
+        m_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The counter does not start over at the end of a frame
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The 8 bytes of a UDP header, read off a payload stream into their fields. m_valid pulses for
+// one cycle when the 8th byte has been read; the bytes after it are the datagram's payload and
+// are ignored here. The counter starts over at tlast.
+module udp_hdr_parse (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum
+);
+
+reg [3:0]  ptr_reg = 4'd0, ptr_next;
+reg        m_valid_reg = 1'b0, m_valid_next;
+reg [15:0] m_udp_source_port_reg = 16'd0, m_udp_source_port_next;
+reg [15:0] m_udp_dest_port_reg = 16'd0, m_udp_dest_port_next;
+reg [15:0] m_udp_length_reg = 16'd0, m_udp_length_next;
+reg [15:0] m_udp_checksum_reg = 16'd0, m_udp_checksum_next;
+
+assign m_valid = m_valid_reg;
+assign m_udp_source_port = m_udp_source_port_reg;
+assign m_udp_dest_port = m_udp_dest_port_reg;
+assign m_udp_length = m_udp_length_reg;
+assign m_udp_checksum = m_udp_checksum_reg;
+
+always @* begin
+    ptr_next = ptr_reg;
+    m_valid_next = 1'b0;
+    m_udp_source_port_next = m_udp_source_port_reg;
+    m_udp_dest_port_next = m_udp_dest_port_reg;
+    m_udp_length_next = m_udp_length_reg;
+    m_udp_checksum_next = m_udp_checksum_reg;
+
+    if (s_axis_tvalid) begin
+        // count up to 8 and stay there: the payload follows the header
+        if (ptr_reg != 4'd8) ptr_next = ptr_reg + 4'd1;
+        case (ptr_reg)
+            4'd0: m_udp_source_port_next[15:8] = s_axis_tdata;
+            4'd1: m_udp_source_port_next[7:0] = s_axis_tdata;
+            4'd2: m_udp_dest_port_next[15:8] = s_axis_tdata;
+            4'd3: m_udp_dest_port_next[7:0] = s_axis_tdata;
+            4'd4: m_udp_length_next[15:8] = s_axis_tdata;
+            4'd5: m_udp_length_next[7:0] = s_axis_tdata;
+            4'd6: m_udp_checksum_next[15:8] = s_axis_tdata;
+            4'd7: begin
+                m_udp_checksum_next[7:0] = s_axis_tdata;
+                m_valid_next = 1'b1;
+            end
+            default: ;
+        endcase
+    end
+end
+
+always @(posedge clk) begin
+    ptr_reg <= ptr_next;
+    m_valid_reg <= m_valid_next;
+    m_udp_source_port_reg <= m_udp_source_port_next;
+    m_udp_dest_port_reg <= m_udp_dest_port_next;
+    m_udp_length_reg <= m_udp_length_next;
+    m_udp_checksum_reg <= m_udp_checksum_next;
+
+    if (rst) begin
+        ptr_reg <= 4'd0;
+        m_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+Everything is inside `if (s_axis_tvalid)`: the count, the `case`, and the end of the frame, in that order.
+
+@@ hint
+The `case` has 8 entries and a `default`; entry 7 needs `begin ... end`. The count is `if (ptr_reg != 4'd8) ptr_next = ptr_reg + 4'd1;`.
+
+For the testbench: the running datagram is too short to show a counter that wraps; the second datagram needs 17 bytes or more.
+
+@@ hint
+```verilog
+4'd7: begin
+    m_udp_checksum_next[7:0] = s_axis_tdata;
+    m_valid_next = 1'b1;
+end
+```
+and after the `endcase`:
+```verilog
+if (s_axis_tlast) begin
+    ptr_next = 4'd0;
+end
+```

@@ -1,0 +1,477 @@
+@@ meta
+title: CRC: long division with XOR
+top: crc3_comb
+clock: none
+source: rtl/lfsr.v describes the Ethernet CRC-32 by its polynomial, 32'h04c11db7, with the x^32 term left out; this problem works the same idea with a 3-bit polynomial, 4'b1011, small enough to do by hand.
+
+@@ lesson
+## Why a check sequence
+
+Cables flip bits. The FCS at the end of every frame lets the receiver notice, and drop the frame instead of passing on garbage. Adding the bytes up would be cheap, but a sum cannot see two bytes swapped or two errors that cancel. Ethernet uses a **cyclic redundancy check**, a CRC: the remainder of a division. Before the 32-bit version, here is the idea at 3 bits, small enough to work by hand.
+
+## Division in which subtraction is XOR
+
+Read a string of bits as a polynomial, one power of x per bit, the leftmost bit highest:
+
+```
+1011       =  x^3 + x + 1
+1101       =  x^3 + x^2 + 1
+11010011   =  x^7 + x^6 + x^4 + x + 1
+```
+
+The arithmetic is done modulo 2, so there are no carries and no borrows: adding a bit and subtracting it are both XOR. That makes long division very simple. Wherever the leading bit is 1, write the divisor under it and XOR.
+
+To make a 3-bit CRC of a message, append three zeros (as many as the divisor's degree), divide by the **generator** `1011`, and keep the remainder. Here is the message `11010011`:
+
+```
+11010011000      the message and three zeros
+1011
+01100011000
+ 1011
+00111011000
+  1011
+00010111000
+   1011
+00000001000
+       1011
+00000000011      remainder: the CRC is 011
+```
+
+Each step clears the leading 1 and changes the next three bits. Steps with a 0 in front need nothing.
+
+## Why a remainder checks anything
+
+The sender sends the message with its remainder in place of the zeros: `11010011 011`. That string divides by `1011` with nothing left over, because subtracting the remainder from a number leaves an exact multiple. The receiver divides whatever arrives. Remainder zero: very likely intact. Anything else: something changed. In a stage-2 problem near the end you will see the 32-bit version of exactly this test.
+
+## Long division in Verilog
+
+The division is a loop over the message bits from the top, with the divisor shifted under each 1:
+
+```verilog
+localparam [10:0] POLY = 11'b1011;      // x^3 + x + 1
+
+always @* begin
+    work = {data, 3'b000};                  // the message and three zeros
+    for (i = 10; i >= 3; i = i - 1) begin
+        if (work[i]) begin
+            work = work ^ (POLY << (i - 3));    // XOR the divisor under this 1
+        end
+    end
+end
+
+assign crc = work[2:0];
+```
+
+There is no clock here. The loop unrolls into eight steps of logic, each an XOR that happens or not, so a byte goes in and a remainder comes out in the same cycle.
+
+## Where it stops working: forgetting the zeros
+
+Divide the message itself, without the three zeros:
+
+```verilog
+work = {3'b000, data};      // the zeros forgotten
+```
+
+The loop still runs and still produces three bits: the remainder of the message alone, `001` for our example instead of `011`. Worse, it looks plausible, and for some messages it even agrees: `10110000` gives `000` either way, because it is `1011` followed by zeros. A test that uses only such messages passes. The zeros are what make room for the remainder at the end of the message, so that the codeword divides exactly.
+
+> **Key insight:** the CRC is the remainder of the message shifted up by the generator's degree. The shift is what lets the sender put the remainder where the zeros were.
+
+## Why not just add the bytes?
+
+Because the division mixes every bit into the remainder, in a different place depending on where it is. Swap two bytes, and the remainder changes; flip two bits that a sum would see as cancelling, and the remainder changes. Ethernet's 32-bit CRC catches every error of one or two flipped bits in a frame, every burst of errors up to 32 bits long, and lets random corruption through only about once in four billion frames.
+
+## Testing: every input, against another method
+
+With 8 input bits there are only 256 messages, so test all of them. Work out what you expect in a way that shares nothing with the design. One way is the property above: the message followed by its CRC must divide to zero. Another is the shift register of the next problem, which reaches the same remainder one bit at a time:
+
+```verilog
+for (n = 0; n < 256; n = n + 1) begin
+    data = n;
+    #1;
+    if (crc !== crc_by_shifting(n[7:0])) errors = errors + 1;
+end
+```
+
+Known answers worked by hand, like the one above, belong in the testbench too.
+
+**The plan for your testbench.** From the shell: `data`, the instance, a function that finds the remainder by shifting, and no clock. Directed messages first, each with its remainder worked by hand: the lesson's example, `00000001`, `00000010` and `11111111`. Then the loop above over all 256 messages.
+
+## Summary
+
+- A CRC is the remainder of a division in which subtraction is XOR.
+- Append as many zeros as the generator's degree, divide, keep the remainder.
+- The message followed by its remainder divides exactly; the receiver checks for a zero remainder.
+- In Verilog the division is a loop that unrolls into logic, with no clock.
+- Test every input, against a method that shares nothing with the design.
+
+:::quiz
+What is the 3-bit CRC of `10110000` with generator `1011`?
+:::answer
+`000`. The message is `1011` followed by zeros, an exact multiple of the generator, and so is the message followed by three more zeros.
+:::
+
+:::quiz
+And of `00000001`?
+:::answer
+`011`. The only step is `1000 ^ 1011`, which leaves `0011`.
+:::
+
+@@ task
+Build `crc3_comb`, which works out the 3-bit CRC of a byte by long division. It is pure logic: no clock.
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `data` | input | 8 | the message, most significant bit first |
+| `crc` | output | 3 | the CRC |
+
+1. The generator is x^3 + x + 1, the bits `1011`.
+2. `crc` is the remainder of the message followed by three zero bits, divided by the generator, with XOR for subtraction.
+
+Why this module: the 32-bit CRC of every Ethernet frame is the same division with a longer generator, and the next problems turn it into a shift register and then into one equation per bit.
+
+## The testbench
+
+Your part of the design is only nine lines, so the weight of this problem is on the testbench. Module `tb`. Test all 256 messages, against a method that shares nothing with the design, and include the example worked in the lesson. The planted bugs are:
+
+- a division by `1101` instead of `1011`
+- a division of the message without the three zeros
+- a division that stops one step early
+- a division that subtracts with arithmetic instead of XOR
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module crc3_comb (
+    input  wire [7:0] data,
+    output wire [2:0] crc
+);
+
+localparam [10:0] POLY = 11'b1011;      // x^3 + x + 1
+
+reg [10:0] work;
+integer i;
+
+// Your code here: an always @* block that divides {data, 3'b000} by POLY, and the remainder
+// on crc.
+
+assign crc = 3'b000;
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module crc3_comb (
+    input  wire [7:0] data,
+    output wire [2:0] crc
+);
+
+localparam [10:0] POLY = 11'b1011;      // x^3 + x + 1
+
+reg [10:0] work;
+integer i;
+
+always @* begin
+    // the message and three zeros, divided from the top bit down
+    work = {data, 3'b000};
+    for (i = 10; i >= 3; i = i - 1) begin
+        if (work[i]) begin
+            work = work ^ (POLY << (i - 3));
+        end
+    end
+end
+
+assign crc = work[2:0];
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg  [7:0] data = 8'd0;
+wire [2:0] crc;
+
+integer errors = 0;
+
+crc3_comb dut (.data(data), .crc(crc));
+
+task check;
+    input [7:0] d;
+    input [2:0] want;
+    begin
+        data = d;
+        #1;
+        if (crc !== want) begin
+            $display("t=%0d ns: crc of %b is %b, expected %b", $time, d, crc, want);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    // Story 1: the example worked by hand in the lesson (a division by 1101 gives a
+    // different remainder).
+    check(8'b11010011, 3'b011);
+
+    // Story 2: 00000001. Only the last step does anything, so a division that stops one step
+    // early leaves 000.
+    check(8'b00000001, 3'b011);
+
+    // Story 3: a message whose remainder differs from that of the message alone: 11010011
+    // alone leaves 001 (forgetting the zeros), and 00000010 alone leaves 010.
+    check(8'b00000010, 3'b110);
+
+    // Story 4: 11111111, where an arithmetic subtraction borrows and goes wrong.
+    check(8'b11111111, 3'b011);
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+Start from the message with three zeros below it, and walk down from the top bit. Wherever a 1 stands, XOR the generator under it, so that the 1 is cleared. After the bit at position 3, the lowest message bit, has been handled, only the three bits under it are left: the remainder. The loop has a fixed count, so the tools unroll it into eight steps of logic.
+
+`POLY` is declared 11 bits wide so that shifting it left by up to 7 places loses nothing.
+
+The model testbench checks known answers, each chosen for one mistake:
+
+- **Story 1, the lesson's example,** catches a division by `1101`, and also the forgotten zeros (the message alone leaves `001`).
+- **Story 2, `00000001`,** catches a division that stops one step early: its only step is the last one.
+- **Story 3, `00000010`,** catches the forgotten zeros on a second message.
+- **Story 4, `11111111`,** catches subtraction with borrows: `-` in place of `^` gives a different remainder.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg  [7:0] data = 8'd0;
+wire [2:0] crc;
+
+crc3_comb dut (.data(data), .crc(crc));
+
+integer errors = 0;
+integer checks = 0;
+integer n, k;
+reg [2:0] r;
+reg       fb;
+reg [2:0] want;
+reg [10:0] code;
+
+// model 1: the shift register (Galois form) takes the message one bit at a time, MSB first
+function [2:0] crc_by_shifting;
+    input [7:0] d;
+    begin
+        r = 3'b000;
+        for (k = 7; k >= 0; k = k - 1) begin
+            fb = r[2] ^ d[k];
+            r = {r[1:0], 1'b0} ^ (fb ? 3'b011 : 3'b000);
+        end
+        crc_by_shifting = r;
+    end
+endfunction
+
+// model 2: the codeword, message followed by its CRC, is a multiple of the generator; the
+// test multiplies out every quotient instead of dividing
+function divides_exactly;
+    input [10:0] c;
+    integer q;
+    reg [10:0] product;
+    begin
+        divides_exactly = 1'b0;
+        for (q = 0; q < 256; q = q + 1) begin
+            product = 11'd0;
+            for (k = 0; k < 8; k = k + 1) begin
+                if (q[k]) product = product ^ (11'b1011 << k);
+            end
+            if (product == c) divides_exactly = 1'b1;
+        end
+    end
+endfunction
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    // directed: the lesson's examples first
+    data = 8'b11010011;
+    #1;
+    if (crc !== 3'b011) begin
+        $display("t=%0d ns: crc of 11010011 is %b, expected 011 (the example worked by hand)", $time, crc);
+        errors = errors + 1;
+    end
+
+    // every message, against both models
+    for (n = 0; n < 256; n = n + 1) begin
+        data = n;
+        #1;
+        checks = checks + 1;
+        want = crc_by_shifting(n[7:0]);
+        code = {n[7:0], crc};
+        if (crc !== want || !divides_exactly(code)) begin
+            if (errors < 6)
+                $display("t=%0d ns: crc of %b is %b, expected %b", $time, data, crc, want);
+            errors = errors + 1;
+        end
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches in %0d checks", errors, checks);
+    $finish;
+end
+
+endmodule
+
+@@ mutant Divides by 1101 instead of 1011
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module crc3_comb (
+    input  wire [7:0] data,
+    output wire [2:0] crc
+);
+
+localparam [10:0] POLY = 11'b1101;
+
+reg [10:0] work;
+integer i;
+
+always @* begin
+    work = {data, 3'b000};
+    for (i = 10; i >= 3; i = i - 1) begin
+        if (work[i]) begin
+            work = work ^ (POLY << (i - 3));
+        end
+    end
+end
+
+assign crc = work[2:0];
+
+endmodule
+
+`resetall
+
+@@ mutant Divides the message without the three zeros
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module crc3_comb (
+    input  wire [7:0] data,
+    output wire [2:0] crc
+);
+
+localparam [10:0] POLY = 11'b1011;
+
+reg [10:0] work;
+integer i;
+
+always @* begin
+    work = {3'b000, data};
+    for (i = 10; i >= 3; i = i - 1) begin
+        if (work[i]) begin
+            work = work ^ (POLY << (i - 3));
+        end
+    end
+end
+
+assign crc = work[2:0];
+
+endmodule
+
+`resetall
+
+@@ mutant Stops one step early
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module crc3_comb (
+    input  wire [7:0] data,
+    output wire [2:0] crc
+);
+
+localparam [10:0] POLY = 11'b1011;
+
+reg [10:0] work;
+integer i;
+
+always @* begin
+    work = {data, 3'b000};
+    for (i = 10; i >= 4; i = i - 1) begin
+        if (work[i]) begin
+            work = work ^ (POLY << (i - 3));
+        end
+    end
+end
+
+assign crc = work[2:0];
+
+endmodule
+
+`resetall
+
+@@ mutant Subtracts with arithmetic instead of XOR
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module crc3_comb (
+    input  wire [7:0] data,
+    output wire [2:0] crc
+);
+
+localparam [10:0] POLY = 11'b1011;
+
+reg [10:0] work;
+integer i;
+
+always @* begin
+    work = {data, 3'b000};
+    for (i = 10; i >= 3; i = i - 1) begin
+        if (work[i]) begin
+            work = work - (POLY << (i - 3));
+        end
+    end
+end
+
+assign crc = work[2:0];
+
+endmodule
+
+`resetall
+
+@@ hint
+Start from `{data, 3'b000}` and walk from bit 10 down to bit 3. Wherever a 1 stands, XOR the generator under it.
+
+@@ hint
+The generator under bit `i` is `POLY << (i - 3)`. After the loop, the remainder is in the three lowest bits. For the testbench: all 256 messages, compared with a shift register that takes the message one bit at a time (feedback = top bit XOR data bit; shift left; XOR `3'b011` when the feedback is 1), plus the lesson's worked example.
+
+@@ hint
+```verilog
+work = {data, 3'b000};
+for (i = 10; i >= 3; i = i - 1)
+    if (work[i]) work = work ^ (POLY << (i - 3));
+```

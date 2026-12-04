@@ -1,0 +1,2714 @@
+@@ meta
+title: Asking, waiting, asking again
+top: arp
+clock: clk
+time_limit: 3ms
+uses: 09-lfsr-full, 02-arp-eth-rx, 03-arp-eth-tx, 04-arp-cache
+source: the lookup half of rtl/arp.v without the gateway and subnet mask: the cache query, the broadcast request, and the waiting branch with REQUEST_RETRY_COUNT, REQUEST_RETRY_INTERVAL and REQUEST_TIMEOUT.
+
+@@ lesson
+## The other question
+
+The board can answer now. But to send the reply to the running packet, its IPv4 layer must know the PC's MAC address, and it asks the ARP block: *which MAC address has 192.168.1.100?* That is the lookup interface, a handshake with an address and a response with a MAC address or an error:
+
+```verilog
+input  wire        arp_request_valid,
+output wire        arp_request_ready,
+input  wire [31:0] arp_request_ip,
+output wire        arp_response_valid,
+input  wire        arp_response_ready,
+output wire        arp_response_error,
+output wire [47:0] arp_response_mac,
+```
+
+Usually the cache knows. When it does not, the board must ask on the cable, wait, perhaps ask again, and finally give up. This problem is that waiting.
+
+> **Warning:** `arp_response_mac` and `arp_response_error` default to 0 on every cycle, so they are right only in the cycle the response goes up. `arp_response_valid` stays high until the response is taken, but the address would read 0 by then. verilog-ethernet's `ip` module holds `arp_response_ready` high for the whole lookup, so it always takes the response in that first cycle. Your testbench should do the same.
+
+## The first step: the cache
+
+The starter has the idle half of the lookup side. It takes a lookup only when no response is waiting, `arp_request_ready_next = !arp_response_valid_next`. The broadcast address 255.255.255.255 needs no lookup and is answered with `ff:ff:ff:ff:ff:ff` at once. Any other address goes to the cache, and the query is repeated every cycle until the cache answers. A hit is the response. A miss sends a broadcast request, a packet with an empty target hardware address, and starts the waiting:
+
+```verilog
+arp_request_operation_next = 1'b1;
+outgoing_frame_valid_next = 1'b1;
+outgoing_eth_dest_mac_next = 48'hffffffffffff;
+outgoing_arp_oper_next = ARP_OPER_ARP_REQUEST;
+outgoing_arp_tha_next = 48'h000000000000;
+outgoing_arp_tpa_next = arp_request_ip_reg;
+arp_request_retry_cnt_next = REQUEST_RETRY_COUNT-1;
+arp_request_timer_next = REQUEST_RETRY_INTERVAL;
+```
+
+`arp_request_ip_reg` holds the address from the lookup, because the source has moved on. `REQUEST_RETRY_COUNT` is the number of requests in all, so after this first one there are `REQUEST_RETRY_COUNT-1` left.
+
+## Waiting by asking the cache
+
+While `arp_request_operation_reg` is set, how does the module notice the answer? Not by watching incoming packets. The station's reply arrives like any other ARP packet, and the half you wrote last time puts its sender into the cache. So the waiting branch asks the cache, again and again, and a hit means the answer has come:
+
+```verilog
+arp_request_ready_next = 1'b0;
+cache_query_request_valid_next = 1'b1;
+arp_request_timer_next = arp_request_timer_reg - 1;
+if (cache_query_response_valid && !cache_query_response_error) begin
+    arp_request_operation_next = 1'b0;
+    cache_query_request_valid_next = 1'b0;
+    arp_response_valid_next = 1'b1;
+    arp_response_error_next = 1'b0;
+    arp_response_mac_next = cache_query_response_mac;
+end
+```
+
+`!cache_query_response_error` matters: the first answers are misses, and only a hit ends the waiting. One mechanism, the cache, serves both the answered request and every later lookup.
+
+## Asking again, and giving up
+
+The timer counts down every cycle. When it reaches 0, the module either asks again or gives up:
+
+```verilog
+if (arp_request_timer_reg == 0) begin
+    if (arp_request_retry_cnt_reg > 0) begin
+        // the same broadcast request, for arp_request_ip_reg
+        arp_request_retry_cnt_next = arp_request_retry_cnt_reg - 1;
+        arp_request_timer_next = (arp_request_retry_cnt_reg > 1) ? REQUEST_RETRY_INTERVAL : REQUEST_TIMEOUT;
+    end else begin
+        arp_request_operation_next = 1'b0;
+        arp_response_valid_next = 1'b1;
+        arp_response_error_next = 1'b1;
+        cache_query_request_valid_next = 1'b0;
+    end
+end
+```
+
+With tiny timers, two requests in all and 3 cycles for both the interval and the timeout, here is a lookup that nobody answers:
+
+```wave
+clk          pppppppppppppp
+lookup       10............
+request_out  0...10..1.....
+waiting      0...1.......0.
+timer        xxxx========xx  3 2 1 0 3 2 1 0
+retries      =...=...=.....  0 1 0
+error_resp   0...........10
+```
+
+The lookup is taken, the cache misses, and the first request goes out (`request_out`) as the waiting begins, with the timer at 3 and one retry left. The timer runs down to 0. The second request goes out with no retry left, so the timer is loaded with the timeout, 3 again. When it reaches 0 the lookup ends with the error set.
+
+With the defaults, `REQUEST_RETRY_COUNT` 4, an interval of 250,000,000 cycles and a timeout of 3,750,000,000, the board asks four times, two seconds apart, and gives up 30 seconds after the last request. The response with the error set tells the IPv4 layer to drop its packet.
+
+> **In the real code:** `rtl/arp.v` writes the retry's timer with an `if` rather than `?:`; the `?:` above is only shorter on the page. Its default timeout is written `125000000*30`, and 3,750,000,000 does not fit in the 32-bit signed arithmetic that Verilog gives unsized numbers. xsim wraps it to a negative number, which the 36-bit timer turns into about 545 seconds, while Icarus keeps 30. Ours writes `36'd125000000*30`, a 36-bit product that every tool reads as 30 seconds. It also has a gateway and a subnet mask in the idle half: an address outside the subnet is looked up as the gateway's. That is [[07-gateway]]. Until then, every address is looked up directly.
+
+## Testing it
+
+Short timers make the waiting testable: instantiate `arp` with `.REQUEST_RETRY_INTERVAL(100)` and `.REQUEST_TIMEOUT(300)` and three requests. Your lookup task should do what a real source does and change `arp_request_ip` as soon as the lookup is taken. A station that answers is your request task from the last problem turned into a reply: operation `0002`, the station as sender, the board as target.
+
+Record the target address of every frame the board sends, its bytes 24 to 27, and every response:
+
+```verilog
+if (n_byte >= 24) tpa[n_out][31 - 8 * (n_byte - 24) -: 8] = m_eth_payload_axis_tdata;
+```
+
+**The plan for your testbench.** First a lookup of 192.168.1.77: one broadcast request for it, and no response yet; then send the station's reply: a response with its MAC address. Then a lookup of 192.168.1.99 that nobody answers: wait 800 cycles, then check that exactly three requests went out, every one for 192.168.1.99, and that one response came with the error set.
+
+## Summary
+
+- A lookup is answered from the cache; a miss sends a broadcast request and starts a timer.
+- The waiting branch polls the cache: the reply goes into it like any ARP packet, and a hit ends the wait.
+- When the timer runs out the request is repeated, up to `REQUEST_RETRY_COUNT` requests in all, then the lookup ends with the error set.
+
+:::quiz
+The station answers while the third request is still being sent. When does the lookup end, and with what?
+:::answer
+A few cycles after the reply has been read and written into the cache: the next cache query hits, and the response carries the station's MAC address with the error clear. The third request still goes out, but nothing waits for an answer to it.
+:::
+
+@@ task
+Continue `arp`. The starter is your `arp` of the last problem with the idle half of the lookup side added: the broadcast address, the cache query, the answer from the cache, and the first request. Write the waiting branch, while `arp_request_operation_reg` is set.
+
+## The design
+
+Module `arp`, parameters:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `CACHE_ADDR_WIDTH` | 9 | cache entries, as a power of two |
+| `REQUEST_RETRY_COUNT` | 4 | requests in all before giving up |
+| `REQUEST_RETRY_INTERVAL` | 250000000 | cycles between requests (2 s at 125 MHz) |
+| `REQUEST_TIMEOUT` | 3750000000 | cycles after the last request (30 s) |
+
+1. While waiting: `arp_request_ready_next = 0`, `cache_query_request_valid_next = 1`, `arp_request_timer_next = arp_request_timer_reg - 1`.
+2. A cache answer without the error ends the waiting: clear `arp_request_operation_next` and `cache_query_request_valid_next`; respond with the MAC address and the error clear.
+3. When `arp_request_timer_reg` is 0 and `arp_request_retry_cnt_reg > 0`: send the broadcast request again for `arp_request_ip_reg`, count the retries down, and load the timer with `REQUEST_RETRY_INTERVAL` if `arp_request_retry_cnt_reg > 1`, otherwise `REQUEST_TIMEOUT`.
+4. When the timer is 0 and no retries are left: clear `arp_request_operation_next` and `cache_query_request_valid_next`, and respond with the error set.
+
+Why this module: the IPv4 layer cannot send to a station before this lookup has found its MAC address.
+
+## The testbench
+
+Module `tb`. Short timers, a lookup task whose source moves on, a task that sends a station's reply, and a record of requests and responses. The planted bugs are:
+
+- an `arp` that never counts its retries down, so it never gives up
+- an `arp` that gives up with the error clear
+- an `arp` that ends the waiting at the first cache answer, a miss
+- an `arp` whose repeated requests ask for whatever address is on the lookup input now
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arp #(
+    parameter CACHE_ADDR_WIDTH = 9,
+    parameter REQUEST_RETRY_COUNT = 4,
+    parameter REQUEST_RETRY_INTERVAL = 125000000*2,
+    parameter REQUEST_TIMEOUT = 36'd125000000*30
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    // ARP frames from eth_demux2
+    input  wire        s_eth_hdr_valid,
+    output wire        s_eth_hdr_ready,
+    input  wire [47:0] s_eth_dest_mac,
+    input  wire [47:0] s_eth_src_mac,
+    input  wire [15:0] s_eth_type,
+    input  wire [7:0]  s_eth_payload_axis_tdata,
+    input  wire        s_eth_payload_axis_tvalid,
+    output wire        s_eth_payload_axis_tready,
+    input  wire        s_eth_payload_axis_tlast,
+    input  wire        s_eth_payload_axis_tuser,
+
+    // ARP frames to send
+    output wire        m_eth_hdr_valid,
+    input  wire        m_eth_hdr_ready,
+    output wire [47:0] m_eth_dest_mac,
+    output wire [47:0] m_eth_src_mac,
+    output wire [15:0] m_eth_type,
+    output wire [7:0]  m_eth_payload_axis_tdata,
+    output wire        m_eth_payload_axis_tvalid,
+    input  wire        m_eth_payload_axis_tready,
+    output wire        m_eth_payload_axis_tlast,
+    output wire        m_eth_payload_axis_tuser,
+
+    // "which MAC address has this IPv4 address?"
+    input  wire        arp_request_valid,
+    output wire        arp_request_ready,
+    input  wire [31:0] arp_request_ip,
+    output wire        arp_response_valid,
+    input  wire        arp_response_ready,
+    output wire        arp_response_error,
+    output wire [47:0] arp_response_mac,
+
+    input  wire [47:0] local_mac,
+    input  wire [31:0] local_ip,
+    input  wire        clear_cache
+);
+
+localparam [15:0]
+    ARP_OPER_ARP_REQUEST = 16'h0001,
+    ARP_OPER_ARP_REPLY = 16'h0002;
+
+wire incoming_frame_valid;
+reg  incoming_frame_ready;
+wire [47:0] incoming_eth_dest_mac;
+wire [47:0] incoming_eth_src_mac;
+wire [15:0] incoming_eth_type;
+wire [15:0] incoming_arp_htype;
+wire [15:0] incoming_arp_ptype;
+wire [7:0]  incoming_arp_hlen;
+wire [7:0]  incoming_arp_plen;
+wire [15:0] incoming_arp_oper;
+wire [47:0] incoming_arp_sha;
+wire [31:0] incoming_arp_spa;
+wire [47:0] incoming_arp_tha;
+wire [31:0] incoming_arp_tpa;
+
+arp_eth_rx arp_eth_rx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_eth_hdr_valid(s_eth_hdr_valid),
+    .s_eth_hdr_ready(s_eth_hdr_ready),
+    .s_eth_dest_mac(s_eth_dest_mac),
+    .s_eth_src_mac(s_eth_src_mac),
+    .s_eth_type(s_eth_type),
+    .s_eth_payload_axis_tdata(s_eth_payload_axis_tdata),
+    .s_eth_payload_axis_tvalid(s_eth_payload_axis_tvalid),
+    .s_eth_payload_axis_tready(s_eth_payload_axis_tready),
+    .s_eth_payload_axis_tlast(s_eth_payload_axis_tlast),
+    .s_eth_payload_axis_tuser(s_eth_payload_axis_tuser),
+    .m_frame_valid(incoming_frame_valid),
+    .m_frame_ready(incoming_frame_ready),
+    .m_eth_dest_mac(incoming_eth_dest_mac),
+    .m_eth_src_mac(incoming_eth_src_mac),
+    .m_eth_type(incoming_eth_type),
+    .m_arp_htype(incoming_arp_htype),
+    .m_arp_ptype(incoming_arp_ptype),
+    .m_arp_hlen(incoming_arp_hlen),
+    .m_arp_plen(incoming_arp_plen),
+    .m_arp_oper(incoming_arp_oper),
+    .m_arp_sha(incoming_arp_sha),
+    .m_arp_spa(incoming_arp_spa),
+    .m_arp_tha(incoming_arp_tha),
+    .m_arp_tpa(incoming_arp_tpa),
+    .busy(),
+    .error_header_early_termination(),
+    .error_invalid_header()
+);
+
+reg outgoing_frame_valid_reg = 1'b0, outgoing_frame_valid_next;
+wire outgoing_frame_ready;
+reg [47:0] outgoing_eth_dest_mac_reg = 48'd0, outgoing_eth_dest_mac_next;
+reg [15:0] outgoing_arp_oper_reg = 16'd0, outgoing_arp_oper_next;
+reg [47:0] outgoing_arp_tha_reg = 48'd0, outgoing_arp_tha_next;
+reg [31:0] outgoing_arp_tpa_reg = 32'd0, outgoing_arp_tpa_next;
+
+arp_eth_tx arp_eth_tx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_frame_valid(outgoing_frame_valid_reg),
+    .s_frame_ready(outgoing_frame_ready),
+    .s_eth_dest_mac(outgoing_eth_dest_mac_reg),
+    .s_eth_src_mac(local_mac),
+    .s_eth_type(16'h0806),
+    .s_arp_htype(16'h0001),
+    .s_arp_ptype(16'h0800),
+    .s_arp_oper(outgoing_arp_oper_reg),
+    .s_arp_sha(local_mac),
+    .s_arp_spa(local_ip),
+    .s_arp_tha(outgoing_arp_tha_reg),
+    .s_arp_tpa(outgoing_arp_tpa_reg),
+    .m_eth_hdr_valid(m_eth_hdr_valid),
+    .m_eth_hdr_ready(m_eth_hdr_ready),
+    .m_eth_dest_mac(m_eth_dest_mac),
+    .m_eth_src_mac(m_eth_src_mac),
+    .m_eth_type(m_eth_type),
+    .m_eth_payload_axis_tdata(m_eth_payload_axis_tdata),
+    .m_eth_payload_axis_tvalid(m_eth_payload_axis_tvalid),
+    .m_eth_payload_axis_tready(m_eth_payload_axis_tready),
+    .m_eth_payload_axis_tlast(m_eth_payload_axis_tlast),
+    .m_eth_payload_axis_tuser(m_eth_payload_axis_tuser),
+    .busy()
+);
+
+reg cache_query_request_valid_reg = 1'b0, cache_query_request_valid_next;
+reg [31:0] cache_query_request_ip_reg = 32'd0, cache_query_request_ip_next;
+wire cache_query_response_valid;
+wire cache_query_response_error;
+wire [47:0] cache_query_response_mac;
+
+reg cache_write_request_valid_reg = 1'b0, cache_write_request_valid_next;
+reg [31:0] cache_write_request_ip_reg = 32'd0, cache_write_request_ip_next;
+reg [47:0] cache_write_request_mac_reg = 48'd0, cache_write_request_mac_next;
+
+arp_cache #(
+    .CACHE_ADDR_WIDTH(CACHE_ADDR_WIDTH)
+)
+arp_cache_inst (
+    .clk(clk),
+    .rst(rst),
+    .query_request_valid(cache_query_request_valid_reg),
+    .query_request_ready(),
+    .query_request_ip(cache_query_request_ip_reg),
+    .query_response_valid(cache_query_response_valid),
+    .query_response_ready(1'b1),
+    .query_response_error(cache_query_response_error),
+    .query_response_mac(cache_query_response_mac),
+    .write_request_valid(cache_write_request_valid_reg),
+    .write_request_ready(),
+    .write_request_ip(cache_write_request_ip_reg),
+    .write_request_mac(cache_write_request_mac_reg),
+    .clear_cache(clear_cache)
+);
+
+reg arp_request_operation_reg = 1'b0, arp_request_operation_next;
+
+reg arp_request_ready_reg = 1'b0, arp_request_ready_next;
+reg [31:0] arp_request_ip_reg = 32'd0, arp_request_ip_next;
+
+reg arp_response_valid_reg = 1'b0, arp_response_valid_next;
+reg arp_response_error_reg = 1'b0, arp_response_error_next;
+reg [47:0] arp_response_mac_reg = 48'd0, arp_response_mac_next;
+
+reg [5:0] arp_request_retry_cnt_reg = 6'd0, arp_request_retry_cnt_next;
+reg [35:0] arp_request_timer_reg = 36'd0, arp_request_timer_next;
+
+assign arp_request_ready = arp_request_ready_reg;
+
+assign arp_response_valid = arp_response_valid_reg;
+assign arp_response_error = arp_response_error_reg;
+assign arp_response_mac = arp_response_mac_reg;
+
+always @* begin
+    incoming_frame_ready = 1'b0;
+
+    outgoing_frame_valid_next = outgoing_frame_valid_reg && !outgoing_frame_ready;
+    outgoing_eth_dest_mac_next = outgoing_eth_dest_mac_reg;
+    outgoing_arp_oper_next = outgoing_arp_oper_reg;
+    outgoing_arp_tha_next = outgoing_arp_tha_reg;
+    outgoing_arp_tpa_next = outgoing_arp_tpa_reg;
+
+    cache_query_request_valid_next = 1'b0;
+    cache_query_request_ip_next = cache_query_request_ip_reg;
+
+    cache_write_request_valid_next = 1'b0;
+    cache_write_request_mac_next = cache_write_request_mac_reg;
+    cache_write_request_ip_next = cache_write_request_ip_reg;
+
+    arp_request_ready_next = 1'b0;
+    arp_request_ip_next = arp_request_ip_reg;
+    arp_request_operation_next = arp_request_operation_reg;
+    arp_request_retry_cnt_next = arp_request_retry_cnt_reg;
+    arp_request_timer_next = arp_request_timer_reg;
+    arp_response_valid_next = arp_response_valid_reg && !arp_response_ready;
+    arp_response_error_next = 1'b0;
+    arp_response_mac_next = 48'd0;
+
+    // incoming packets: learn the sender, answer questions about us
+    incoming_frame_ready = outgoing_frame_ready;
+
+    if (incoming_frame_valid && incoming_frame_ready) begin
+        if (incoming_eth_type == 16'h0806 && incoming_arp_htype == 16'h0001 && incoming_arp_ptype == 16'h0800) begin
+            cache_write_request_valid_next = 1'b1;
+            cache_write_request_ip_next = incoming_arp_spa;
+            cache_write_request_mac_next = incoming_arp_sha;
+
+            if (incoming_arp_oper == ARP_OPER_ARP_REQUEST) begin
+                if (incoming_arp_tpa == local_ip) begin
+                    // "who has local_ip?": we do
+                    outgoing_frame_valid_next = 1'b1;
+                    outgoing_eth_dest_mac_next = incoming_eth_src_mac;
+                    outgoing_arp_oper_next = ARP_OPER_ARP_REPLY;
+                    outgoing_arp_tha_next = incoming_arp_sha;
+                    outgoing_arp_tpa_next = incoming_arp_spa;
+                end
+            end
+        end
+    end
+
+    // lookups: from the cache, or by asking on the wire
+    if (arp_request_operation_reg) begin
+        // Your code here: while a request is out, keep querying the cache and count the timer down;
+        // answer when the cache knows the address; when the timer runs out, ask again or give up.
+        arp_request_ready_next = 1'b0;
+    end else begin
+        arp_request_ready_next = !arp_response_valid_next;
+        if (cache_query_request_valid_reg) begin
+            cache_query_request_valid_next = 1'b1;
+            if (cache_query_response_valid) begin
+                if (cache_query_response_error) begin
+                    // not in the cache: ask on the wire
+                    arp_request_operation_next = 1'b1;
+                    outgoing_frame_valid_next = 1'b1;
+                    outgoing_eth_dest_mac_next = 48'hffffffffffff;
+                    outgoing_arp_oper_next = ARP_OPER_ARP_REQUEST;
+                    outgoing_arp_tha_next = 48'h000000000000;
+                    outgoing_arp_tpa_next = arp_request_ip_reg;
+                    arp_request_retry_cnt_next = REQUEST_RETRY_COUNT-1;
+                    arp_request_timer_next = REQUEST_RETRY_INTERVAL;
+                end else begin
+                    // in the cache
+                    cache_query_request_valid_next = 1'b0;
+                    arp_response_valid_next = 1'b1;
+                    arp_response_error_next = 1'b0;
+                    arp_response_mac_next = cache_query_response_mac;
+                end
+            end
+        end else if (arp_request_valid && arp_request_ready) begin
+            if (arp_request_ip == 32'hffffffff) begin
+                // the broadcast address needs no lookup
+                arp_response_valid_next = 1'b1;
+                arp_response_error_next = 1'b0;
+                arp_response_mac_next = 48'hffffffffffff;
+            end else begin
+                // any other address: look it up
+                cache_query_request_valid_next = 1'b1;
+                cache_query_request_ip_next = arp_request_ip;
+                arp_request_ip_next = arp_request_ip;
+            end
+        end
+    end
+end
+
+always @(posedge clk) begin
+    outgoing_frame_valid_reg <= outgoing_frame_valid_next;
+    cache_query_request_valid_reg <= cache_query_request_valid_next;
+    cache_write_request_valid_reg <= cache_write_request_valid_next;
+    arp_request_ready_reg <= arp_request_ready_next;
+    arp_request_operation_reg <= arp_request_operation_next;
+    arp_request_retry_cnt_reg <= arp_request_retry_cnt_next;
+    arp_request_timer_reg <= arp_request_timer_next;
+    arp_response_valid_reg <= arp_response_valid_next;
+
+    cache_query_request_ip_reg <= cache_query_request_ip_next;
+    outgoing_eth_dest_mac_reg <= outgoing_eth_dest_mac_next;
+    outgoing_arp_oper_reg <= outgoing_arp_oper_next;
+    outgoing_arp_tha_reg <= outgoing_arp_tha_next;
+    outgoing_arp_tpa_reg <= outgoing_arp_tpa_next;
+    cache_write_request_mac_reg <= cache_write_request_mac_next;
+    cache_write_request_ip_reg <= cache_write_request_ip_next;
+    arp_request_ip_reg <= arp_request_ip_next;
+    arp_response_error_reg <= arp_response_error_next;
+    arp_response_mac_reg <= arp_response_mac_next;
+
+    if (rst) begin
+        outgoing_frame_valid_reg <= 1'b0;
+        cache_query_request_valid_reg <= 1'b0;
+        cache_write_request_valid_reg <= 1'b0;
+        arp_request_ready_reg <= 1'b0;
+        arp_request_operation_reg <= 1'b0;
+        arp_request_retry_cnt_reg <= 6'd0;
+        arp_request_timer_reg <= 36'd0;
+        arp_response_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arp #(
+    parameter CACHE_ADDR_WIDTH = 9,
+    parameter REQUEST_RETRY_COUNT = 4,
+    parameter REQUEST_RETRY_INTERVAL = 125000000*2,
+    parameter REQUEST_TIMEOUT = 36'd125000000*30
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    // ARP frames from eth_demux2
+    input  wire        s_eth_hdr_valid,
+    output wire        s_eth_hdr_ready,
+    input  wire [47:0] s_eth_dest_mac,
+    input  wire [47:0] s_eth_src_mac,
+    input  wire [15:0] s_eth_type,
+    input  wire [7:0]  s_eth_payload_axis_tdata,
+    input  wire        s_eth_payload_axis_tvalid,
+    output wire        s_eth_payload_axis_tready,
+    input  wire        s_eth_payload_axis_tlast,
+    input  wire        s_eth_payload_axis_tuser,
+
+    // ARP frames to send
+    output wire        m_eth_hdr_valid,
+    input  wire        m_eth_hdr_ready,
+    output wire [47:0] m_eth_dest_mac,
+    output wire [47:0] m_eth_src_mac,
+    output wire [15:0] m_eth_type,
+    output wire [7:0]  m_eth_payload_axis_tdata,
+    output wire        m_eth_payload_axis_tvalid,
+    input  wire        m_eth_payload_axis_tready,
+    output wire        m_eth_payload_axis_tlast,
+    output wire        m_eth_payload_axis_tuser,
+
+    // "which MAC address has this IPv4 address?"
+    input  wire        arp_request_valid,
+    output wire        arp_request_ready,
+    input  wire [31:0] arp_request_ip,
+    output wire        arp_response_valid,
+    input  wire        arp_response_ready,
+    output wire        arp_response_error,
+    output wire [47:0] arp_response_mac,
+
+    input  wire [47:0] local_mac,
+    input  wire [31:0] local_ip,
+    input  wire        clear_cache
+);
+
+localparam [15:0]
+    ARP_OPER_ARP_REQUEST = 16'h0001,
+    ARP_OPER_ARP_REPLY = 16'h0002;
+
+wire incoming_frame_valid;
+reg  incoming_frame_ready;
+wire [47:0] incoming_eth_dest_mac;
+wire [47:0] incoming_eth_src_mac;
+wire [15:0] incoming_eth_type;
+wire [15:0] incoming_arp_htype;
+wire [15:0] incoming_arp_ptype;
+wire [7:0]  incoming_arp_hlen;
+wire [7:0]  incoming_arp_plen;
+wire [15:0] incoming_arp_oper;
+wire [47:0] incoming_arp_sha;
+wire [31:0] incoming_arp_spa;
+wire [47:0] incoming_arp_tha;
+wire [31:0] incoming_arp_tpa;
+
+arp_eth_rx arp_eth_rx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_eth_hdr_valid(s_eth_hdr_valid),
+    .s_eth_hdr_ready(s_eth_hdr_ready),
+    .s_eth_dest_mac(s_eth_dest_mac),
+    .s_eth_src_mac(s_eth_src_mac),
+    .s_eth_type(s_eth_type),
+    .s_eth_payload_axis_tdata(s_eth_payload_axis_tdata),
+    .s_eth_payload_axis_tvalid(s_eth_payload_axis_tvalid),
+    .s_eth_payload_axis_tready(s_eth_payload_axis_tready),
+    .s_eth_payload_axis_tlast(s_eth_payload_axis_tlast),
+    .s_eth_payload_axis_tuser(s_eth_payload_axis_tuser),
+    .m_frame_valid(incoming_frame_valid),
+    .m_frame_ready(incoming_frame_ready),
+    .m_eth_dest_mac(incoming_eth_dest_mac),
+    .m_eth_src_mac(incoming_eth_src_mac),
+    .m_eth_type(incoming_eth_type),
+    .m_arp_htype(incoming_arp_htype),
+    .m_arp_ptype(incoming_arp_ptype),
+    .m_arp_hlen(incoming_arp_hlen),
+    .m_arp_plen(incoming_arp_plen),
+    .m_arp_oper(incoming_arp_oper),
+    .m_arp_sha(incoming_arp_sha),
+    .m_arp_spa(incoming_arp_spa),
+    .m_arp_tha(incoming_arp_tha),
+    .m_arp_tpa(incoming_arp_tpa),
+    .busy(),
+    .error_header_early_termination(),
+    .error_invalid_header()
+);
+
+reg outgoing_frame_valid_reg = 1'b0, outgoing_frame_valid_next;
+wire outgoing_frame_ready;
+reg [47:0] outgoing_eth_dest_mac_reg = 48'd0, outgoing_eth_dest_mac_next;
+reg [15:0] outgoing_arp_oper_reg = 16'd0, outgoing_arp_oper_next;
+reg [47:0] outgoing_arp_tha_reg = 48'd0, outgoing_arp_tha_next;
+reg [31:0] outgoing_arp_tpa_reg = 32'd0, outgoing_arp_tpa_next;
+
+arp_eth_tx arp_eth_tx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_frame_valid(outgoing_frame_valid_reg),
+    .s_frame_ready(outgoing_frame_ready),
+    .s_eth_dest_mac(outgoing_eth_dest_mac_reg),
+    .s_eth_src_mac(local_mac),
+    .s_eth_type(16'h0806),
+    .s_arp_htype(16'h0001),
+    .s_arp_ptype(16'h0800),
+    .s_arp_oper(outgoing_arp_oper_reg),
+    .s_arp_sha(local_mac),
+    .s_arp_spa(local_ip),
+    .s_arp_tha(outgoing_arp_tha_reg),
+    .s_arp_tpa(outgoing_arp_tpa_reg),
+    .m_eth_hdr_valid(m_eth_hdr_valid),
+    .m_eth_hdr_ready(m_eth_hdr_ready),
+    .m_eth_dest_mac(m_eth_dest_mac),
+    .m_eth_src_mac(m_eth_src_mac),
+    .m_eth_type(m_eth_type),
+    .m_eth_payload_axis_tdata(m_eth_payload_axis_tdata),
+    .m_eth_payload_axis_tvalid(m_eth_payload_axis_tvalid),
+    .m_eth_payload_axis_tready(m_eth_payload_axis_tready),
+    .m_eth_payload_axis_tlast(m_eth_payload_axis_tlast),
+    .m_eth_payload_axis_tuser(m_eth_payload_axis_tuser),
+    .busy()
+);
+
+reg cache_query_request_valid_reg = 1'b0, cache_query_request_valid_next;
+reg [31:0] cache_query_request_ip_reg = 32'd0, cache_query_request_ip_next;
+wire cache_query_response_valid;
+wire cache_query_response_error;
+wire [47:0] cache_query_response_mac;
+
+reg cache_write_request_valid_reg = 1'b0, cache_write_request_valid_next;
+reg [31:0] cache_write_request_ip_reg = 32'd0, cache_write_request_ip_next;
+reg [47:0] cache_write_request_mac_reg = 48'd0, cache_write_request_mac_next;
+
+arp_cache #(
+    .CACHE_ADDR_WIDTH(CACHE_ADDR_WIDTH)
+)
+arp_cache_inst (
+    .clk(clk),
+    .rst(rst),
+    .query_request_valid(cache_query_request_valid_reg),
+    .query_request_ready(),
+    .query_request_ip(cache_query_request_ip_reg),
+    .query_response_valid(cache_query_response_valid),
+    .query_response_ready(1'b1),
+    .query_response_error(cache_query_response_error),
+    .query_response_mac(cache_query_response_mac),
+    .write_request_valid(cache_write_request_valid_reg),
+    .write_request_ready(),
+    .write_request_ip(cache_write_request_ip_reg),
+    .write_request_mac(cache_write_request_mac_reg),
+    .clear_cache(clear_cache)
+);
+
+reg arp_request_operation_reg = 1'b0, arp_request_operation_next;
+
+reg arp_request_ready_reg = 1'b0, arp_request_ready_next;
+reg [31:0] arp_request_ip_reg = 32'd0, arp_request_ip_next;
+
+reg arp_response_valid_reg = 1'b0, arp_response_valid_next;
+reg arp_response_error_reg = 1'b0, arp_response_error_next;
+reg [47:0] arp_response_mac_reg = 48'd0, arp_response_mac_next;
+
+reg [5:0] arp_request_retry_cnt_reg = 6'd0, arp_request_retry_cnt_next;
+reg [35:0] arp_request_timer_reg = 36'd0, arp_request_timer_next;
+
+assign arp_request_ready = arp_request_ready_reg;
+
+assign arp_response_valid = arp_response_valid_reg;
+assign arp_response_error = arp_response_error_reg;
+assign arp_response_mac = arp_response_mac_reg;
+
+always @* begin
+    incoming_frame_ready = 1'b0;
+
+    outgoing_frame_valid_next = outgoing_frame_valid_reg && !outgoing_frame_ready;
+    outgoing_eth_dest_mac_next = outgoing_eth_dest_mac_reg;
+    outgoing_arp_oper_next = outgoing_arp_oper_reg;
+    outgoing_arp_tha_next = outgoing_arp_tha_reg;
+    outgoing_arp_tpa_next = outgoing_arp_tpa_reg;
+
+    cache_query_request_valid_next = 1'b0;
+    cache_query_request_ip_next = cache_query_request_ip_reg;
+
+    cache_write_request_valid_next = 1'b0;
+    cache_write_request_mac_next = cache_write_request_mac_reg;
+    cache_write_request_ip_next = cache_write_request_ip_reg;
+
+    arp_request_ready_next = 1'b0;
+    arp_request_ip_next = arp_request_ip_reg;
+    arp_request_operation_next = arp_request_operation_reg;
+    arp_request_retry_cnt_next = arp_request_retry_cnt_reg;
+    arp_request_timer_next = arp_request_timer_reg;
+    arp_response_valid_next = arp_response_valid_reg && !arp_response_ready;
+    arp_response_error_next = 1'b0;
+    arp_response_mac_next = 48'd0;
+
+    // incoming packets: learn the sender, answer questions about us
+    incoming_frame_ready = outgoing_frame_ready;
+
+    if (incoming_frame_valid && incoming_frame_ready) begin
+        if (incoming_eth_type == 16'h0806 && incoming_arp_htype == 16'h0001 && incoming_arp_ptype == 16'h0800) begin
+            cache_write_request_valid_next = 1'b1;
+            cache_write_request_ip_next = incoming_arp_spa;
+            cache_write_request_mac_next = incoming_arp_sha;
+
+            if (incoming_arp_oper == ARP_OPER_ARP_REQUEST) begin
+                if (incoming_arp_tpa == local_ip) begin
+                    // "who has local_ip?": we do
+                    outgoing_frame_valid_next = 1'b1;
+                    outgoing_eth_dest_mac_next = incoming_eth_src_mac;
+                    outgoing_arp_oper_next = ARP_OPER_ARP_REPLY;
+                    outgoing_arp_tha_next = incoming_arp_sha;
+                    outgoing_arp_tpa_next = incoming_arp_spa;
+                end
+            end
+        end
+    end
+
+    // lookups: from the cache, or by asking on the wire
+    if (arp_request_operation_reg) begin
+        arp_request_ready_next = 1'b0;
+        cache_query_request_valid_next = 1'b1;
+        arp_request_timer_next = arp_request_timer_reg - 1;
+        // the reply goes into the cache, so a successful query means it came
+        if (cache_query_response_valid && !cache_query_response_error) begin
+            arp_request_operation_next = 1'b0;
+            cache_query_request_valid_next = 1'b0;
+            arp_response_valid_next = 1'b1;
+            arp_response_error_next = 1'b0;
+            arp_response_mac_next = cache_query_response_mac;
+        end
+        if (arp_request_timer_reg == 0) begin
+            if (arp_request_retry_cnt_reg > 0) begin
+                // ask again
+                outgoing_frame_valid_next = 1'b1;
+                outgoing_eth_dest_mac_next = 48'hffffffffffff;
+                outgoing_arp_oper_next = ARP_OPER_ARP_REQUEST;
+                outgoing_arp_tha_next = 48'h000000000000;
+                outgoing_arp_tpa_next = arp_request_ip_reg;
+                arp_request_retry_cnt_next = arp_request_retry_cnt_reg - 1;
+                if (arp_request_retry_cnt_reg > 1) begin
+                    arp_request_timer_next = REQUEST_RETRY_INTERVAL;
+                end else begin
+                    arp_request_timer_next = REQUEST_TIMEOUT;
+                end
+            end else begin
+                // give up
+                arp_request_operation_next = 1'b0;
+                arp_response_valid_next = 1'b1;
+                arp_response_error_next = 1'b1;
+                cache_query_request_valid_next = 1'b0;
+            end
+        end
+    end else begin
+        arp_request_ready_next = !arp_response_valid_next;
+        if (cache_query_request_valid_reg) begin
+            cache_query_request_valid_next = 1'b1;
+            if (cache_query_response_valid) begin
+                if (cache_query_response_error) begin
+                    // not in the cache: ask on the wire
+                    arp_request_operation_next = 1'b1;
+                    outgoing_frame_valid_next = 1'b1;
+                    outgoing_eth_dest_mac_next = 48'hffffffffffff;
+                    outgoing_arp_oper_next = ARP_OPER_ARP_REQUEST;
+                    outgoing_arp_tha_next = 48'h000000000000;
+                    outgoing_arp_tpa_next = arp_request_ip_reg;
+                    arp_request_retry_cnt_next = REQUEST_RETRY_COUNT-1;
+                    arp_request_timer_next = REQUEST_RETRY_INTERVAL;
+                end else begin
+                    // in the cache
+                    cache_query_request_valid_next = 1'b0;
+                    arp_response_valid_next = 1'b1;
+                    arp_response_error_next = 1'b0;
+                    arp_response_mac_next = cache_query_response_mac;
+                end
+            end
+        end else if (arp_request_valid && arp_request_ready) begin
+            if (arp_request_ip == 32'hffffffff) begin
+                // the broadcast address needs no lookup
+                arp_response_valid_next = 1'b1;
+                arp_response_error_next = 1'b0;
+                arp_response_mac_next = 48'hffffffffffff;
+            end else begin
+                // any other address: look it up
+                cache_query_request_valid_next = 1'b1;
+                cache_query_request_ip_next = arp_request_ip;
+                arp_request_ip_next = arp_request_ip;
+            end
+        end
+    end
+end
+
+always @(posedge clk) begin
+    outgoing_frame_valid_reg <= outgoing_frame_valid_next;
+    cache_query_request_valid_reg <= cache_query_request_valid_next;
+    cache_write_request_valid_reg <= cache_write_request_valid_next;
+    arp_request_ready_reg <= arp_request_ready_next;
+    arp_request_operation_reg <= arp_request_operation_next;
+    arp_request_retry_cnt_reg <= arp_request_retry_cnt_next;
+    arp_request_timer_reg <= arp_request_timer_next;
+    arp_response_valid_reg <= arp_response_valid_next;
+
+    cache_query_request_ip_reg <= cache_query_request_ip_next;
+    outgoing_eth_dest_mac_reg <= outgoing_eth_dest_mac_next;
+    outgoing_arp_oper_reg <= outgoing_arp_oper_next;
+    outgoing_arp_tha_reg <= outgoing_arp_tha_next;
+    outgoing_arp_tpa_reg <= outgoing_arp_tpa_next;
+    cache_write_request_mac_reg <= cache_write_request_mac_next;
+    cache_write_request_ip_reg <= cache_write_request_ip_next;
+    arp_request_ip_reg <= arp_request_ip_next;
+    arp_response_error_reg <= arp_response_error_next;
+    arp_response_mac_reg <= arp_response_mac_next;
+
+    if (rst) begin
+        outgoing_frame_valid_reg <= 1'b0;
+        cache_query_request_valid_reg <= 1'b0;
+        cache_write_request_valid_reg <= 1'b0;
+        arp_request_ready_reg <= 1'b0;
+        arp_request_operation_reg <= 1'b0;
+        arp_request_retry_cnt_reg <= 6'd0;
+        arp_request_timer_reg <= 36'd0;
+        arp_response_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+localparam [47:0] LOCAL_MAC = 48'h020000000000;
+localparam [31:0] LOCAL_IP  = 32'hC0A80180;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+reg         s_eth_hdr_valid = 1'b0;
+wire        s_eth_hdr_ready;
+reg  [47:0] s_eth_src_mac = 48'd0;
+reg  [7:0]  s_eth_payload_axis_tdata = 8'd0;
+reg         s_eth_payload_axis_tvalid = 1'b0;
+wire        s_eth_payload_axis_tready;
+reg         s_eth_payload_axis_tlast = 1'b0;
+wire        m_eth_hdr_valid;
+reg         m_eth_hdr_ready = 1'b0;
+wire [47:0] m_eth_dest_mac;
+wire [7:0]  m_eth_payload_axis_tdata;
+wire        m_eth_payload_axis_tvalid;
+reg         m_eth_payload_axis_tready = 1'b0;
+wire        m_eth_payload_axis_tlast;
+reg         arp_request_valid = 1'b0;
+wire        arp_request_ready;
+reg  [31:0] arp_request_ip = 32'd0;
+wire        arp_response_valid;
+wire        arp_response_error;
+wire [47:0] arp_response_mac;
+
+// short timers: ask again after 100 cycles, give up 300 cycles after the third request
+arp #(.CACHE_ADDR_WIDTH(4), .REQUEST_RETRY_COUNT(3), .REQUEST_RETRY_INTERVAL(100), .REQUEST_TIMEOUT(300)) dut (
+    .clk(clk), .rst(rst),
+    .s_eth_hdr_valid(s_eth_hdr_valid), .s_eth_hdr_ready(s_eth_hdr_ready),
+    .s_eth_dest_mac(LOCAL_MAC), .s_eth_src_mac(s_eth_src_mac), .s_eth_type(16'h0806),
+    .s_eth_payload_axis_tdata(s_eth_payload_axis_tdata), .s_eth_payload_axis_tvalid(s_eth_payload_axis_tvalid),
+    .s_eth_payload_axis_tready(s_eth_payload_axis_tready), .s_eth_payload_axis_tlast(s_eth_payload_axis_tlast),
+    .s_eth_payload_axis_tuser(1'b0),
+    .m_eth_hdr_valid(m_eth_hdr_valid), .m_eth_hdr_ready(m_eth_hdr_ready),
+    .m_eth_dest_mac(m_eth_dest_mac), .m_eth_src_mac(), .m_eth_type(),
+    .m_eth_payload_axis_tdata(m_eth_payload_axis_tdata), .m_eth_payload_axis_tvalid(m_eth_payload_axis_tvalid),
+    .m_eth_payload_axis_tready(m_eth_payload_axis_tready), .m_eth_payload_axis_tlast(m_eth_payload_axis_tlast),
+    .m_eth_payload_axis_tuser(),
+    .arp_request_valid(arp_request_valid), .arp_request_ready(arp_request_ready), .arp_request_ip(arp_request_ip),
+    .arp_response_valid(arp_response_valid), .arp_response_ready(1'b1),
+    .arp_response_error(arp_response_error), .arp_response_mac(arp_response_mac),
+    .local_mac(LOCAL_MAC), .local_ip(LOCAL_IP),
+    .clear_cache(1'b0)
+);
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer b, k;
+
+// frames sent: destination and the target address (bytes 24 to 27) of each
+reg         in_frame = 1'b0;
+reg [47:0]  dest [0:15];
+reg [31:0]  tpa [0:15];
+integer     n_out = 0, n_byte = 0;
+// responses
+reg [48:0]  resp [0:7];
+integer     n_resp = 0;
+
+always @(negedge clk) begin
+    m_eth_hdr_ready = !in_frame;
+    m_eth_payload_axis_tready = in_frame;
+end
+
+always @(posedge clk) begin
+    if (m_eth_payload_axis_tvalid && m_eth_payload_axis_tready) begin
+        if (n_byte >= 24) tpa[n_out][31 - 8 * (n_byte - 24) -: 8] = m_eth_payload_axis_tdata;
+        n_byte = n_byte + 1;
+        if (m_eth_payload_axis_tlast) begin
+            n_out = n_out + 1;
+            in_frame = 1'b0;
+        end
+    end
+    if (m_eth_hdr_valid && m_eth_hdr_ready) begin
+        dest[n_out] = m_eth_dest_mac;
+        n_byte = 0;
+        in_frame = 1'b1;
+    end
+    if (arp_response_valid) begin
+        resp[n_resp] = {arp_response_error, arp_response_mac};
+        n_resp = n_resp + 1;
+    end
+end
+
+// ask for `ip`; the source moves on as soon as the lookup is taken
+task lookup;
+    input [31:0] ip;
+    begin
+        @(negedge clk);
+        arp_request_valid = 1'b1;
+        arp_request_ip = ip;
+        @(posedge clk);
+        while (!arp_request_ready) @(posedge clk);
+        @(negedge clk);
+        arp_request_valid = 1'b0;
+        arp_request_ip = 32'h0;
+    end
+endtask
+
+// an ARP reply from `sha`/`spa` to the board
+task reply;
+    input [47:0] sha;
+    input [31:0] spa;
+    reg [223:0] p;
+    begin
+        p = {16'h0001, 16'h0800, 8'd6, 8'd4, 16'h0002, sha, spa, LOCAL_MAC, LOCAL_IP};
+        @(negedge clk);
+        s_eth_hdr_valid = 1'b1;
+        s_eth_src_mac = sha;
+        @(posedge clk);
+        while (!s_eth_hdr_ready) @(posedge clk);
+        @(negedge clk);
+        s_eth_hdr_valid = 1'b0;
+        for (b = 0; b < 28; b = b + 1) begin
+            s_eth_payload_axis_tvalid = 1'b1;
+            s_eth_payload_axis_tdata = p[223 - 8 * b -: 8];
+            s_eth_payload_axis_tlast = (b == 27);
+            @(posedge clk);
+            while (!s_eth_payload_axis_tready) @(posedge clk);
+            @(negedge clk);
+        end
+        s_eth_payload_axis_tvalid = 1'b0;
+        s_eth_payload_axis_tlast = 1'b0;
+    end
+endtask
+
+task fail_if;
+    input bad;
+    input [8*60-1:0] what;
+    begin
+        if (bad) begin
+            errors = errors + 1;
+            $display("t=%0d ns: %0s", $time, what);
+        end
+    end
+endtask
+
+initial begin
+    #200000;
+    $display("TEST FAILED: timed out");
+    $finish;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (4) @(posedge clk);
+    @(negedge clk) rst = 1'b0;
+    repeat (40) @(posedge clk);    // the cache's sweep after reset
+
+    // 1. an unknown station answers the first request: the lookup gets its MAC address
+    lookup(32'hC0A8014D);
+    repeat (50) @(posedge clk);
+    fail_if(n_out != 1 || dest[0] !== 48'hFFFFFFFFFFFF || tpa[0] !== 32'hC0A8014D, "a broadcast request for 192.168.1.77");
+    fail_if(n_resp != 0, "no response before the answer");
+    reply(48'h02000000004D, 32'hC0A8014D);
+    repeat (20) @(posedge clk);
+    fail_if(n_resp != 1 || resp[0] !== {1'b0, 48'h02000000004D}, "the response is the station's address");
+
+    // 2. a station that never answers: three requests, every one for it, then an error
+    lookup(32'hC0A80163);
+    repeat (800) @(posedge clk);
+    fail_if(n_out != 4, "three requests");
+    for (k = 1; k < 4; k = k + 1)
+        fail_if(tpa[k] !== 32'hC0A80163, "every request asks for 192.168.1.99");
+    fail_if(n_resp != 2 || resp[1][48] !== 1'b1, "then a response with the error set");
+
+    if (errors == 0) $display("TEST PASSED");
+    else $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The waiting branch never looks at incoming packets. It polls the cache, and the cache learns the answer through the path that already existed. That keeps the two halves of `arp` independent: one learns and answers, the other asks and waits.
+
+- **The station that answers** catches the `arp` that ends the waiting at the first answer: it responds before the reply has arrived, with a MAC address from an empty entry.
+- **The station that never answers** catches the other three: endless requests from the one that never counts down, requests for 0.0.0.0 from the one that reads the live input (your lookup task has moved on), and a response without the error from the one that gives up wrongly.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+localparam [47:0] LOCAL_MAC = 48'h020000000000;
+localparam [31:0] LOCAL_IP  = 32'hC0A80180;
+localparam [47:0] PC_MAC    = 48'h020000000001;
+localparam [31:0] PC_IP     = 32'hC0A80164;
+localparam INTERVAL = 200, TIMEOUT = 600;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+reg         s_eth_hdr_valid = 1'b0;
+wire        s_eth_hdr_ready;
+reg  [47:0] s_eth_dest_mac = 48'd0, s_eth_src_mac = 48'd0;
+reg  [7:0]  s_eth_payload_axis_tdata = 8'd0;
+reg         s_eth_payload_axis_tvalid = 1'b0;
+wire        s_eth_payload_axis_tready;
+reg         s_eth_payload_axis_tlast = 1'b0, s_eth_payload_axis_tuser = 1'b0;
+wire        m_eth_hdr_valid;
+reg         m_eth_hdr_ready = 1'b0;
+wire [47:0] m_eth_dest_mac, m_eth_src_mac;
+wire [15:0] m_eth_type;
+wire [7:0]  m_eth_payload_axis_tdata;
+wire        m_eth_payload_axis_tvalid;
+reg         m_eth_payload_axis_tready = 1'b0;
+wire        m_eth_payload_axis_tlast, m_eth_payload_axis_tuser;
+reg         arp_request_valid = 1'b0;
+wire        arp_request_ready;
+reg  [31:0] arp_request_ip = 32'd0;
+wire        arp_response_valid;
+reg         arp_response_ready = 1'b1;
+wire        arp_response_error;
+wire [47:0] arp_response_mac;
+reg         clear_cache = 1'b0;
+
+arp #(.CACHE_ADDR_WIDTH(4), .REQUEST_RETRY_COUNT(3), .REQUEST_RETRY_INTERVAL(INTERVAL), .REQUEST_TIMEOUT(TIMEOUT)) dut (
+    .clk(clk), .rst(rst),
+    .s_eth_hdr_valid(s_eth_hdr_valid), .s_eth_hdr_ready(s_eth_hdr_ready),
+    .s_eth_dest_mac(s_eth_dest_mac), .s_eth_src_mac(s_eth_src_mac), .s_eth_type(16'h0806),
+    .s_eth_payload_axis_tdata(s_eth_payload_axis_tdata), .s_eth_payload_axis_tvalid(s_eth_payload_axis_tvalid),
+    .s_eth_payload_axis_tready(s_eth_payload_axis_tready), .s_eth_payload_axis_tlast(s_eth_payload_axis_tlast),
+    .s_eth_payload_axis_tuser(s_eth_payload_axis_tuser),
+    .m_eth_hdr_valid(m_eth_hdr_valid), .m_eth_hdr_ready(m_eth_hdr_ready),
+    .m_eth_dest_mac(m_eth_dest_mac), .m_eth_src_mac(m_eth_src_mac), .m_eth_type(m_eth_type),
+    .m_eth_payload_axis_tdata(m_eth_payload_axis_tdata), .m_eth_payload_axis_tvalid(m_eth_payload_axis_tvalid),
+    .m_eth_payload_axis_tready(m_eth_payload_axis_tready), .m_eth_payload_axis_tlast(m_eth_payload_axis_tlast),
+    .m_eth_payload_axis_tuser(m_eth_payload_axis_tuser),
+    .arp_request_valid(arp_request_valid), .arp_request_ready(arp_request_ready), .arp_request_ip(arp_request_ip),
+    .arp_response_valid(arp_response_valid), .arp_response_ready(arp_response_ready),
+    .arp_response_error(arp_response_error), .arp_response_mac(arp_response_mac),
+    .local_mac(LOCAL_MAC), .local_ip(LOCAL_IP),
+    .clear_cache(clear_cache)
+);
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer k, b;
+
+// ---- outgoing frames: the sink behaves like eth_axis_tx; every frame is recorded
+reg         in_frame = 1'b0;
+reg [111:0] out_hdr [0:63];
+reg [223:0] out_pkt [0:63];
+reg [7:0]   out_len [0:63];
+integer     n_out = 0, out_byte = 0;
+reg [223:0] cur_pkt;
+
+always @(negedge clk) begin
+    m_eth_hdr_ready = !in_frame;
+    m_eth_payload_axis_tready = in_frame;
+end
+
+always @(posedge clk) begin
+    if (m_eth_payload_axis_tvalid && m_eth_payload_axis_tready) begin
+        if (out_byte < 28) cur_pkt[223 - 8 * out_byte -: 8] = m_eth_payload_axis_tdata;
+        out_byte = out_byte + 1;
+        if (m_eth_payload_axis_tlast) begin
+            out_pkt[n_out] = cur_pkt;
+            out_len[n_out] = out_byte;
+            n_out = n_out + 1;
+            in_frame = 1'b0;
+        end
+    end
+    if (m_eth_hdr_valid && m_eth_hdr_ready) begin
+        out_hdr[n_out] = {m_eth_dest_mac, m_eth_src_mac, m_eth_type};
+        out_byte = 0;
+        in_frame = 1'b1;
+    end
+end
+
+// ---- responses to lookups, recorded
+reg [48:0] resp [0:63];      // {error, mac}
+integer    n_resp = 0;
+always @(posedge clk) begin
+    if (arp_response_valid && arp_response_ready) begin
+        resp[n_resp] = {arp_response_error, arp_response_mac};
+        n_resp = n_resp + 1;
+    end
+end
+
+task fail;
+    input [8*80-1:0] what;
+    begin
+        errors = errors + 1;
+        if (errors <= 6) $display("t=%0d ns: %0s", $time, what);
+    end
+endtask
+
+// ---- an incoming ARP frame: Ethernet header, 28 bytes (+ padding), tuser on the last byte
+task arrive;
+    input [47:0]  eth_src;
+    input [47:0]  eth_dest;
+    input [223:0] pkt;
+    input integer len;
+    input bad;
+    begin
+        @(negedge clk);
+        s_eth_hdr_valid = 1'b1;
+        s_eth_src_mac = eth_src;
+        s_eth_dest_mac = eth_dest;
+        @(posedge clk);
+        while (!s_eth_hdr_ready) @(posedge clk);
+        @(negedge clk);
+        s_eth_hdr_valid = 1'b0;
+        for (b = 0; b < len; b = b + 1) begin
+            s_eth_payload_axis_tvalid = 1'b1;
+            s_eth_payload_axis_tdata = (b < 28) ? pkt[223 - 8 * b -: 8] : 8'h00;
+            s_eth_payload_axis_tlast = (b == len - 1);
+            s_eth_payload_axis_tuser = bad && (b == len - 1);
+            @(posedge clk);
+            while (!s_eth_payload_axis_tready) @(posedge clk);
+            @(negedge clk);
+        end
+        s_eth_payload_axis_tvalid = 1'b0;
+        s_eth_payload_axis_tlast = 1'b0;
+        s_eth_payload_axis_tuser = 1'b0;
+    end
+endtask
+
+function [223:0] packet;
+    input [15:0] htype;
+    input [15:0] oper;
+    input [47:0] sha;
+    input [31:0] spa;
+    input [47:0] tha;
+    input [31:0] tpa;
+    begin
+        packet = {htype, 16'h0800, 8'd6, 8'd4, oper, sha, spa, tha, tpa};
+    end
+endfunction
+
+task lookup;
+    input [31:0] ip;
+    begin
+        @(negedge clk);
+        arp_request_valid = 1'b1;
+        arp_request_ip = ip;
+        @(posedge clk);
+        while (!arp_request_ready) @(posedge clk);
+        @(negedge clk);
+        arp_request_valid = 1'b0;
+        arp_request_ip = 32'h0;     // the source moves on
+    end
+endtask
+
+task wait_resp;   // until response number n has come, or `limit` cycles
+    input integer n;
+    input integer limit;
+    integer c;
+    begin
+        c = 0;
+        while (n_resp <= n && c < limit) begin
+            @(posedge clk);
+            c = c + 1;
+        end
+    end
+endtask
+
+task expect_frame;  // outgoing frame number n
+    input integer n;
+    input [111:0] hdr;
+    input [223:0] pkt;
+    input [8*60-1:0] what;
+    begin
+        if (n_out <= n) fail({what, ": no frame was sent"});
+        else if (out_hdr[n] !== hdr || out_pkt[n] !== pkt || out_len[n] != 28) begin
+            errors = errors + 1;
+            if (errors <= 6)
+                $display("t=%0d ns: %0s: frame %0d is %h / %h (%0d bytes), expected %h / %h", $time, what, n,
+                         out_hdr[n], out_pkt[n], out_len[n], hdr, pkt);
+        end
+    end
+endtask
+
+task expect_resp;   // response number n
+    input integer n;
+    input [48:0] want;
+    input [8*60-1:0] what;
+    begin
+        if (n_resp <= n) fail({what, ": no response"});
+        else if (resp[n] !== want) begin
+            errors = errors + 1;
+            if (errors <= 6) $display("t=%0d ns: %0s: response %0d is %h, expected %h", $time, what, n, resp[n], want);
+        end
+    end
+endtask
+
+initial begin
+    #2000000;
+    $display("t=%0d ns: the ARP block stopped", $time);
+    $display("TEST FAILED: timed out");
+    $finish;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (4) @(posedge clk);
+    @(negedge clk) rst = 1'b0;
+    repeat (40) @(posedge clk);          // the cache's sweep after reset
+
+    // 1. the running request: who has 192.168.1.128? tell 192.168.1.100 -> a reply to the PC
+    arrive(PC_MAC, 48'hFFFFFFFFFFFF, packet(16'h0001, 16'h0001, PC_MAC, PC_IP, 48'h0, LOCAL_IP), 46, 1'b0);
+    repeat (60) @(posedge clk);
+    expect_frame(0, {PC_MAC, LOCAL_MAC, 16'h0806}, packet(16'h0001, 16'h0002, LOCAL_MAC, LOCAL_IP, PC_MAC, PC_IP), "the reply");
+    // the PC was learned from its request: a lookup is answered from the cache, with no frame
+    lookup(PC_IP);
+    wait_resp(0, 100);
+    expect_resp(0, {1'b0, PC_MAC}, "the PC from the cache");
+    if (n_out != 1) fail("a lookup that hits the cache sends no frame");
+
+    // 2. a request for another station: no reply, but its sender is learned
+    arrive(48'h020000000033, 48'hFFFFFFFFFFFF, packet(16'h0001, 16'h0001, 48'h020000000033, 32'hC0A80121, 48'h0, 32'hC0A80132), 46, 1'b0);
+    repeat (60) @(posedge clk);
+    if (n_out != 1) fail("no reply to a request for another station");
+    lookup(32'hC0A80121);
+    wait_resp(1, 100);
+    expect_resp(1, {1'b0, 48'h020000000033}, "a sender learned from someone else's request");
+
+    // 3. packets that must be ignored: hardware type 6, and a frame marked bad
+    arrive(48'h020000000044, 48'hFFFFFFFFFFFF, packet(16'h0006, 16'h0001, 48'h020000000044, 32'hC0A80144, 48'h0, LOCAL_IP), 46, 1'b0);
+    arrive(48'h020000000055, 48'hFFFFFFFFFFFF, packet(16'h0001, 16'h0001, 48'h020000000055, 32'hC0A80155, 48'h0, LOCAL_IP), 46, 1'b1);
+    repeat (60) @(posedge clk);
+    if (n_out != 1) fail("no reply to an ignored packet");
+
+    // 4. an unknown station: a broadcast request; its reply comes in; the lookup is answered
+    lookup(32'hC0A8014D);
+    repeat (60) @(posedge clk);
+    expect_frame(1, {48'hFFFFFFFFFFFF, LOCAL_MAC, 16'h0806}, packet(16'h0001, 16'h0001, LOCAL_MAC, LOCAL_IP, 48'h0, 32'hC0A8014D), "the request");
+    arrive(48'h02000000004D, LOCAL_MAC, packet(16'h0001, 16'h0002, 48'h02000000004D, 32'hC0A8014D, LOCAL_MAC, LOCAL_IP), 28, 1'b0);
+    wait_resp(2, 100);
+    expect_resp(2, {1'b0, 48'h02000000004D}, "the station that answered");
+
+    // 5. a station that never answers: three requests, then an error
+    lookup(32'hC0A80163);
+    wait_resp(3, 2 * INTERVAL + TIMEOUT + 200);
+    expect_resp(3, {1'b1, 48'h0}, "a station that never answers");
+    if (n_out != 5) fail("three requests before giving up");
+    for (k = 2; k < n_out && k < 5; k = k + 1)
+        expect_frame(k, {48'hFFFFFFFFFFFF, LOCAL_MAC, 16'h0806}, packet(16'h0001, 16'h0001, LOCAL_MAC, LOCAL_IP, 48'h0, 32'hC0A80163), "a retry");
+
+    // 6. the broadcast address needs no lookup
+    lookup(32'hFFFFFFFF);
+    wait_resp(4, 100);
+    expect_resp(4, {1'b0, 48'hFFFFFFFFFFFF}, "the broadcast address");
+    if (n_out != 5) fail("no frame for the broadcast address");
+
+    // 8. a response not taken at once: no new lookup is taken over it. (As in the real file, the
+    //    response's MAC address is valid only in the cycle the response goes up; ip always takes
+    //    it then, so only its error bit is checked here.)
+    arp_response_ready = 1'b0;
+    fork
+        lookup(PC_IP);
+        begin
+            repeat (5) @(negedge clk);
+            lookup(32'hFFFFFFFF);
+        end
+        begin
+            repeat (20) @(negedge clk);
+            if (arp_request_ready !== 1'b0) fail("a lookup is taken while a response waits");
+            arp_response_ready = 1'b1;
+        end
+    join
+    wait_resp(6, 100);
+    if (n_resp != 7) fail("two responses for the two lookups");
+    else if (resp[5][48] !== 1'b0) fail("the held response has the error clear");
+    expect_resp(6, {1'b0, 48'hFFFFFFFFFFFF}, "then the broadcast address");
+
+    // 9. after clear_cache the PC must be asked for again
+    @(negedge clk) clear_cache = 1'b1;
+    @(negedge clk) clear_cache = 1'b0;
+    repeat (40) @(posedge clk);
+    lookup(PC_IP);
+    repeat (60) @(posedge clk);
+    expect_frame(5, {48'hFFFFFFFFFFFF, LOCAL_MAC, 16'h0806}, packet(16'h0001, 16'h0001, LOCAL_MAC, LOCAL_IP, 48'h0, PC_IP), "asking for the PC after clear_cache");
+    arrive(PC_MAC, LOCAL_MAC, packet(16'h0001, 16'h0002, PC_MAC, PC_IP, LOCAL_MAC, LOCAL_IP), 46, 1'b0);
+    wait_resp(7, 100);
+    expect_resp(7, {1'b0, PC_MAC}, "the PC again");
+
+    if (errors == 0) $display("TEST PASSED");
+    else $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ mutant The retries are never counted down, so it never gives up
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arp #(
+    parameter CACHE_ADDR_WIDTH = 9,
+    parameter REQUEST_RETRY_COUNT = 4,
+    parameter REQUEST_RETRY_INTERVAL = 125000000*2,
+    parameter REQUEST_TIMEOUT = 36'd125000000*30
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    // ARP frames from eth_demux2
+    input  wire        s_eth_hdr_valid,
+    output wire        s_eth_hdr_ready,
+    input  wire [47:0] s_eth_dest_mac,
+    input  wire [47:0] s_eth_src_mac,
+    input  wire [15:0] s_eth_type,
+    input  wire [7:0]  s_eth_payload_axis_tdata,
+    input  wire        s_eth_payload_axis_tvalid,
+    output wire        s_eth_payload_axis_tready,
+    input  wire        s_eth_payload_axis_tlast,
+    input  wire        s_eth_payload_axis_tuser,
+
+    // ARP frames to send
+    output wire        m_eth_hdr_valid,
+    input  wire        m_eth_hdr_ready,
+    output wire [47:0] m_eth_dest_mac,
+    output wire [47:0] m_eth_src_mac,
+    output wire [15:0] m_eth_type,
+    output wire [7:0]  m_eth_payload_axis_tdata,
+    output wire        m_eth_payload_axis_tvalid,
+    input  wire        m_eth_payload_axis_tready,
+    output wire        m_eth_payload_axis_tlast,
+    output wire        m_eth_payload_axis_tuser,
+
+    // "which MAC address has this IPv4 address?"
+    input  wire        arp_request_valid,
+    output wire        arp_request_ready,
+    input  wire [31:0] arp_request_ip,
+    output wire        arp_response_valid,
+    input  wire        arp_response_ready,
+    output wire        arp_response_error,
+    output wire [47:0] arp_response_mac,
+
+    input  wire [47:0] local_mac,
+    input  wire [31:0] local_ip,
+    input  wire        clear_cache
+);
+
+localparam [15:0]
+    ARP_OPER_ARP_REQUEST = 16'h0001,
+    ARP_OPER_ARP_REPLY = 16'h0002;
+
+wire incoming_frame_valid;
+reg  incoming_frame_ready;
+wire [47:0] incoming_eth_dest_mac;
+wire [47:0] incoming_eth_src_mac;
+wire [15:0] incoming_eth_type;
+wire [15:0] incoming_arp_htype;
+wire [15:0] incoming_arp_ptype;
+wire [7:0]  incoming_arp_hlen;
+wire [7:0]  incoming_arp_plen;
+wire [15:0] incoming_arp_oper;
+wire [47:0] incoming_arp_sha;
+wire [31:0] incoming_arp_spa;
+wire [47:0] incoming_arp_tha;
+wire [31:0] incoming_arp_tpa;
+
+arp_eth_rx arp_eth_rx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_eth_hdr_valid(s_eth_hdr_valid),
+    .s_eth_hdr_ready(s_eth_hdr_ready),
+    .s_eth_dest_mac(s_eth_dest_mac),
+    .s_eth_src_mac(s_eth_src_mac),
+    .s_eth_type(s_eth_type),
+    .s_eth_payload_axis_tdata(s_eth_payload_axis_tdata),
+    .s_eth_payload_axis_tvalid(s_eth_payload_axis_tvalid),
+    .s_eth_payload_axis_tready(s_eth_payload_axis_tready),
+    .s_eth_payload_axis_tlast(s_eth_payload_axis_tlast),
+    .s_eth_payload_axis_tuser(s_eth_payload_axis_tuser),
+    .m_frame_valid(incoming_frame_valid),
+    .m_frame_ready(incoming_frame_ready),
+    .m_eth_dest_mac(incoming_eth_dest_mac),
+    .m_eth_src_mac(incoming_eth_src_mac),
+    .m_eth_type(incoming_eth_type),
+    .m_arp_htype(incoming_arp_htype),
+    .m_arp_ptype(incoming_arp_ptype),
+    .m_arp_hlen(incoming_arp_hlen),
+    .m_arp_plen(incoming_arp_plen),
+    .m_arp_oper(incoming_arp_oper),
+    .m_arp_sha(incoming_arp_sha),
+    .m_arp_spa(incoming_arp_spa),
+    .m_arp_tha(incoming_arp_tha),
+    .m_arp_tpa(incoming_arp_tpa),
+    .busy(),
+    .error_header_early_termination(),
+    .error_invalid_header()
+);
+
+reg outgoing_frame_valid_reg = 1'b0, outgoing_frame_valid_next;
+wire outgoing_frame_ready;
+reg [47:0] outgoing_eth_dest_mac_reg = 48'd0, outgoing_eth_dest_mac_next;
+reg [15:0] outgoing_arp_oper_reg = 16'd0, outgoing_arp_oper_next;
+reg [47:0] outgoing_arp_tha_reg = 48'd0, outgoing_arp_tha_next;
+reg [31:0] outgoing_arp_tpa_reg = 32'd0, outgoing_arp_tpa_next;
+
+arp_eth_tx arp_eth_tx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_frame_valid(outgoing_frame_valid_reg),
+    .s_frame_ready(outgoing_frame_ready),
+    .s_eth_dest_mac(outgoing_eth_dest_mac_reg),
+    .s_eth_src_mac(local_mac),
+    .s_eth_type(16'h0806),
+    .s_arp_htype(16'h0001),
+    .s_arp_ptype(16'h0800),
+    .s_arp_oper(outgoing_arp_oper_reg),
+    .s_arp_sha(local_mac),
+    .s_arp_spa(local_ip),
+    .s_arp_tha(outgoing_arp_tha_reg),
+    .s_arp_tpa(outgoing_arp_tpa_reg),
+    .m_eth_hdr_valid(m_eth_hdr_valid),
+    .m_eth_hdr_ready(m_eth_hdr_ready),
+    .m_eth_dest_mac(m_eth_dest_mac),
+    .m_eth_src_mac(m_eth_src_mac),
+    .m_eth_type(m_eth_type),
+    .m_eth_payload_axis_tdata(m_eth_payload_axis_tdata),
+    .m_eth_payload_axis_tvalid(m_eth_payload_axis_tvalid),
+    .m_eth_payload_axis_tready(m_eth_payload_axis_tready),
+    .m_eth_payload_axis_tlast(m_eth_payload_axis_tlast),
+    .m_eth_payload_axis_tuser(m_eth_payload_axis_tuser),
+    .busy()
+);
+
+reg cache_query_request_valid_reg = 1'b0, cache_query_request_valid_next;
+reg [31:0] cache_query_request_ip_reg = 32'd0, cache_query_request_ip_next;
+wire cache_query_response_valid;
+wire cache_query_response_error;
+wire [47:0] cache_query_response_mac;
+
+reg cache_write_request_valid_reg = 1'b0, cache_write_request_valid_next;
+reg [31:0] cache_write_request_ip_reg = 32'd0, cache_write_request_ip_next;
+reg [47:0] cache_write_request_mac_reg = 48'd0, cache_write_request_mac_next;
+
+arp_cache #(
+    .CACHE_ADDR_WIDTH(CACHE_ADDR_WIDTH)
+)
+arp_cache_inst (
+    .clk(clk),
+    .rst(rst),
+    .query_request_valid(cache_query_request_valid_reg),
+    .query_request_ready(),
+    .query_request_ip(cache_query_request_ip_reg),
+    .query_response_valid(cache_query_response_valid),
+    .query_response_ready(1'b1),
+    .query_response_error(cache_query_response_error),
+    .query_response_mac(cache_query_response_mac),
+    .write_request_valid(cache_write_request_valid_reg),
+    .write_request_ready(),
+    .write_request_ip(cache_write_request_ip_reg),
+    .write_request_mac(cache_write_request_mac_reg),
+    .clear_cache(clear_cache)
+);
+
+reg arp_request_operation_reg = 1'b0, arp_request_operation_next;
+
+reg arp_request_ready_reg = 1'b0, arp_request_ready_next;
+reg [31:0] arp_request_ip_reg = 32'd0, arp_request_ip_next;
+
+reg arp_response_valid_reg = 1'b0, arp_response_valid_next;
+reg arp_response_error_reg = 1'b0, arp_response_error_next;
+reg [47:0] arp_response_mac_reg = 48'd0, arp_response_mac_next;
+
+reg [5:0] arp_request_retry_cnt_reg = 6'd0, arp_request_retry_cnt_next;
+reg [35:0] arp_request_timer_reg = 36'd0, arp_request_timer_next;
+
+assign arp_request_ready = arp_request_ready_reg;
+
+assign arp_response_valid = arp_response_valid_reg;
+assign arp_response_error = arp_response_error_reg;
+assign arp_response_mac = arp_response_mac_reg;
+
+always @* begin
+    incoming_frame_ready = 1'b0;
+
+    outgoing_frame_valid_next = outgoing_frame_valid_reg && !outgoing_frame_ready;
+    outgoing_eth_dest_mac_next = outgoing_eth_dest_mac_reg;
+    outgoing_arp_oper_next = outgoing_arp_oper_reg;
+    outgoing_arp_tha_next = outgoing_arp_tha_reg;
+    outgoing_arp_tpa_next = outgoing_arp_tpa_reg;
+
+    cache_query_request_valid_next = 1'b0;
+    cache_query_request_ip_next = cache_query_request_ip_reg;
+
+    cache_write_request_valid_next = 1'b0;
+    cache_write_request_mac_next = cache_write_request_mac_reg;
+    cache_write_request_ip_next = cache_write_request_ip_reg;
+
+    arp_request_ready_next = 1'b0;
+    arp_request_ip_next = arp_request_ip_reg;
+    arp_request_operation_next = arp_request_operation_reg;
+    arp_request_retry_cnt_next = arp_request_retry_cnt_reg;
+    arp_request_timer_next = arp_request_timer_reg;
+    arp_response_valid_next = arp_response_valid_reg && !arp_response_ready;
+    arp_response_error_next = 1'b0;
+    arp_response_mac_next = 48'd0;
+
+    // incoming packets: learn the sender, answer questions about us
+    incoming_frame_ready = outgoing_frame_ready;
+
+    if (incoming_frame_valid && incoming_frame_ready) begin
+        if (incoming_eth_type == 16'h0806 && incoming_arp_htype == 16'h0001 && incoming_arp_ptype == 16'h0800) begin
+            cache_write_request_valid_next = 1'b1;
+            cache_write_request_ip_next = incoming_arp_spa;
+            cache_write_request_mac_next = incoming_arp_sha;
+
+            if (incoming_arp_oper == ARP_OPER_ARP_REQUEST) begin
+                if (incoming_arp_tpa == local_ip) begin
+                    // "who has local_ip?": we do
+                    outgoing_frame_valid_next = 1'b1;
+                    outgoing_eth_dest_mac_next = incoming_eth_src_mac;
+                    outgoing_arp_oper_next = ARP_OPER_ARP_REPLY;
+                    outgoing_arp_tha_next = incoming_arp_sha;
+                    outgoing_arp_tpa_next = incoming_arp_spa;
+                end
+            end
+        end
+    end
+
+    // lookups: from the cache, or by asking on the wire
+    if (arp_request_operation_reg) begin
+        arp_request_ready_next = 1'b0;
+        cache_query_request_valid_next = 1'b1;
+        arp_request_timer_next = arp_request_timer_reg - 1;
+        // the reply goes into the cache, so a successful query means it came
+        if (cache_query_response_valid && !cache_query_response_error) begin
+            arp_request_operation_next = 1'b0;
+            cache_query_request_valid_next = 1'b0;
+            arp_response_valid_next = 1'b1;
+            arp_response_error_next = 1'b0;
+            arp_response_mac_next = cache_query_response_mac;
+        end
+        if (arp_request_timer_reg == 0) begin
+            if (arp_request_retry_cnt_reg > 0) begin
+                // ask again
+                outgoing_frame_valid_next = 1'b1;
+                outgoing_eth_dest_mac_next = 48'hffffffffffff;
+                outgoing_arp_oper_next = ARP_OPER_ARP_REQUEST;
+                outgoing_arp_tha_next = 48'h000000000000;
+                outgoing_arp_tpa_next = arp_request_ip_reg;
+                if (arp_request_retry_cnt_reg > 1) begin
+                    arp_request_timer_next = REQUEST_RETRY_INTERVAL;
+                end else begin
+                    arp_request_timer_next = REQUEST_TIMEOUT;
+                end
+            end else begin
+                // give up
+                arp_request_operation_next = 1'b0;
+                arp_response_valid_next = 1'b1;
+                arp_response_error_next = 1'b1;
+                cache_query_request_valid_next = 1'b0;
+            end
+        end
+    end else begin
+        arp_request_ready_next = !arp_response_valid_next;
+        if (cache_query_request_valid_reg) begin
+            cache_query_request_valid_next = 1'b1;
+            if (cache_query_response_valid) begin
+                if (cache_query_response_error) begin
+                    // not in the cache: ask on the wire
+                    arp_request_operation_next = 1'b1;
+                    outgoing_frame_valid_next = 1'b1;
+                    outgoing_eth_dest_mac_next = 48'hffffffffffff;
+                    outgoing_arp_oper_next = ARP_OPER_ARP_REQUEST;
+                    outgoing_arp_tha_next = 48'h000000000000;
+                    outgoing_arp_tpa_next = arp_request_ip_reg;
+                    arp_request_retry_cnt_next = REQUEST_RETRY_COUNT-1;
+                    arp_request_timer_next = REQUEST_RETRY_INTERVAL;
+                end else begin
+                    // in the cache
+                    cache_query_request_valid_next = 1'b0;
+                    arp_response_valid_next = 1'b1;
+                    arp_response_error_next = 1'b0;
+                    arp_response_mac_next = cache_query_response_mac;
+                end
+            end
+        end else if (arp_request_valid && arp_request_ready) begin
+            if (arp_request_ip == 32'hffffffff) begin
+                // the broadcast address needs no lookup
+                arp_response_valid_next = 1'b1;
+                arp_response_error_next = 1'b0;
+                arp_response_mac_next = 48'hffffffffffff;
+            end else begin
+                // any other address: look it up
+                cache_query_request_valid_next = 1'b1;
+                cache_query_request_ip_next = arp_request_ip;
+                arp_request_ip_next = arp_request_ip;
+            end
+        end
+    end
+end
+
+always @(posedge clk) begin
+    outgoing_frame_valid_reg <= outgoing_frame_valid_next;
+    cache_query_request_valid_reg <= cache_query_request_valid_next;
+    cache_write_request_valid_reg <= cache_write_request_valid_next;
+    arp_request_ready_reg <= arp_request_ready_next;
+    arp_request_operation_reg <= arp_request_operation_next;
+    arp_request_retry_cnt_reg <= arp_request_retry_cnt_next;
+    arp_request_timer_reg <= arp_request_timer_next;
+    arp_response_valid_reg <= arp_response_valid_next;
+
+    cache_query_request_ip_reg <= cache_query_request_ip_next;
+    outgoing_eth_dest_mac_reg <= outgoing_eth_dest_mac_next;
+    outgoing_arp_oper_reg <= outgoing_arp_oper_next;
+    outgoing_arp_tha_reg <= outgoing_arp_tha_next;
+    outgoing_arp_tpa_reg <= outgoing_arp_tpa_next;
+    cache_write_request_mac_reg <= cache_write_request_mac_next;
+    cache_write_request_ip_reg <= cache_write_request_ip_next;
+    arp_request_ip_reg <= arp_request_ip_next;
+    arp_response_error_reg <= arp_response_error_next;
+    arp_response_mac_reg <= arp_response_mac_next;
+
+    if (rst) begin
+        outgoing_frame_valid_reg <= 1'b0;
+        cache_query_request_valid_reg <= 1'b0;
+        cache_write_request_valid_reg <= 1'b0;
+        arp_request_ready_reg <= 1'b0;
+        arp_request_operation_reg <= 1'b0;
+        arp_request_retry_cnt_reg <= 6'd0;
+        arp_request_timer_reg <= 36'd0;
+        arp_response_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant It gives up with the error clear
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arp #(
+    parameter CACHE_ADDR_WIDTH = 9,
+    parameter REQUEST_RETRY_COUNT = 4,
+    parameter REQUEST_RETRY_INTERVAL = 125000000*2,
+    parameter REQUEST_TIMEOUT = 36'd125000000*30
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    // ARP frames from eth_demux2
+    input  wire        s_eth_hdr_valid,
+    output wire        s_eth_hdr_ready,
+    input  wire [47:0] s_eth_dest_mac,
+    input  wire [47:0] s_eth_src_mac,
+    input  wire [15:0] s_eth_type,
+    input  wire [7:0]  s_eth_payload_axis_tdata,
+    input  wire        s_eth_payload_axis_tvalid,
+    output wire        s_eth_payload_axis_tready,
+    input  wire        s_eth_payload_axis_tlast,
+    input  wire        s_eth_payload_axis_tuser,
+
+    // ARP frames to send
+    output wire        m_eth_hdr_valid,
+    input  wire        m_eth_hdr_ready,
+    output wire [47:0] m_eth_dest_mac,
+    output wire [47:0] m_eth_src_mac,
+    output wire [15:0] m_eth_type,
+    output wire [7:0]  m_eth_payload_axis_tdata,
+    output wire        m_eth_payload_axis_tvalid,
+    input  wire        m_eth_payload_axis_tready,
+    output wire        m_eth_payload_axis_tlast,
+    output wire        m_eth_payload_axis_tuser,
+
+    // "which MAC address has this IPv4 address?"
+    input  wire        arp_request_valid,
+    output wire        arp_request_ready,
+    input  wire [31:0] arp_request_ip,
+    output wire        arp_response_valid,
+    input  wire        arp_response_ready,
+    output wire        arp_response_error,
+    output wire [47:0] arp_response_mac,
+
+    input  wire [47:0] local_mac,
+    input  wire [31:0] local_ip,
+    input  wire        clear_cache
+);
+
+localparam [15:0]
+    ARP_OPER_ARP_REQUEST = 16'h0001,
+    ARP_OPER_ARP_REPLY = 16'h0002;
+
+wire incoming_frame_valid;
+reg  incoming_frame_ready;
+wire [47:0] incoming_eth_dest_mac;
+wire [47:0] incoming_eth_src_mac;
+wire [15:0] incoming_eth_type;
+wire [15:0] incoming_arp_htype;
+wire [15:0] incoming_arp_ptype;
+wire [7:0]  incoming_arp_hlen;
+wire [7:0]  incoming_arp_plen;
+wire [15:0] incoming_arp_oper;
+wire [47:0] incoming_arp_sha;
+wire [31:0] incoming_arp_spa;
+wire [47:0] incoming_arp_tha;
+wire [31:0] incoming_arp_tpa;
+
+arp_eth_rx arp_eth_rx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_eth_hdr_valid(s_eth_hdr_valid),
+    .s_eth_hdr_ready(s_eth_hdr_ready),
+    .s_eth_dest_mac(s_eth_dest_mac),
+    .s_eth_src_mac(s_eth_src_mac),
+    .s_eth_type(s_eth_type),
+    .s_eth_payload_axis_tdata(s_eth_payload_axis_tdata),
+    .s_eth_payload_axis_tvalid(s_eth_payload_axis_tvalid),
+    .s_eth_payload_axis_tready(s_eth_payload_axis_tready),
+    .s_eth_payload_axis_tlast(s_eth_payload_axis_tlast),
+    .s_eth_payload_axis_tuser(s_eth_payload_axis_tuser),
+    .m_frame_valid(incoming_frame_valid),
+    .m_frame_ready(incoming_frame_ready),
+    .m_eth_dest_mac(incoming_eth_dest_mac),
+    .m_eth_src_mac(incoming_eth_src_mac),
+    .m_eth_type(incoming_eth_type),
+    .m_arp_htype(incoming_arp_htype),
+    .m_arp_ptype(incoming_arp_ptype),
+    .m_arp_hlen(incoming_arp_hlen),
+    .m_arp_plen(incoming_arp_plen),
+    .m_arp_oper(incoming_arp_oper),
+    .m_arp_sha(incoming_arp_sha),
+    .m_arp_spa(incoming_arp_spa),
+    .m_arp_tha(incoming_arp_tha),
+    .m_arp_tpa(incoming_arp_tpa),
+    .busy(),
+    .error_header_early_termination(),
+    .error_invalid_header()
+);
+
+reg outgoing_frame_valid_reg = 1'b0, outgoing_frame_valid_next;
+wire outgoing_frame_ready;
+reg [47:0] outgoing_eth_dest_mac_reg = 48'd0, outgoing_eth_dest_mac_next;
+reg [15:0] outgoing_arp_oper_reg = 16'd0, outgoing_arp_oper_next;
+reg [47:0] outgoing_arp_tha_reg = 48'd0, outgoing_arp_tha_next;
+reg [31:0] outgoing_arp_tpa_reg = 32'd0, outgoing_arp_tpa_next;
+
+arp_eth_tx arp_eth_tx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_frame_valid(outgoing_frame_valid_reg),
+    .s_frame_ready(outgoing_frame_ready),
+    .s_eth_dest_mac(outgoing_eth_dest_mac_reg),
+    .s_eth_src_mac(local_mac),
+    .s_eth_type(16'h0806),
+    .s_arp_htype(16'h0001),
+    .s_arp_ptype(16'h0800),
+    .s_arp_oper(outgoing_arp_oper_reg),
+    .s_arp_sha(local_mac),
+    .s_arp_spa(local_ip),
+    .s_arp_tha(outgoing_arp_tha_reg),
+    .s_arp_tpa(outgoing_arp_tpa_reg),
+    .m_eth_hdr_valid(m_eth_hdr_valid),
+    .m_eth_hdr_ready(m_eth_hdr_ready),
+    .m_eth_dest_mac(m_eth_dest_mac),
+    .m_eth_src_mac(m_eth_src_mac),
+    .m_eth_type(m_eth_type),
+    .m_eth_payload_axis_tdata(m_eth_payload_axis_tdata),
+    .m_eth_payload_axis_tvalid(m_eth_payload_axis_tvalid),
+    .m_eth_payload_axis_tready(m_eth_payload_axis_tready),
+    .m_eth_payload_axis_tlast(m_eth_payload_axis_tlast),
+    .m_eth_payload_axis_tuser(m_eth_payload_axis_tuser),
+    .busy()
+);
+
+reg cache_query_request_valid_reg = 1'b0, cache_query_request_valid_next;
+reg [31:0] cache_query_request_ip_reg = 32'd0, cache_query_request_ip_next;
+wire cache_query_response_valid;
+wire cache_query_response_error;
+wire [47:0] cache_query_response_mac;
+
+reg cache_write_request_valid_reg = 1'b0, cache_write_request_valid_next;
+reg [31:0] cache_write_request_ip_reg = 32'd0, cache_write_request_ip_next;
+reg [47:0] cache_write_request_mac_reg = 48'd0, cache_write_request_mac_next;
+
+arp_cache #(
+    .CACHE_ADDR_WIDTH(CACHE_ADDR_WIDTH)
+)
+arp_cache_inst (
+    .clk(clk),
+    .rst(rst),
+    .query_request_valid(cache_query_request_valid_reg),
+    .query_request_ready(),
+    .query_request_ip(cache_query_request_ip_reg),
+    .query_response_valid(cache_query_response_valid),
+    .query_response_ready(1'b1),
+    .query_response_error(cache_query_response_error),
+    .query_response_mac(cache_query_response_mac),
+    .write_request_valid(cache_write_request_valid_reg),
+    .write_request_ready(),
+    .write_request_ip(cache_write_request_ip_reg),
+    .write_request_mac(cache_write_request_mac_reg),
+    .clear_cache(clear_cache)
+);
+
+reg arp_request_operation_reg = 1'b0, arp_request_operation_next;
+
+reg arp_request_ready_reg = 1'b0, arp_request_ready_next;
+reg [31:0] arp_request_ip_reg = 32'd0, arp_request_ip_next;
+
+reg arp_response_valid_reg = 1'b0, arp_response_valid_next;
+reg arp_response_error_reg = 1'b0, arp_response_error_next;
+reg [47:0] arp_response_mac_reg = 48'd0, arp_response_mac_next;
+
+reg [5:0] arp_request_retry_cnt_reg = 6'd0, arp_request_retry_cnt_next;
+reg [35:0] arp_request_timer_reg = 36'd0, arp_request_timer_next;
+
+assign arp_request_ready = arp_request_ready_reg;
+
+assign arp_response_valid = arp_response_valid_reg;
+assign arp_response_error = arp_response_error_reg;
+assign arp_response_mac = arp_response_mac_reg;
+
+always @* begin
+    incoming_frame_ready = 1'b0;
+
+    outgoing_frame_valid_next = outgoing_frame_valid_reg && !outgoing_frame_ready;
+    outgoing_eth_dest_mac_next = outgoing_eth_dest_mac_reg;
+    outgoing_arp_oper_next = outgoing_arp_oper_reg;
+    outgoing_arp_tha_next = outgoing_arp_tha_reg;
+    outgoing_arp_tpa_next = outgoing_arp_tpa_reg;
+
+    cache_query_request_valid_next = 1'b0;
+    cache_query_request_ip_next = cache_query_request_ip_reg;
+
+    cache_write_request_valid_next = 1'b0;
+    cache_write_request_mac_next = cache_write_request_mac_reg;
+    cache_write_request_ip_next = cache_write_request_ip_reg;
+
+    arp_request_ready_next = 1'b0;
+    arp_request_ip_next = arp_request_ip_reg;
+    arp_request_operation_next = arp_request_operation_reg;
+    arp_request_retry_cnt_next = arp_request_retry_cnt_reg;
+    arp_request_timer_next = arp_request_timer_reg;
+    arp_response_valid_next = arp_response_valid_reg && !arp_response_ready;
+    arp_response_error_next = 1'b0;
+    arp_response_mac_next = 48'd0;
+
+    // incoming packets: learn the sender, answer questions about us
+    incoming_frame_ready = outgoing_frame_ready;
+
+    if (incoming_frame_valid && incoming_frame_ready) begin
+        if (incoming_eth_type == 16'h0806 && incoming_arp_htype == 16'h0001 && incoming_arp_ptype == 16'h0800) begin
+            cache_write_request_valid_next = 1'b1;
+            cache_write_request_ip_next = incoming_arp_spa;
+            cache_write_request_mac_next = incoming_arp_sha;
+
+            if (incoming_arp_oper == ARP_OPER_ARP_REQUEST) begin
+                if (incoming_arp_tpa == local_ip) begin
+                    // "who has local_ip?": we do
+                    outgoing_frame_valid_next = 1'b1;
+                    outgoing_eth_dest_mac_next = incoming_eth_src_mac;
+                    outgoing_arp_oper_next = ARP_OPER_ARP_REPLY;
+                    outgoing_arp_tha_next = incoming_arp_sha;
+                    outgoing_arp_tpa_next = incoming_arp_spa;
+                end
+            end
+        end
+    end
+
+    // lookups: from the cache, or by asking on the wire
+    if (arp_request_operation_reg) begin
+        arp_request_ready_next = 1'b0;
+        cache_query_request_valid_next = 1'b1;
+        arp_request_timer_next = arp_request_timer_reg - 1;
+        // the reply goes into the cache, so a successful query means it came
+        if (cache_query_response_valid && !cache_query_response_error) begin
+            arp_request_operation_next = 1'b0;
+            cache_query_request_valid_next = 1'b0;
+            arp_response_valid_next = 1'b1;
+            arp_response_error_next = 1'b0;
+            arp_response_mac_next = cache_query_response_mac;
+        end
+        if (arp_request_timer_reg == 0) begin
+            if (arp_request_retry_cnt_reg > 0) begin
+                // ask again
+                outgoing_frame_valid_next = 1'b1;
+                outgoing_eth_dest_mac_next = 48'hffffffffffff;
+                outgoing_arp_oper_next = ARP_OPER_ARP_REQUEST;
+                outgoing_arp_tha_next = 48'h000000000000;
+                outgoing_arp_tpa_next = arp_request_ip_reg;
+                arp_request_retry_cnt_next = arp_request_retry_cnt_reg - 1;
+                if (arp_request_retry_cnt_reg > 1) begin
+                    arp_request_timer_next = REQUEST_RETRY_INTERVAL;
+                end else begin
+                    arp_request_timer_next = REQUEST_TIMEOUT;
+                end
+            end else begin
+                // give up
+                arp_request_operation_next = 1'b0;
+                arp_response_valid_next = 1'b1;
+                arp_response_error_next = 1'b0;
+                cache_query_request_valid_next = 1'b0;
+            end
+        end
+    end else begin
+        arp_request_ready_next = !arp_response_valid_next;
+        if (cache_query_request_valid_reg) begin
+            cache_query_request_valid_next = 1'b1;
+            if (cache_query_response_valid) begin
+                if (cache_query_response_error) begin
+                    // not in the cache: ask on the wire
+                    arp_request_operation_next = 1'b1;
+                    outgoing_frame_valid_next = 1'b1;
+                    outgoing_eth_dest_mac_next = 48'hffffffffffff;
+                    outgoing_arp_oper_next = ARP_OPER_ARP_REQUEST;
+                    outgoing_arp_tha_next = 48'h000000000000;
+                    outgoing_arp_tpa_next = arp_request_ip_reg;
+                    arp_request_retry_cnt_next = REQUEST_RETRY_COUNT-1;
+                    arp_request_timer_next = REQUEST_RETRY_INTERVAL;
+                end else begin
+                    // in the cache
+                    cache_query_request_valid_next = 1'b0;
+                    arp_response_valid_next = 1'b1;
+                    arp_response_error_next = 1'b0;
+                    arp_response_mac_next = cache_query_response_mac;
+                end
+            end
+        end else if (arp_request_valid && arp_request_ready) begin
+            if (arp_request_ip == 32'hffffffff) begin
+                // the broadcast address needs no lookup
+                arp_response_valid_next = 1'b1;
+                arp_response_error_next = 1'b0;
+                arp_response_mac_next = 48'hffffffffffff;
+            end else begin
+                // any other address: look it up
+                cache_query_request_valid_next = 1'b1;
+                cache_query_request_ip_next = arp_request_ip;
+                arp_request_ip_next = arp_request_ip;
+            end
+        end
+    end
+end
+
+always @(posedge clk) begin
+    outgoing_frame_valid_reg <= outgoing_frame_valid_next;
+    cache_query_request_valid_reg <= cache_query_request_valid_next;
+    cache_write_request_valid_reg <= cache_write_request_valid_next;
+    arp_request_ready_reg <= arp_request_ready_next;
+    arp_request_operation_reg <= arp_request_operation_next;
+    arp_request_retry_cnt_reg <= arp_request_retry_cnt_next;
+    arp_request_timer_reg <= arp_request_timer_next;
+    arp_response_valid_reg <= arp_response_valid_next;
+
+    cache_query_request_ip_reg <= cache_query_request_ip_next;
+    outgoing_eth_dest_mac_reg <= outgoing_eth_dest_mac_next;
+    outgoing_arp_oper_reg <= outgoing_arp_oper_next;
+    outgoing_arp_tha_reg <= outgoing_arp_tha_next;
+    outgoing_arp_tpa_reg <= outgoing_arp_tpa_next;
+    cache_write_request_mac_reg <= cache_write_request_mac_next;
+    cache_write_request_ip_reg <= cache_write_request_ip_next;
+    arp_request_ip_reg <= arp_request_ip_next;
+    arp_response_error_reg <= arp_response_error_next;
+    arp_response_mac_reg <= arp_response_mac_next;
+
+    if (rst) begin
+        outgoing_frame_valid_reg <= 1'b0;
+        cache_query_request_valid_reg <= 1'b0;
+        cache_write_request_valid_reg <= 1'b0;
+        arp_request_ready_reg <= 1'b0;
+        arp_request_operation_reg <= 1'b0;
+        arp_request_retry_cnt_reg <= 6'd0;
+        arp_request_timer_reg <= 36'd0;
+        arp_response_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The first cache answer, a miss, ends the waiting
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arp #(
+    parameter CACHE_ADDR_WIDTH = 9,
+    parameter REQUEST_RETRY_COUNT = 4,
+    parameter REQUEST_RETRY_INTERVAL = 125000000*2,
+    parameter REQUEST_TIMEOUT = 36'd125000000*30
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    // ARP frames from eth_demux2
+    input  wire        s_eth_hdr_valid,
+    output wire        s_eth_hdr_ready,
+    input  wire [47:0] s_eth_dest_mac,
+    input  wire [47:0] s_eth_src_mac,
+    input  wire [15:0] s_eth_type,
+    input  wire [7:0]  s_eth_payload_axis_tdata,
+    input  wire        s_eth_payload_axis_tvalid,
+    output wire        s_eth_payload_axis_tready,
+    input  wire        s_eth_payload_axis_tlast,
+    input  wire        s_eth_payload_axis_tuser,
+
+    // ARP frames to send
+    output wire        m_eth_hdr_valid,
+    input  wire        m_eth_hdr_ready,
+    output wire [47:0] m_eth_dest_mac,
+    output wire [47:0] m_eth_src_mac,
+    output wire [15:0] m_eth_type,
+    output wire [7:0]  m_eth_payload_axis_tdata,
+    output wire        m_eth_payload_axis_tvalid,
+    input  wire        m_eth_payload_axis_tready,
+    output wire        m_eth_payload_axis_tlast,
+    output wire        m_eth_payload_axis_tuser,
+
+    // "which MAC address has this IPv4 address?"
+    input  wire        arp_request_valid,
+    output wire        arp_request_ready,
+    input  wire [31:0] arp_request_ip,
+    output wire        arp_response_valid,
+    input  wire        arp_response_ready,
+    output wire        arp_response_error,
+    output wire [47:0] arp_response_mac,
+
+    input  wire [47:0] local_mac,
+    input  wire [31:0] local_ip,
+    input  wire        clear_cache
+);
+
+localparam [15:0]
+    ARP_OPER_ARP_REQUEST = 16'h0001,
+    ARP_OPER_ARP_REPLY = 16'h0002;
+
+wire incoming_frame_valid;
+reg  incoming_frame_ready;
+wire [47:0] incoming_eth_dest_mac;
+wire [47:0] incoming_eth_src_mac;
+wire [15:0] incoming_eth_type;
+wire [15:0] incoming_arp_htype;
+wire [15:0] incoming_arp_ptype;
+wire [7:0]  incoming_arp_hlen;
+wire [7:0]  incoming_arp_plen;
+wire [15:0] incoming_arp_oper;
+wire [47:0] incoming_arp_sha;
+wire [31:0] incoming_arp_spa;
+wire [47:0] incoming_arp_tha;
+wire [31:0] incoming_arp_tpa;
+
+arp_eth_rx arp_eth_rx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_eth_hdr_valid(s_eth_hdr_valid),
+    .s_eth_hdr_ready(s_eth_hdr_ready),
+    .s_eth_dest_mac(s_eth_dest_mac),
+    .s_eth_src_mac(s_eth_src_mac),
+    .s_eth_type(s_eth_type),
+    .s_eth_payload_axis_tdata(s_eth_payload_axis_tdata),
+    .s_eth_payload_axis_tvalid(s_eth_payload_axis_tvalid),
+    .s_eth_payload_axis_tready(s_eth_payload_axis_tready),
+    .s_eth_payload_axis_tlast(s_eth_payload_axis_tlast),
+    .s_eth_payload_axis_tuser(s_eth_payload_axis_tuser),
+    .m_frame_valid(incoming_frame_valid),
+    .m_frame_ready(incoming_frame_ready),
+    .m_eth_dest_mac(incoming_eth_dest_mac),
+    .m_eth_src_mac(incoming_eth_src_mac),
+    .m_eth_type(incoming_eth_type),
+    .m_arp_htype(incoming_arp_htype),
+    .m_arp_ptype(incoming_arp_ptype),
+    .m_arp_hlen(incoming_arp_hlen),
+    .m_arp_plen(incoming_arp_plen),
+    .m_arp_oper(incoming_arp_oper),
+    .m_arp_sha(incoming_arp_sha),
+    .m_arp_spa(incoming_arp_spa),
+    .m_arp_tha(incoming_arp_tha),
+    .m_arp_tpa(incoming_arp_tpa),
+    .busy(),
+    .error_header_early_termination(),
+    .error_invalid_header()
+);
+
+reg outgoing_frame_valid_reg = 1'b0, outgoing_frame_valid_next;
+wire outgoing_frame_ready;
+reg [47:0] outgoing_eth_dest_mac_reg = 48'd0, outgoing_eth_dest_mac_next;
+reg [15:0] outgoing_arp_oper_reg = 16'd0, outgoing_arp_oper_next;
+reg [47:0] outgoing_arp_tha_reg = 48'd0, outgoing_arp_tha_next;
+reg [31:0] outgoing_arp_tpa_reg = 32'd0, outgoing_arp_tpa_next;
+
+arp_eth_tx arp_eth_tx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_frame_valid(outgoing_frame_valid_reg),
+    .s_frame_ready(outgoing_frame_ready),
+    .s_eth_dest_mac(outgoing_eth_dest_mac_reg),
+    .s_eth_src_mac(local_mac),
+    .s_eth_type(16'h0806),
+    .s_arp_htype(16'h0001),
+    .s_arp_ptype(16'h0800),
+    .s_arp_oper(outgoing_arp_oper_reg),
+    .s_arp_sha(local_mac),
+    .s_arp_spa(local_ip),
+    .s_arp_tha(outgoing_arp_tha_reg),
+    .s_arp_tpa(outgoing_arp_tpa_reg),
+    .m_eth_hdr_valid(m_eth_hdr_valid),
+    .m_eth_hdr_ready(m_eth_hdr_ready),
+    .m_eth_dest_mac(m_eth_dest_mac),
+    .m_eth_src_mac(m_eth_src_mac),
+    .m_eth_type(m_eth_type),
+    .m_eth_payload_axis_tdata(m_eth_payload_axis_tdata),
+    .m_eth_payload_axis_tvalid(m_eth_payload_axis_tvalid),
+    .m_eth_payload_axis_tready(m_eth_payload_axis_tready),
+    .m_eth_payload_axis_tlast(m_eth_payload_axis_tlast),
+    .m_eth_payload_axis_tuser(m_eth_payload_axis_tuser),
+    .busy()
+);
+
+reg cache_query_request_valid_reg = 1'b0, cache_query_request_valid_next;
+reg [31:0] cache_query_request_ip_reg = 32'd0, cache_query_request_ip_next;
+wire cache_query_response_valid;
+wire cache_query_response_error;
+wire [47:0] cache_query_response_mac;
+
+reg cache_write_request_valid_reg = 1'b0, cache_write_request_valid_next;
+reg [31:0] cache_write_request_ip_reg = 32'd0, cache_write_request_ip_next;
+reg [47:0] cache_write_request_mac_reg = 48'd0, cache_write_request_mac_next;
+
+arp_cache #(
+    .CACHE_ADDR_WIDTH(CACHE_ADDR_WIDTH)
+)
+arp_cache_inst (
+    .clk(clk),
+    .rst(rst),
+    .query_request_valid(cache_query_request_valid_reg),
+    .query_request_ready(),
+    .query_request_ip(cache_query_request_ip_reg),
+    .query_response_valid(cache_query_response_valid),
+    .query_response_ready(1'b1),
+    .query_response_error(cache_query_response_error),
+    .query_response_mac(cache_query_response_mac),
+    .write_request_valid(cache_write_request_valid_reg),
+    .write_request_ready(),
+    .write_request_ip(cache_write_request_ip_reg),
+    .write_request_mac(cache_write_request_mac_reg),
+    .clear_cache(clear_cache)
+);
+
+reg arp_request_operation_reg = 1'b0, arp_request_operation_next;
+
+reg arp_request_ready_reg = 1'b0, arp_request_ready_next;
+reg [31:0] arp_request_ip_reg = 32'd0, arp_request_ip_next;
+
+reg arp_response_valid_reg = 1'b0, arp_response_valid_next;
+reg arp_response_error_reg = 1'b0, arp_response_error_next;
+reg [47:0] arp_response_mac_reg = 48'd0, arp_response_mac_next;
+
+reg [5:0] arp_request_retry_cnt_reg = 6'd0, arp_request_retry_cnt_next;
+reg [35:0] arp_request_timer_reg = 36'd0, arp_request_timer_next;
+
+assign arp_request_ready = arp_request_ready_reg;
+
+assign arp_response_valid = arp_response_valid_reg;
+assign arp_response_error = arp_response_error_reg;
+assign arp_response_mac = arp_response_mac_reg;
+
+always @* begin
+    incoming_frame_ready = 1'b0;
+
+    outgoing_frame_valid_next = outgoing_frame_valid_reg && !outgoing_frame_ready;
+    outgoing_eth_dest_mac_next = outgoing_eth_dest_mac_reg;
+    outgoing_arp_oper_next = outgoing_arp_oper_reg;
+    outgoing_arp_tha_next = outgoing_arp_tha_reg;
+    outgoing_arp_tpa_next = outgoing_arp_tpa_reg;
+
+    cache_query_request_valid_next = 1'b0;
+    cache_query_request_ip_next = cache_query_request_ip_reg;
+
+    cache_write_request_valid_next = 1'b0;
+    cache_write_request_mac_next = cache_write_request_mac_reg;
+    cache_write_request_ip_next = cache_write_request_ip_reg;
+
+    arp_request_ready_next = 1'b0;
+    arp_request_ip_next = arp_request_ip_reg;
+    arp_request_operation_next = arp_request_operation_reg;
+    arp_request_retry_cnt_next = arp_request_retry_cnt_reg;
+    arp_request_timer_next = arp_request_timer_reg;
+    arp_response_valid_next = arp_response_valid_reg && !arp_response_ready;
+    arp_response_error_next = 1'b0;
+    arp_response_mac_next = 48'd0;
+
+    // incoming packets: learn the sender, answer questions about us
+    incoming_frame_ready = outgoing_frame_ready;
+
+    if (incoming_frame_valid && incoming_frame_ready) begin
+        if (incoming_eth_type == 16'h0806 && incoming_arp_htype == 16'h0001 && incoming_arp_ptype == 16'h0800) begin
+            cache_write_request_valid_next = 1'b1;
+            cache_write_request_ip_next = incoming_arp_spa;
+            cache_write_request_mac_next = incoming_arp_sha;
+
+            if (incoming_arp_oper == ARP_OPER_ARP_REQUEST) begin
+                if (incoming_arp_tpa == local_ip) begin
+                    // "who has local_ip?": we do
+                    outgoing_frame_valid_next = 1'b1;
+                    outgoing_eth_dest_mac_next = incoming_eth_src_mac;
+                    outgoing_arp_oper_next = ARP_OPER_ARP_REPLY;
+                    outgoing_arp_tha_next = incoming_arp_sha;
+                    outgoing_arp_tpa_next = incoming_arp_spa;
+                end
+            end
+        end
+    end
+
+    // lookups: from the cache, or by asking on the wire
+    if (arp_request_operation_reg) begin
+        arp_request_ready_next = 1'b0;
+        cache_query_request_valid_next = 1'b1;
+        arp_request_timer_next = arp_request_timer_reg - 1;
+        // the reply goes into the cache, so a successful query means it came
+        if (cache_query_response_valid) begin
+            arp_request_operation_next = 1'b0;
+            cache_query_request_valid_next = 1'b0;
+            arp_response_valid_next = 1'b1;
+            arp_response_error_next = 1'b0;
+            arp_response_mac_next = cache_query_response_mac;
+        end
+        if (arp_request_timer_reg == 0) begin
+            if (arp_request_retry_cnt_reg > 0) begin
+                // ask again
+                outgoing_frame_valid_next = 1'b1;
+                outgoing_eth_dest_mac_next = 48'hffffffffffff;
+                outgoing_arp_oper_next = ARP_OPER_ARP_REQUEST;
+                outgoing_arp_tha_next = 48'h000000000000;
+                outgoing_arp_tpa_next = arp_request_ip_reg;
+                arp_request_retry_cnt_next = arp_request_retry_cnt_reg - 1;
+                if (arp_request_retry_cnt_reg > 1) begin
+                    arp_request_timer_next = REQUEST_RETRY_INTERVAL;
+                end else begin
+                    arp_request_timer_next = REQUEST_TIMEOUT;
+                end
+            end else begin
+                // give up
+                arp_request_operation_next = 1'b0;
+                arp_response_valid_next = 1'b1;
+                arp_response_error_next = 1'b1;
+                cache_query_request_valid_next = 1'b0;
+            end
+        end
+    end else begin
+        arp_request_ready_next = !arp_response_valid_next;
+        if (cache_query_request_valid_reg) begin
+            cache_query_request_valid_next = 1'b1;
+            if (cache_query_response_valid) begin
+                if (cache_query_response_error) begin
+                    // not in the cache: ask on the wire
+                    arp_request_operation_next = 1'b1;
+                    outgoing_frame_valid_next = 1'b1;
+                    outgoing_eth_dest_mac_next = 48'hffffffffffff;
+                    outgoing_arp_oper_next = ARP_OPER_ARP_REQUEST;
+                    outgoing_arp_tha_next = 48'h000000000000;
+                    outgoing_arp_tpa_next = arp_request_ip_reg;
+                    arp_request_retry_cnt_next = REQUEST_RETRY_COUNT-1;
+                    arp_request_timer_next = REQUEST_RETRY_INTERVAL;
+                end else begin
+                    // in the cache
+                    cache_query_request_valid_next = 1'b0;
+                    arp_response_valid_next = 1'b1;
+                    arp_response_error_next = 1'b0;
+                    arp_response_mac_next = cache_query_response_mac;
+                end
+            end
+        end else if (arp_request_valid && arp_request_ready) begin
+            if (arp_request_ip == 32'hffffffff) begin
+                // the broadcast address needs no lookup
+                arp_response_valid_next = 1'b1;
+                arp_response_error_next = 1'b0;
+                arp_response_mac_next = 48'hffffffffffff;
+            end else begin
+                // any other address: look it up
+                cache_query_request_valid_next = 1'b1;
+                cache_query_request_ip_next = arp_request_ip;
+                arp_request_ip_next = arp_request_ip;
+            end
+        end
+    end
+end
+
+always @(posedge clk) begin
+    outgoing_frame_valid_reg <= outgoing_frame_valid_next;
+    cache_query_request_valid_reg <= cache_query_request_valid_next;
+    cache_write_request_valid_reg <= cache_write_request_valid_next;
+    arp_request_ready_reg <= arp_request_ready_next;
+    arp_request_operation_reg <= arp_request_operation_next;
+    arp_request_retry_cnt_reg <= arp_request_retry_cnt_next;
+    arp_request_timer_reg <= arp_request_timer_next;
+    arp_response_valid_reg <= arp_response_valid_next;
+
+    cache_query_request_ip_reg <= cache_query_request_ip_next;
+    outgoing_eth_dest_mac_reg <= outgoing_eth_dest_mac_next;
+    outgoing_arp_oper_reg <= outgoing_arp_oper_next;
+    outgoing_arp_tha_reg <= outgoing_arp_tha_next;
+    outgoing_arp_tpa_reg <= outgoing_arp_tpa_next;
+    cache_write_request_mac_reg <= cache_write_request_mac_next;
+    cache_write_request_ip_reg <= cache_write_request_ip_next;
+    arp_request_ip_reg <= arp_request_ip_next;
+    arp_response_error_reg <= arp_response_error_next;
+    arp_response_mac_reg <= arp_response_mac_next;
+
+    if (rst) begin
+        outgoing_frame_valid_reg <= 1'b0;
+        cache_query_request_valid_reg <= 1'b0;
+        cache_write_request_valid_reg <= 1'b0;
+        arp_request_ready_reg <= 1'b0;
+        arp_request_operation_reg <= 1'b0;
+        arp_request_retry_cnt_reg <= 6'd0;
+        arp_request_timer_reg <= 36'd0;
+        arp_response_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Repeated requests ask for the address on the lookup input now, not the one being looked up
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arp #(
+    parameter CACHE_ADDR_WIDTH = 9,
+    parameter REQUEST_RETRY_COUNT = 4,
+    parameter REQUEST_RETRY_INTERVAL = 125000000*2,
+    parameter REQUEST_TIMEOUT = 36'd125000000*30
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    // ARP frames from eth_demux2
+    input  wire        s_eth_hdr_valid,
+    output wire        s_eth_hdr_ready,
+    input  wire [47:0] s_eth_dest_mac,
+    input  wire [47:0] s_eth_src_mac,
+    input  wire [15:0] s_eth_type,
+    input  wire [7:0]  s_eth_payload_axis_tdata,
+    input  wire        s_eth_payload_axis_tvalid,
+    output wire        s_eth_payload_axis_tready,
+    input  wire        s_eth_payload_axis_tlast,
+    input  wire        s_eth_payload_axis_tuser,
+
+    // ARP frames to send
+    output wire        m_eth_hdr_valid,
+    input  wire        m_eth_hdr_ready,
+    output wire [47:0] m_eth_dest_mac,
+    output wire [47:0] m_eth_src_mac,
+    output wire [15:0] m_eth_type,
+    output wire [7:0]  m_eth_payload_axis_tdata,
+    output wire        m_eth_payload_axis_tvalid,
+    input  wire        m_eth_payload_axis_tready,
+    output wire        m_eth_payload_axis_tlast,
+    output wire        m_eth_payload_axis_tuser,
+
+    // "which MAC address has this IPv4 address?"
+    input  wire        arp_request_valid,
+    output wire        arp_request_ready,
+    input  wire [31:0] arp_request_ip,
+    output wire        arp_response_valid,
+    input  wire        arp_response_ready,
+    output wire        arp_response_error,
+    output wire [47:0] arp_response_mac,
+
+    input  wire [47:0] local_mac,
+    input  wire [31:0] local_ip,
+    input  wire        clear_cache
+);
+
+localparam [15:0]
+    ARP_OPER_ARP_REQUEST = 16'h0001,
+    ARP_OPER_ARP_REPLY = 16'h0002;
+
+wire incoming_frame_valid;
+reg  incoming_frame_ready;
+wire [47:0] incoming_eth_dest_mac;
+wire [47:0] incoming_eth_src_mac;
+wire [15:0] incoming_eth_type;
+wire [15:0] incoming_arp_htype;
+wire [15:0] incoming_arp_ptype;
+wire [7:0]  incoming_arp_hlen;
+wire [7:0]  incoming_arp_plen;
+wire [15:0] incoming_arp_oper;
+wire [47:0] incoming_arp_sha;
+wire [31:0] incoming_arp_spa;
+wire [47:0] incoming_arp_tha;
+wire [31:0] incoming_arp_tpa;
+
+arp_eth_rx arp_eth_rx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_eth_hdr_valid(s_eth_hdr_valid),
+    .s_eth_hdr_ready(s_eth_hdr_ready),
+    .s_eth_dest_mac(s_eth_dest_mac),
+    .s_eth_src_mac(s_eth_src_mac),
+    .s_eth_type(s_eth_type),
+    .s_eth_payload_axis_tdata(s_eth_payload_axis_tdata),
+    .s_eth_payload_axis_tvalid(s_eth_payload_axis_tvalid),
+    .s_eth_payload_axis_tready(s_eth_payload_axis_tready),
+    .s_eth_payload_axis_tlast(s_eth_payload_axis_tlast),
+    .s_eth_payload_axis_tuser(s_eth_payload_axis_tuser),
+    .m_frame_valid(incoming_frame_valid),
+    .m_frame_ready(incoming_frame_ready),
+    .m_eth_dest_mac(incoming_eth_dest_mac),
+    .m_eth_src_mac(incoming_eth_src_mac),
+    .m_eth_type(incoming_eth_type),
+    .m_arp_htype(incoming_arp_htype),
+    .m_arp_ptype(incoming_arp_ptype),
+    .m_arp_hlen(incoming_arp_hlen),
+    .m_arp_plen(incoming_arp_plen),
+    .m_arp_oper(incoming_arp_oper),
+    .m_arp_sha(incoming_arp_sha),
+    .m_arp_spa(incoming_arp_spa),
+    .m_arp_tha(incoming_arp_tha),
+    .m_arp_tpa(incoming_arp_tpa),
+    .busy(),
+    .error_header_early_termination(),
+    .error_invalid_header()
+);
+
+reg outgoing_frame_valid_reg = 1'b0, outgoing_frame_valid_next;
+wire outgoing_frame_ready;
+reg [47:0] outgoing_eth_dest_mac_reg = 48'd0, outgoing_eth_dest_mac_next;
+reg [15:0] outgoing_arp_oper_reg = 16'd0, outgoing_arp_oper_next;
+reg [47:0] outgoing_arp_tha_reg = 48'd0, outgoing_arp_tha_next;
+reg [31:0] outgoing_arp_tpa_reg = 32'd0, outgoing_arp_tpa_next;
+
+arp_eth_tx arp_eth_tx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_frame_valid(outgoing_frame_valid_reg),
+    .s_frame_ready(outgoing_frame_ready),
+    .s_eth_dest_mac(outgoing_eth_dest_mac_reg),
+    .s_eth_src_mac(local_mac),
+    .s_eth_type(16'h0806),
+    .s_arp_htype(16'h0001),
+    .s_arp_ptype(16'h0800),
+    .s_arp_oper(outgoing_arp_oper_reg),
+    .s_arp_sha(local_mac),
+    .s_arp_spa(local_ip),
+    .s_arp_tha(outgoing_arp_tha_reg),
+    .s_arp_tpa(outgoing_arp_tpa_reg),
+    .m_eth_hdr_valid(m_eth_hdr_valid),
+    .m_eth_hdr_ready(m_eth_hdr_ready),
+    .m_eth_dest_mac(m_eth_dest_mac),
+    .m_eth_src_mac(m_eth_src_mac),
+    .m_eth_type(m_eth_type),
+    .m_eth_payload_axis_tdata(m_eth_payload_axis_tdata),
+    .m_eth_payload_axis_tvalid(m_eth_payload_axis_tvalid),
+    .m_eth_payload_axis_tready(m_eth_payload_axis_tready),
+    .m_eth_payload_axis_tlast(m_eth_payload_axis_tlast),
+    .m_eth_payload_axis_tuser(m_eth_payload_axis_tuser),
+    .busy()
+);
+
+reg cache_query_request_valid_reg = 1'b0, cache_query_request_valid_next;
+reg [31:0] cache_query_request_ip_reg = 32'd0, cache_query_request_ip_next;
+wire cache_query_response_valid;
+wire cache_query_response_error;
+wire [47:0] cache_query_response_mac;
+
+reg cache_write_request_valid_reg = 1'b0, cache_write_request_valid_next;
+reg [31:0] cache_write_request_ip_reg = 32'd0, cache_write_request_ip_next;
+reg [47:0] cache_write_request_mac_reg = 48'd0, cache_write_request_mac_next;
+
+arp_cache #(
+    .CACHE_ADDR_WIDTH(CACHE_ADDR_WIDTH)
+)
+arp_cache_inst (
+    .clk(clk),
+    .rst(rst),
+    .query_request_valid(cache_query_request_valid_reg),
+    .query_request_ready(),
+    .query_request_ip(cache_query_request_ip_reg),
+    .query_response_valid(cache_query_response_valid),
+    .query_response_ready(1'b1),
+    .query_response_error(cache_query_response_error),
+    .query_response_mac(cache_query_response_mac),
+    .write_request_valid(cache_write_request_valid_reg),
+    .write_request_ready(),
+    .write_request_ip(cache_write_request_ip_reg),
+    .write_request_mac(cache_write_request_mac_reg),
+    .clear_cache(clear_cache)
+);
+
+reg arp_request_operation_reg = 1'b0, arp_request_operation_next;
+
+reg arp_request_ready_reg = 1'b0, arp_request_ready_next;
+reg [31:0] arp_request_ip_reg = 32'd0, arp_request_ip_next;
+
+reg arp_response_valid_reg = 1'b0, arp_response_valid_next;
+reg arp_response_error_reg = 1'b0, arp_response_error_next;
+reg [47:0] arp_response_mac_reg = 48'd0, arp_response_mac_next;
+
+reg [5:0] arp_request_retry_cnt_reg = 6'd0, arp_request_retry_cnt_next;
+reg [35:0] arp_request_timer_reg = 36'd0, arp_request_timer_next;
+
+assign arp_request_ready = arp_request_ready_reg;
+
+assign arp_response_valid = arp_response_valid_reg;
+assign arp_response_error = arp_response_error_reg;
+assign arp_response_mac = arp_response_mac_reg;
+
+always @* begin
+    incoming_frame_ready = 1'b0;
+
+    outgoing_frame_valid_next = outgoing_frame_valid_reg && !outgoing_frame_ready;
+    outgoing_eth_dest_mac_next = outgoing_eth_dest_mac_reg;
+    outgoing_arp_oper_next = outgoing_arp_oper_reg;
+    outgoing_arp_tha_next = outgoing_arp_tha_reg;
+    outgoing_arp_tpa_next = outgoing_arp_tpa_reg;
+
+    cache_query_request_valid_next = 1'b0;
+    cache_query_request_ip_next = cache_query_request_ip_reg;
+
+    cache_write_request_valid_next = 1'b0;
+    cache_write_request_mac_next = cache_write_request_mac_reg;
+    cache_write_request_ip_next = cache_write_request_ip_reg;
+
+    arp_request_ready_next = 1'b0;
+    arp_request_ip_next = arp_request_ip_reg;
+    arp_request_operation_next = arp_request_operation_reg;
+    arp_request_retry_cnt_next = arp_request_retry_cnt_reg;
+    arp_request_timer_next = arp_request_timer_reg;
+    arp_response_valid_next = arp_response_valid_reg && !arp_response_ready;
+    arp_response_error_next = 1'b0;
+    arp_response_mac_next = 48'd0;
+
+    // incoming packets: learn the sender, answer questions about us
+    incoming_frame_ready = outgoing_frame_ready;
+
+    if (incoming_frame_valid && incoming_frame_ready) begin
+        if (incoming_eth_type == 16'h0806 && incoming_arp_htype == 16'h0001 && incoming_arp_ptype == 16'h0800) begin
+            cache_write_request_valid_next = 1'b1;
+            cache_write_request_ip_next = incoming_arp_spa;
+            cache_write_request_mac_next = incoming_arp_sha;
+
+            if (incoming_arp_oper == ARP_OPER_ARP_REQUEST) begin
+                if (incoming_arp_tpa == local_ip) begin
+                    // "who has local_ip?": we do
+                    outgoing_frame_valid_next = 1'b1;
+                    outgoing_eth_dest_mac_next = incoming_eth_src_mac;
+                    outgoing_arp_oper_next = ARP_OPER_ARP_REPLY;
+                    outgoing_arp_tha_next = incoming_arp_sha;
+                    outgoing_arp_tpa_next = incoming_arp_spa;
+                end
+            end
+        end
+    end
+
+    // lookups: from the cache, or by asking on the wire
+    if (arp_request_operation_reg) begin
+        arp_request_ready_next = 1'b0;
+        cache_query_request_valid_next = 1'b1;
+        arp_request_timer_next = arp_request_timer_reg - 1;
+        // the reply goes into the cache, so a successful query means it came
+        if (cache_query_response_valid && !cache_query_response_error) begin
+            arp_request_operation_next = 1'b0;
+            cache_query_request_valid_next = 1'b0;
+            arp_response_valid_next = 1'b1;
+            arp_response_error_next = 1'b0;
+            arp_response_mac_next = cache_query_response_mac;
+        end
+        if (arp_request_timer_reg == 0) begin
+            if (arp_request_retry_cnt_reg > 0) begin
+                // ask again
+                outgoing_frame_valid_next = 1'b1;
+                outgoing_eth_dest_mac_next = 48'hffffffffffff;
+                outgoing_arp_oper_next = ARP_OPER_ARP_REQUEST;
+                outgoing_arp_tha_next = 48'h000000000000;
+                outgoing_arp_tpa_next = arp_request_ip;
+                arp_request_retry_cnt_next = arp_request_retry_cnt_reg - 1;
+                if (arp_request_retry_cnt_reg > 1) begin
+                    arp_request_timer_next = REQUEST_RETRY_INTERVAL;
+                end else begin
+                    arp_request_timer_next = REQUEST_TIMEOUT;
+                end
+            end else begin
+                // give up
+                arp_request_operation_next = 1'b0;
+                arp_response_valid_next = 1'b1;
+                arp_response_error_next = 1'b1;
+                cache_query_request_valid_next = 1'b0;
+            end
+        end
+    end else begin
+        arp_request_ready_next = !arp_response_valid_next;
+        if (cache_query_request_valid_reg) begin
+            cache_query_request_valid_next = 1'b1;
+            if (cache_query_response_valid) begin
+                if (cache_query_response_error) begin
+                    // not in the cache: ask on the wire
+                    arp_request_operation_next = 1'b1;
+                    outgoing_frame_valid_next = 1'b1;
+                    outgoing_eth_dest_mac_next = 48'hffffffffffff;
+                    outgoing_arp_oper_next = ARP_OPER_ARP_REQUEST;
+                    outgoing_arp_tha_next = 48'h000000000000;
+                    outgoing_arp_tpa_next = arp_request_ip_reg;
+                    arp_request_retry_cnt_next = REQUEST_RETRY_COUNT-1;
+                    arp_request_timer_next = REQUEST_RETRY_INTERVAL;
+                end else begin
+                    // in the cache
+                    cache_query_request_valid_next = 1'b0;
+                    arp_response_valid_next = 1'b1;
+                    arp_response_error_next = 1'b0;
+                    arp_response_mac_next = cache_query_response_mac;
+                end
+            end
+        end else if (arp_request_valid && arp_request_ready) begin
+            if (arp_request_ip == 32'hffffffff) begin
+                // the broadcast address needs no lookup
+                arp_response_valid_next = 1'b1;
+                arp_response_error_next = 1'b0;
+                arp_response_mac_next = 48'hffffffffffff;
+            end else begin
+                // any other address: look it up
+                cache_query_request_valid_next = 1'b1;
+                cache_query_request_ip_next = arp_request_ip;
+                arp_request_ip_next = arp_request_ip;
+            end
+        end
+    end
+end
+
+always @(posedge clk) begin
+    outgoing_frame_valid_reg <= outgoing_frame_valid_next;
+    cache_query_request_valid_reg <= cache_query_request_valid_next;
+    cache_write_request_valid_reg <= cache_write_request_valid_next;
+    arp_request_ready_reg <= arp_request_ready_next;
+    arp_request_operation_reg <= arp_request_operation_next;
+    arp_request_retry_cnt_reg <= arp_request_retry_cnt_next;
+    arp_request_timer_reg <= arp_request_timer_next;
+    arp_response_valid_reg <= arp_response_valid_next;
+
+    cache_query_request_ip_reg <= cache_query_request_ip_next;
+    outgoing_eth_dest_mac_reg <= outgoing_eth_dest_mac_next;
+    outgoing_arp_oper_reg <= outgoing_arp_oper_next;
+    outgoing_arp_tha_reg <= outgoing_arp_tha_next;
+    outgoing_arp_tpa_reg <= outgoing_arp_tpa_next;
+    cache_write_request_mac_reg <= cache_write_request_mac_next;
+    cache_write_request_ip_reg <= cache_write_request_ip_next;
+    arp_request_ip_reg <= arp_request_ip_next;
+    arp_response_error_reg <= arp_response_error_next;
+    arp_response_mac_reg <= arp_response_mac_next;
+
+    if (rst) begin
+        outgoing_frame_valid_reg <= 1'b0;
+        cache_query_request_valid_reg <= 1'b0;
+        cache_write_request_valid_reg <= 1'b0;
+        arp_request_ready_reg <= 1'b0;
+        arp_request_operation_reg <= 1'b0;
+        arp_request_retry_cnt_reg <= 6'd0;
+        arp_request_timer_reg <= 36'd0;
+        arp_response_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+Three statements, then two `if`s: the cache hit, and the timer at 0 with its own `if` for "retries left".
+
+@@ hint
+The retry is the same five `outgoing_` assignments as the first request in the idle half, for `arp_request_ip_reg`, plus the count and the timer.
+
+For the testbench: change `arp_request_ip` as soon as a lookup is taken, and check the target address of every request, not only the first.
+
+@@ hint
+```verilog
+if (arp_request_timer_reg == 0) begin
+    if (arp_request_retry_cnt_reg > 0) begin
+        outgoing_frame_valid_next = 1'b1;
+        outgoing_eth_dest_mac_next = 48'hffffffffffff;
+        outgoing_arp_oper_next = ARP_OPER_ARP_REQUEST;
+        outgoing_arp_tha_next = 48'h000000000000;
+        outgoing_arp_tpa_next = arp_request_ip_reg;
+        arp_request_retry_cnt_next = arp_request_retry_cnt_reg - 1;
+        if (arp_request_retry_cnt_reg > 1) begin
+            arp_request_timer_next = REQUEST_RETRY_INTERVAL;
+        end else begin
+            arp_request_timer_next = REQUEST_TIMEOUT;
+        end
+    end else begin
+        ...
+    end
+end
+```

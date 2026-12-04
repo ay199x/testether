@@ -1,0 +1,838 @@
+@@ meta
+title: The one's-complement sum of a stream
+top: ip_checksum16
+clock: clk
+uses: 13-ones-complement-add
+source: the header sum of rtl/ip_eth_rx.v (hdr_sum_reg, add1c16b and the 16'hffff comparison), as a module of its own that sums a whole stream.
+
+@@ lesson
+## A checksum for the header
+
+Bytes 10 and 11 of the running header hold `B699`, the **header checksum**. A router that receives a packet whose header was damaged on the way, a bit flipped in the destination address say, should not forward it somewhere random; the checksum lets it notice. The recipe is short:
+
+1. Take the header as ten 16-bit words, high byte first, with the checksum field set to zero.
+2. Add the words with the one's-complement addition of stage 0, `oc_add16`.
+3. The checksum is the complement of that sum, `~sum`.
+
+For the running header the ten words are `4500 001F 0000 4000 4011 0000 C0A8 0164 C0A8 0180`, their sum is `4966`, and `~4966 = B699`.
+
+A receiver does not repeat the recipe. It adds all ten words *including* the checksum: the sum of the others plus its complement gives `FFFF` whenever the header arrived intact. One comparison, `sum == 16'hFFFF`, is the whole check.
+
+## Why one's complement
+
+You built `oc_add16` in stage 0: a 17-bit sum whose carry out of bit 15 is added back in at the bottom.
+
+```verilog
+wire [16:0] t = a + b;
+assign sum = t[15:0] + t[16];
+```
+
+The end-around carry makes the sum independent of the order in which the words are added. Swapping the two bytes of every word swaps the two bytes of the sum, which the testing section will come back to. In one's complement both `0000` and `FFFF` stand for zero. Adding `FFFF` to a sum changes nothing unless the sum is `0000`, which it turns into `FFFF`, the other zero.
+
+## One byte per cycle
+
+The header arrives as a byte stream, so the module receives half a word per cycle. A 16-bit word `{hi, lo}` is `{hi, 8'h00}` plus `{8'h00, lo}`: the halves do not overlap, so the add makes no carry. Since the order of additions does not matter either, the module can add every byte on its own, in its half:
+
+```verilog
+wire [15:0] word = odd_reg ? {8'd0, s_axis_tdata} : {s_axis_tdata, 8'd0};
+
+oc_add16 sum_inst (
+    .a(sum_reg),
+    .b(word),
+    .sum(sum_add)
+);
+```
+
+`odd_reg` flips with every byte: even bytes (0, 2, 4, ...) are high halves, odd bytes low halves. Here is the stream `68 65 79`, the payload of the running packet, as the solution adds it:
+
+```wave
+clk            pppppp
+s_axis_tdata   x===xx  68 65 79
+s_axis_tvalid  01..0.
+s_axis_tlast   0..10.
+odd_reg        0.10..
+word           x===xx  6800 0065 7900
+sum_reg        =.===.  0000 6800 6865 0000
+m_valid        0...10
+m_sum          =...=.  0000 E165
+```
+
+Three bytes are an odd count, and the last one, `79`, is the high half of a word whose low half never comes. The rule for the checksums of IP and UDP is exactly that: an odd last byte is padded with a zero byte. So the sum is `6865 + 7900 = E165`, and the module needs no special case for odd lengths.
+
+## The end of the stream
+
+At `tlast` the sum is complete. It goes to the output with a one-cycle pulse, and both the sum and the half start over, so that the next frame begins with a high half again:
+
+```verilog
+if (s_axis_tlast) begin
+    m_sum_next = sum_add;
+    m_valid_next = 1'b1;
+    sum_next = 16'd0;
+    odd_next = 1'b0;
+end
+```
+
+`m_checksum` is one line, `assign m_checksum = ~m_sum_reg;`: the value a sender writes into the checksum field after summing with that field at zero.
+
+> **In the real code:** `rtl/ip_eth_rx.v` adds each header byte the same way, in a function `add1c16b` with the same two lines as your `oc_add16`, and compares the sum with `16'hffff` after byte 19. `rtl/ip_eth_tx.v` knows the fields before it sends a byte, so it adds whole 16-bit words, one per cycle, and sends `~hdr_sum_reg` as bytes 10 and 11.
+
+## Testing it
+
+Two properties make some bugs hard to see. First, a sum taken with the halves swapped is the true sum with its bytes swapped: `FFFF` reads the same either way, so an intact header cannot show such a bug. Second, a good header leaves `FFFF` in the sum, a zero: a sum that was not cleared after it carries on as if it had been. So a good header is not enough; the testbench also needs sums that are not `FFFF`, after frames that end on an odd byte.
+
+Put the header in the frame from one 160-bit number, as in the last problem, and zero the checksum field for the sender's view:
+
+```verilog
+for (k = 0; k < 20; k = k + 1) frame[k] = header[159 - 8 * k -: 8];
+frame[10] = 8'h00; frame[11] = 8'h00;
+```
+
+Each frame then gets one check of the count, the sum and, for the sender's view, the checksum:
+
+```verilog
+fail_if(sums != 3 || m_sum !== 16'h4966 || m_checksum !== 16'hB699, "zero checksum field");
+```
+
+**The plan for your testbench.** Count the `m_valid` pulses. First the running header as received: one sum, `FFFF`. Then the three bytes of `hey`: `E165`. Then the header with its checksum field zeroed, right after the odd frame: sum `4966` and checksum `B699`, which shows that the half started over too.
+
+## Summary
+
+- The IPv4 header checksum is the complement of the one's-complement sum of the header's 16-bit words, taken with the checksum field at zero.
+- A receiver sums everything, the checksum included, and expects `FFFF`.
+- A stream is summed one byte per cycle: even bytes in the high half, odd bytes in the low half; an odd last byte is a high half with a zero low half.
+- At the end of a stream both the sum and the half start over.
+
+:::quiz
+A router decrements the time to live, byte 8 of the header, from `40` to `3F`. Which word of the sum changes, and by how much must the checksum change?
+:::answer
+The word `4011` becomes `3F11`, which is `0100` less. The sum drops by `0100`, so its complement, the checksum, rises by `0100`: `B699` becomes `B799`.
+:::
+
+@@ task
+Finish `ip_checksum16`. The starter has the ports, the registers and the clocked block. Write the word, the adder and the combinational block. Your `oc_add16` from stage 0 is compiled with your design.
+
+## The design
+
+Module `ip_checksum16`:
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk`, `rst` | input | 1, 1 | clock and synchronous reset |
+| `s_axis_tdata`, `s_axis_tvalid`, `s_axis_tlast` | input | 8, 1, 1 | a stream of bytes (always taken) |
+| `m_valid` | output | 1 | one-cycle pulse after `tlast`: `m_sum` holds the stream's sum |
+| `m_sum` | output | 16 | the one's-complement sum of the stream's 16-bit words |
+| `m_checksum` | output | 16 | `~m_sum` (given) |
+
+1. `word` is the byte in the high half (`{s_axis_tdata, 8'd0}`) when `odd_reg` is 0, in the low half when it is 1.
+2. An `oc_add16` named `sum_inst` adds `word` to `sum_reg`; call its output `sum_add`.
+3. Each byte with `s_axis_tvalid`: `sum_next = sum_add`, and `odd_reg` flips.
+4. With `s_axis_tlast` as well: `m_sum_next = sum_add`, `m_valid_next = 1`, and `sum_next` and `odd_next` go back to 0.
+
+Why this module: the receiver of [[04-ip-eth-rx-checks]] checks the header with this sum, and stage 9 sums a whole UDP datagram the same way.
+
+## The testbench
+
+Module `tb`. Sum the running header, `hey` and the header with its checksum field zeroed, and check every sum and its pulse. The planted bugs are:
+
+- a sum that puts even bytes in the low half
+- a sum that drops the carry (a plain 16-bit `+` instead of `oc_add16`)
+- a sum that is not cleared at the end of a stream
+- a half that does not start over at the end of a stream
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The one's-complement sum of a byte stream, as the IPv4 and UDP checksums use it. Even bytes
+// are the high half of a 16-bit word, odd bytes the low half; an odd last byte is the high half
+// of a word whose low half is zero. m_valid pulses for one cycle after tlast with the sum.
+module ip_checksum16 (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [15:0] m_sum,
+    output wire [15:0] m_checksum
+);
+
+reg        odd_reg = 1'b0, odd_next;
+reg [15:0] sum_reg = 16'd0, sum_next;
+reg        m_valid_reg = 1'b0, m_valid_next;
+reg [15:0] m_sum_reg = 16'd0, m_sum_next;
+
+assign m_valid = m_valid_reg;
+assign m_sum = m_sum_reg;
+assign m_checksum = ~m_sum_reg;
+
+// Your code here: the byte as a 16-bit word (high half on even bytes), an oc_add16 that adds
+// it to sum_reg, and the combinational block: add every byte, and at tlast pulse m_valid
+// with the sum and start over.
+
+always @(posedge clk) begin
+    odd_reg <= odd_next;
+    sum_reg <= sum_next;
+    m_valid_reg <= m_valid_next;
+    m_sum_reg <= m_sum_next;
+
+    if (rst) begin
+        odd_reg <= 1'b0;
+        sum_reg <= 16'd0;
+        m_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The one's-complement sum of a byte stream, as the IPv4 and UDP checksums use it. Even bytes
+// are the high half of a 16-bit word, odd bytes the low half; an odd last byte is the high half
+// of a word whose low half is zero. m_valid pulses for one cycle after tlast with the sum.
+module ip_checksum16 (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [15:0] m_sum,
+    output wire [15:0] m_checksum
+);
+
+reg        odd_reg = 1'b0, odd_next;
+reg [15:0] sum_reg = 16'd0, sum_next;
+reg        m_valid_reg = 1'b0, m_valid_next;
+reg [15:0] m_sum_reg = 16'd0, m_sum_next;
+
+assign m_valid = m_valid_reg;
+assign m_sum = m_sum_reg;
+assign m_checksum = ~m_sum_reg;
+
+// this byte as a 16-bit word: the high half, or the low half after an even byte
+wire [15:0] word = odd_reg ? {8'd0, s_axis_tdata} : {s_axis_tdata, 8'd0};
+wire [15:0] sum_add;
+
+oc_add16 sum_inst (
+    .a(sum_reg),
+    .b(word),
+    .sum(sum_add)
+);
+
+always @* begin
+    odd_next = odd_reg;
+    sum_next = sum_reg;
+    m_valid_next = 1'b0;
+    m_sum_next = m_sum_reg;
+
+    if (s_axis_tvalid) begin
+        odd_next = !odd_reg;
+        sum_next = sum_add;
+        if (s_axis_tlast) begin
+            m_sum_next = sum_add;
+            m_valid_next = 1'b1;
+            sum_next = 16'd0;
+            odd_next = 1'b0;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    odd_reg <= odd_next;
+    sum_reg <= sum_next;
+    m_valid_reg <= m_valid_next;
+    m_sum_reg <= m_sum_next;
+
+    if (rst) begin
+        odd_reg <= 1'b0;
+        sum_reg <= 16'd0;
+        m_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+reg  [7:0]  s_axis_tdata = 8'd0;
+reg         s_axis_tvalid = 1'b0;
+reg         s_axis_tlast = 1'b0;
+wire        m_valid;
+wire [15:0] m_sum, m_checksum;
+
+ip_checksum16 dut (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_axis_tdata), .s_axis_tvalid(s_axis_tvalid), .s_axis_tlast(s_axis_tlast),
+    .m_valid(m_valid), .m_sum(m_sum), .m_checksum(m_checksum)
+);
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer k, len;
+integer sums = 0;
+reg [7:0]   frame [0:63];
+reg [159:0] header;
+
+always @(posedge clk) begin
+    if (m_valid) sums = sums + 1;
+end
+
+// frame[0..len-1], one byte per cycle
+task send;
+    begin
+        for (k = 0; k < len; k = k + 1) begin
+            @(negedge clk);
+            s_axis_tvalid = 1'b1;
+            s_axis_tdata = frame[k];
+            s_axis_tlast = (k == len - 1);
+        end
+        @(negedge clk);
+        s_axis_tvalid = 1'b0;
+        s_axis_tlast = 1'b0;
+        repeat (2) @(negedge clk);
+    end
+endtask
+
+task fail_if;
+    input bad;
+    input [8*60-1:0] what;
+    begin
+        if (bad) begin
+            errors = errors + 1;
+            $display("t=%0d ns: %0s", $time, what);
+        end
+    end
+endtask
+
+initial begin
+    #100000;
+    $display("TEST FAILED: timed out");
+    $finish;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    header = 160'h4500_001F_0000_4000_4011_B699_C0A80164_C0A80180;
+    for (k = 0; k < 20; k = k + 1) frame[k] = header[159 - 8 * k -: 8];
+    repeat (4) @(posedge clk);
+    @(negedge clk) rst = 1'b0;
+
+    // 1. the running header as received: everything, the checksum included, adds up to FFFF
+    len = 20;
+    send;
+    fail_if(sums != 1 || m_sum !== 16'hFFFF, "the running header sums to FFFF");
+
+    // 2. an odd number of bytes: the last one is the high half of a word
+    frame[0] = 8'h68; frame[1] = 8'h65; frame[2] = 8'h79;
+    len = 3;
+    send;
+    fail_if(sums != 2 || m_sum !== 16'hE165, "hey sums to 6865 + 7900 = E165");
+
+    // 3. the header as a sender sees it, checksum field zero: the checksum comes out
+    for (k = 0; k < 20; k = k + 1) frame[k] = header[159 - 8 * k -: 8];
+    frame[10] = 8'h00; frame[11] = 8'h00;
+    len = 20;
+    send;
+    fail_if(sums != 3 || m_sum !== 16'h4966 || m_checksum !== 16'hB699, "zero checksum field: sum 4966, checksum B699");
+
+    if (errors == 0) $display("TEST PASSED");
+    else $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+One adder, one flag for the half, and two things to reset at the end of a stream. The design is small; the testbench is where the thought goes, because the two zeros of one's complement and the byte-swap property hide bugs from the obvious test.
+
+- **The running header** catches the dropped carry: its words overflow 16 bits twice, so a plain `+` loses both carries and ends at `FFFD` instead of `FFFF`.
+- **`hey`** catches the swapped halves (`65E1` instead of `E165`). It cannot catch the sum that is not cleared, because the header before it left `FFFF`, a zero.
+- **The header with its checksum zeroed**, after the odd frame, catches the sum that is not cleared (`E165 + 4966`) and the half that does not start over: that header's bytes go into the wrong halves and the sum comes out swapped, `6649`.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+reg  [7:0]  s_axis_tdata = 8'd0;
+reg         s_axis_tvalid = 1'b0;
+reg         s_axis_tlast = 1'b0;
+wire        m_valid;
+wire [15:0] m_sum, m_checksum;
+
+ip_checksum16 dut (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_axis_tdata), .s_axis_tvalid(s_axis_tvalid), .s_axis_tlast(s_axis_tlast),
+    .m_valid(m_valid), .m_sum(m_sum), .m_checksum(m_checksum)
+);
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer seed = 802;
+integer i, k, len;
+reg     gaps = 1'b0;
+reg     due = 1'b0;
+reg [7:0] frame [0:1600];
+reg [31:0] acc;
+
+// the sums that must come out, in order
+reg [15:0] exp [0:1023];
+integer    exp_wr = 0, exp_rd = 0;
+
+// the one's-complement sum of frame[0..len-1], 16-bit words, high byte first, worked out in
+// 32 bits and folded at the end
+task model_sum;
+    begin
+        acc = 0;
+        for (k = 0; k < len; k = k + 1) acc = acc + (k % 2 ? frame[k] : {frame[k], 8'h00});
+        while (acc[31:16] != 0) acc = acc[15:0] + acc[31:16];
+    end
+endtask
+
+task send;
+    begin
+        model_sum;
+        exp[exp_wr] = acc[15:0];
+        exp_wr = exp_wr + 1;
+        for (k = 0; k < len; k = k + 1) begin
+            while (gaps && ($unsigned($random(seed)) % 4 == 0)) begin
+                @(negedge clk);
+                s_axis_tvalid = 1'b0;
+            end
+            @(negedge clk);
+            s_axis_tvalid = 1'b1;
+            s_axis_tdata = frame[k];
+            s_axis_tlast = (k == len - 1);
+        end
+        @(negedge clk);
+        s_axis_tvalid = 1'b0;
+        s_axis_tlast = 1'b0;
+    end
+endtask
+
+// m_valid exactly one cycle after each tlast, with the sum and its complement
+always @(posedge clk) begin
+    if (!rst) begin
+        if (m_valid !== due) begin
+            errors = errors + 1;
+            if (errors <= 6) $display("t=%0d ns: m_valid is %b, expected %b (one cycle after tlast)", $time, m_valid, due);
+        end
+        if (m_valid) begin
+            if (exp_rd >= exp_wr) begin
+                errors = errors + 1;
+                if (errors <= 6) $display("t=%0d ns: m_valid without a frame", $time);
+            end else begin
+                if (m_sum !== exp[exp_rd] || m_checksum !== ~exp[exp_rd]) begin
+                    errors = errors + 1;
+                    if (errors <= 6) $display("t=%0d ns: frame %0d: sum %h checksum %h, expected %h and %h",
+                                              $time, exp_rd, m_sum, m_checksum, exp[exp_rd], ~exp[exp_rd]);
+                end
+                exp_rd = exp_rd + 1;
+            end
+        end
+    end
+    due = s_axis_tvalid && s_axis_tlast;
+end
+
+initial begin
+    #1000000;
+    $display("t=%0d ns: the run did not finish", $time);
+    $display("TEST FAILED: timed out");
+    $finish;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (4) @(posedge clk);
+    @(negedge clk) rst = 1'b0;
+
+    // the running header (FFFF), hey (E165), one byte, the header with its checksum zeroed (4966)
+    len = 20;
+    {frame[0], frame[1], frame[2], frame[3], frame[4], frame[5], frame[6], frame[7], frame[8], frame[9]} =
+        80'h4500_001F_0000_4000_4011;
+    {frame[10], frame[11], frame[12], frame[13], frame[14], frame[15], frame[16], frame[17], frame[18], frame[19]} =
+        80'hB699_C0A8_0164_C0A8_0180;
+    send;
+    len = 3; frame[0] = 8'h68; frame[1] = 8'h65; frame[2] = 8'h79; send;
+    len = 1; frame[0] = 8'hA5; send;
+    len = 20;
+    {frame[0], frame[1], frame[2], frame[3], frame[4], frame[5], frame[6], frame[7], frame[8], frame[9]} =
+        80'h4500_001F_0000_4000_4011;
+    {frame[10], frame[11], frame[12], frame[13], frame[14], frame[15], frame[16], frame[17], frame[18], frame[19]} =
+        80'h0000_C0A8_0164_C0A8_0180;
+    send;
+    // all ones: a long frame of FF bytes sums to FFFF, and zeros to 0000
+    len = 64; for (k = 0; k < len; k = k + 1) frame[k] = 8'hFF; send;
+    len = 64; for (k = 0; k < len; k = k + 1) frame[k] = 8'h00; send;
+    // a full-size frame, many carries
+    len = 1500; for (k = 0; k < len; k = k + 1) frame[k] = 8'hF0 + k[3:0]; send;
+    repeat (3) @(posedge clk);
+    if (exp_rd != exp_wr || exp[0] !== 16'hFFFF || exp[1] !== 16'hE165 || exp[3] !== 16'h4966) begin
+        errors = errors + 1;
+        $display("t=%0d ns: %0d of %0d sums after the directed frames (model %h %h %h)", $time, exp_rd, exp_wr,
+                 exp[0], exp[1], exp[3]);
+    end
+
+    // random frames of random length, with gaps
+    $dumpoff;
+    gaps = 1'b1;
+    for (i = 0; i < 300; i = i + 1) begin
+        len = 1 + $unsigned($random(seed)) % 70;
+        for (k = 0; k < len; k = k + 1) frame[k] = $random(seed);
+        send;
+    end
+    repeat (5) @(posedge clk);
+
+    if (exp_rd != exp_wr) begin
+        errors = errors + 1;
+        $display("%0d of %0d sums came out", exp_rd, exp_wr);
+    end
+    if (errors == 0) $display("TEST PASSED");
+    else $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ mutant Even bytes go into the low half
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The one's-complement sum of a byte stream, as the IPv4 and UDP checksums use it. Even bytes
+// are the high half of a 16-bit word, odd bytes the low half; an odd last byte is the high half
+// of a word whose low half is zero. m_valid pulses for one cycle after tlast with the sum.
+module ip_checksum16 (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [15:0] m_sum,
+    output wire [15:0] m_checksum
+);
+
+reg        odd_reg = 1'b0, odd_next;
+reg [15:0] sum_reg = 16'd0, sum_next;
+reg        m_valid_reg = 1'b0, m_valid_next;
+reg [15:0] m_sum_reg = 16'd0, m_sum_next;
+
+assign m_valid = m_valid_reg;
+assign m_sum = m_sum_reg;
+assign m_checksum = ~m_sum_reg;
+
+// this byte as a 16-bit word: the high half, or the low half after an even byte
+wire [15:0] word = odd_reg ? {s_axis_tdata, 8'd0} : {8'd0, s_axis_tdata};
+wire [15:0] sum_add;
+
+oc_add16 sum_inst (
+    .a(sum_reg),
+    .b(word),
+    .sum(sum_add)
+);
+
+always @* begin
+    odd_next = odd_reg;
+    sum_next = sum_reg;
+    m_valid_next = 1'b0;
+    m_sum_next = m_sum_reg;
+
+    if (s_axis_tvalid) begin
+        odd_next = !odd_reg;
+        sum_next = sum_add;
+        if (s_axis_tlast) begin
+            m_sum_next = sum_add;
+            m_valid_next = 1'b1;
+            sum_next = 16'd0;
+            odd_next = 1'b0;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    odd_reg <= odd_next;
+    sum_reg <= sum_next;
+    m_valid_reg <= m_valid_next;
+    m_sum_reg <= m_sum_next;
+
+    if (rst) begin
+        odd_reg <= 1'b0;
+        sum_reg <= 16'd0;
+        m_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The carry is dropped: a plain 16-bit add
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The one's-complement sum of a byte stream, as the IPv4 and UDP checksums use it. Even bytes
+// are the high half of a 16-bit word, odd bytes the low half; an odd last byte is the high half
+// of a word whose low half is zero. m_valid pulses for one cycle after tlast with the sum.
+module ip_checksum16 (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [15:0] m_sum,
+    output wire [15:0] m_checksum
+);
+
+reg        odd_reg = 1'b0, odd_next;
+reg [15:0] sum_reg = 16'd0, sum_next;
+reg        m_valid_reg = 1'b0, m_valid_next;
+reg [15:0] m_sum_reg = 16'd0, m_sum_next;
+
+assign m_valid = m_valid_reg;
+assign m_sum = m_sum_reg;
+assign m_checksum = ~m_sum_reg;
+
+// this byte as a 16-bit word: the high half, or the low half after an even byte
+wire [15:0] word = odd_reg ? {8'd0, s_axis_tdata} : {s_axis_tdata, 8'd0};
+wire [15:0] sum_add = sum_reg + word;
+
+always @* begin
+    odd_next = odd_reg;
+    sum_next = sum_reg;
+    m_valid_next = 1'b0;
+    m_sum_next = m_sum_reg;
+
+    if (s_axis_tvalid) begin
+        odd_next = !odd_reg;
+        sum_next = sum_add;
+        if (s_axis_tlast) begin
+            m_sum_next = sum_add;
+            m_valid_next = 1'b1;
+            sum_next = 16'd0;
+            odd_next = 1'b0;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    odd_reg <= odd_next;
+    sum_reg <= sum_next;
+    m_valid_reg <= m_valid_next;
+    m_sum_reg <= m_sum_next;
+
+    if (rst) begin
+        odd_reg <= 1'b0;
+        sum_reg <= 16'd0;
+        m_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The sum is not cleared at the end of a stream
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The one's-complement sum of a byte stream, as the IPv4 and UDP checksums use it. Even bytes
+// are the high half of a 16-bit word, odd bytes the low half; an odd last byte is the high half
+// of a word whose low half is zero. m_valid pulses for one cycle after tlast with the sum.
+module ip_checksum16 (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [15:0] m_sum,
+    output wire [15:0] m_checksum
+);
+
+reg        odd_reg = 1'b0, odd_next;
+reg [15:0] sum_reg = 16'd0, sum_next;
+reg        m_valid_reg = 1'b0, m_valid_next;
+reg [15:0] m_sum_reg = 16'd0, m_sum_next;
+
+assign m_valid = m_valid_reg;
+assign m_sum = m_sum_reg;
+assign m_checksum = ~m_sum_reg;
+
+// this byte as a 16-bit word: the high half, or the low half after an even byte
+wire [15:0] word = odd_reg ? {8'd0, s_axis_tdata} : {s_axis_tdata, 8'd0};
+wire [15:0] sum_add;
+
+oc_add16 sum_inst (
+    .a(sum_reg),
+    .b(word),
+    .sum(sum_add)
+);
+
+always @* begin
+    odd_next = odd_reg;
+    sum_next = sum_reg;
+    m_valid_next = 1'b0;
+    m_sum_next = m_sum_reg;
+
+    if (s_axis_tvalid) begin
+        odd_next = !odd_reg;
+        sum_next = sum_add;
+        if (s_axis_tlast) begin
+            m_sum_next = sum_add;
+            m_valid_next = 1'b1;
+            odd_next = 1'b0;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    odd_reg <= odd_next;
+    sum_reg <= sum_next;
+    m_valid_reg <= m_valid_next;
+    m_sum_reg <= m_sum_next;
+
+    if (rst) begin
+        odd_reg <= 1'b0;
+        sum_reg <= 16'd0;
+        m_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The half does not start over at the end of a stream
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The one's-complement sum of a byte stream, as the IPv4 and UDP checksums use it. Even bytes
+// are the high half of a 16-bit word, odd bytes the low half; an odd last byte is the high half
+// of a word whose low half is zero. m_valid pulses for one cycle after tlast with the sum.
+module ip_checksum16 (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [15:0] m_sum,
+    output wire [15:0] m_checksum
+);
+
+reg        odd_reg = 1'b0, odd_next;
+reg [15:0] sum_reg = 16'd0, sum_next;
+reg        m_valid_reg = 1'b0, m_valid_next;
+reg [15:0] m_sum_reg = 16'd0, m_sum_next;
+
+assign m_valid = m_valid_reg;
+assign m_sum = m_sum_reg;
+assign m_checksum = ~m_sum_reg;
+
+// this byte as a 16-bit word: the high half, or the low half after an even byte
+wire [15:0] word = odd_reg ? {8'd0, s_axis_tdata} : {s_axis_tdata, 8'd0};
+wire [15:0] sum_add;
+
+oc_add16 sum_inst (
+    .a(sum_reg),
+    .b(word),
+    .sum(sum_add)
+);
+
+always @* begin
+    odd_next = odd_reg;
+    sum_next = sum_reg;
+    m_valid_next = 1'b0;
+    m_sum_next = m_sum_reg;
+
+    if (s_axis_tvalid) begin
+        odd_next = !odd_reg;
+        sum_next = sum_add;
+        if (s_axis_tlast) begin
+            m_sum_next = sum_add;
+            m_valid_next = 1'b1;
+            sum_next = 16'd0;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    odd_reg <= odd_next;
+    sum_reg <= sum_next;
+    m_valid_reg <= m_valid_next;
+    m_sum_reg <= m_sum_next;
+
+    if (rst) begin
+        odd_reg <= 1'b0;
+        sum_reg <= 16'd0;
+        m_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+`word` is one `assign` with `? :`. The adder is an instance like any other: `oc_add16 sum_inst (.a(sum_reg), .b(word), .sum(sum_add));`, with `sum_add` declared as a 16-bit wire.
+
+@@ hint
+The combinational block starts with the defaults: `odd_next = odd_reg; sum_next = sum_reg; m_valid_next = 1'b0; m_sum_next = m_sum_reg;`. Everything else is inside `if (s_axis_tvalid)`.
+
+For the testbench: test `hey` and the zeroed header after the good header, because a good header sums to `FFFF`, which hides two of the bugs.
+
+@@ hint
+```verilog
+if (s_axis_tvalid) begin
+    odd_next = !odd_reg;
+    sum_next = sum_add;
+    if (s_axis_tlast) begin
+        m_sum_next = sum_add;
+        m_valid_next = 1'b1;
+        sum_next = 16'd0;
+        odd_next = 1'b0;
+    end
+end
+```

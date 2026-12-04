@@ -1,0 +1,25 @@
+{
+ "name": "cold",
+ "order": 7,
+ "title": "Cold start",
+ "about": "The ARP cache is empty and every datagram comes from an address the core has not seen, so the core must ask who has it before it can answer. The core is reset before each group of 250 addresses, the only way to empty its cache. The PC model answers each ARP request at once, 12 idle bytes after it ends.",
+ "pattern": "cold",
+ "sizes": [
+  [
+   64,
+   1
+  ]
+ ],
+ "group": 250,
+ "clock": {
+  "rx_ppm": -5,
+  "rx_phase_ns": 1.37
+ },
+ "seed": 1,
+ "quick": 750,
+ "full": 10000,
+ "why": {
+  "baseline": "Every datagram comes from an address the core has not seen, so before it can answer, ip asks arp, arp asks who has the address on the wire, and the PC's answer comes back: ip's part grows from 56 ns to 2344 ns, and the delay is 4138.0 to 4154.0 ns against 1850.0 to 1858.0 when the address is known. The spread is two clocks: the request and the ARP answer each cross from the PHY's clock to the board's.",
+  "fast": "506.0 ns, the same as when the address is known: the stage 11 core never asks, since it sends the reply to the MAC address the request came from, which it has just read."
+ }
+}

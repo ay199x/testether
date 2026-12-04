@@ -1,0 +1,2784 @@
+@@ meta
+title: Store, sum, forward
+top: udp_checksum_gen
+clock: clk
+time_limit: 3ms
+uses: 07-memories, 06-sync-fifo, 07-axis-fifo
+source: rtl/udp_checksum_gen.v: the sum, the payload FIFO gated by shift_payload_in, the header FIFO of records and its output registers; tests/interop/stack/udp_same_stream.py --module gen compares the two datagram by datagram.
+
+@@ lesson
+## The checksum comes first, the payload decides it
+
+`udp_checksum` has the right answer at the wrong time. The checksum goes out in bytes 6 and 7 of the UDP header, before the payload, but it is known only after the payload's last byte. A transmitter that sends as it receives cannot have it. So `udp_checksum_gen`, which sits in front of `udp_ip_tx` in the real stack, does what any such design must: it keeps the whole payload while it sums it, and lets the datagram go only when the checksum is known. This is called store and forward, and it costs time: a datagram of 1472 bytes waits about 1472 cycles inside the generator before its first byte moves on. The last stage of the course measures that cost.
+
+Two FIFOs do the keeping:
+
+- a **payload FIFO**, your `axis_fifo` from stage 1, which takes the payload while it is summed;
+- a **header FIFO**, which takes one record per datagram, with its finished checksum and length, when the sum is done.
+
+Downstream, `udp_ip_tx` takes a header and then that header's payload. Each header comes out of its FIFO only after its whole payload is in the other one, so the two always stay paired.
+
+## The payload FIFO
+
+The sum of [[04-udp-checksum]] takes payload bytes only in `STATE_SUM_PAYLOAD`, where `shift_payload_in` is set. The FIFO must take exactly those bytes and no others, so both the FIFO's valid and the source's ready are gated with it:
+
+```verilog
+axis_fifo #(.DEPTH(PAYLOAD_FIFO_DEPTH)) payload_fifo (
+    ...
+    .s_axis_tvalid(s_udp_payload_axis_tvalid && shift_payload_in),
+    .s_axis_tready(s_udp_payload_fifo_tready),
+    ...
+);
+assign s_udp_payload_axis_tready = s_udp_payload_fifo_tready && shift_payload_in;
+```
+
+Gating only the ready would be wrong in a quiet way: the source holds its first byte while the header is being summed, and the FIFO, seeing `tvalid` and having room, would write that byte again in every one of those cycles.
+
+The FIFO must hold the largest datagram the program will send. If it filled up before the payload's end, the sum could not finish, the header could not come out, `udp_ip_tx` would not take the payload without its header, and nothing would ever move again. The default depth, 2048, is above the 1472 bytes of payload that fit in one Ethernet frame.
+
+## The header FIFO
+
+The header FIFO is the synchronous FIFO of stage 1 with a record of all the header fields as its word: pointers one bit wider than the address, full when they differ only in that bit, empty when they are equal.
+
+```verilog
+wire header_fifo_full = (header_fifo_wr_ptr_reg[HEADER_FIFO_ADDR_WIDTH] != header_fifo_rd_ptr_reg[HEADER_FIFO_ADDR_WIDTH]) &&
+                        (header_fifo_wr_ptr_reg[HEADER_FIFO_ADDR_WIDTH-1:0] == header_fifo_rd_ptr_reg[HEADER_FIFO_ADDR_WIDTH-1:0]);
+wire header_fifo_empty = header_fifo_wr_ptr_reg == header_fifo_rd_ptr_reg;
+```
+
+A record is written in the cycle after `STATE_FINISH_SUM`, when `hdr_valid_reg` says the sum is done:
+
+```verilog
+if (hdr_valid_reg && !header_fifo_full) begin
+    header_fifo_write = 1'b1;
+    header_fifo_wr_ptr_next = header_fifo_wr_ptr_reg + 1;
+end
+```
+
+It must never find the FIFO full, or the record is lost while its payload is already in the other FIFO, and every later header would be paired with the wrong payload. So `STATE_IDLE` takes a new header only when there is room for its record. One cycle needs care: the first cycle of `STATE_IDLE` is the cycle in which the last record is being written, and `header_fifo_full` does not count that record yet. Taking a header in that cycle on the strength of the flag could admit one datagram too many:
+
+```verilog
+s_udp_hdr_ready_next = header_fifo_ready && !hdr_valid_reg;
+```
+
+That is what stops the source when the headers downstream are not being taken.
+
+The record goes to the output registers when they are free or being taken, the rule of every output register in the course:
+
+```verilog
+if (m_udp_hdr_ready || !m_udp_hdr_valid) begin
+    if (!header_fifo_empty) begin
+        header_fifo_read = 1'b1;
+        m_udp_hdr_valid_next = 1'b1;
+        header_fifo_rd_ptr_next = header_fifo_rd_ptr_reg + 1;
+    end else begin
+        m_udp_hdr_valid_next = 1'b0;
+    end
+end
+```
+
+So with the output not taken, the generator holds one record in its output registers and `HEADER_FIFO_DEPTH` in the FIFO before it stops taking headers. Here is the reply to the running datagram passing through, with both outputs always ready:
+
+```wave
+clk                pppppppppppp
+s_udp_hdr_valid    10..........
+state_reg          =====..==...  0 1 2 3 4 5 0
+byte_taken         xxxx===xxxxx  68 65 79
+header_fifo_write  0.......10..
+m_udp_hdr_valid    0.........10
+m_udp_checksum     xxxxxxxxxx=x  9099
+m_..._tdata        xxxxxx===xxx  68 65 79
+```
+
+`hey` goes into the payload FIFO in cycles 4 to 6, while it is summed. The record is written in cycle 8, read into the output registers in cycle 9, and the header comes out in cycle 10. The payload left the FIFO two cycles after it went in, in cycles 6 to 8, because nothing in this testbench makes it wait for its header; `udp_ip_tx` would.
+
+> **In the real code:** `rtl/udp_checksum_gen.v` has the same states, the same `axis_fifo` gating and the same pointers; its header FIFO keeps one memory per field where this one keeps one memory of whole records. Its payload FIFO is verilog-axis's `axis_fifo`, here yours, so the two are compared datagram by datagram rather than cycle by cycle (`tests/interop/stack/udp_same_stream.py --module gen`). Its `STATE_IDLE` writes `s_udp_hdr_ready_next = header_fifo_ready`, without the second term: with the headers held off, the testbench of this problem finds it accepting a datagram whose record is then dropped, which is why this module differs from the real file in that one line.
+
+## Testing it
+
+The point of the module is an order: a header comes out only after its payload went in. Count the payloads whose last byte the module has taken, and note the count when each header is taken:
+
+```verilog
+if (s_udp_payload_axis_tvalid && s_udp_payload_axis_tready && s_udp_payload_axis_tlast)
+    taken_last = taken_last + 1;
+if (m_udp_hdr_valid && m_udp_hdr_ready) begin
+    in_by_then[n_hdr] = taken_last;
+    ...
+end
+```
+
+Use small depths, `PAYLOAD_FIFO_DEPTH(64)` and `HEADER_FIFO_DEPTH(2)`, so that a few datagrams fill the header FIFO.
+
+**The plan for your testbench.** First the reply to the running datagram, from 192.168.1.128 to 192.168.1.100: one header, length 11, checksum `9099`, IPv4 length 31, taken after its payload went in, and then `hey`. Then hold the headers off while four datagrams go in: `hey` again, "hello, world" from port 5678 (`2045`), `72 02` (`FFFE`) and `hey` from 192.168.1.100 (`9099`). Release the headers after 200 cycles: four headers, in that order, with those checksums, and every payload byte out once.
+
+## Summary
+
+- The UDP checksum depends on the whole payload but travels before it, so the payload is stored first.
+- The payload FIFO takes exactly the bytes the sum takes: valid and ready are both gated.
+- The header FIFO keeps one record per summed datagram; no header is taken without room for its record.
+- The payload FIFO must hold the largest datagram, or the stack stops.
+
+:::quiz
+`HEADER_FIFO_DEPTH` is 8 and nothing takes the headers. How many datagrams does the generator accept before `s_udp_hdr_ready` stays low?
+:::answer
+Nine: eight records in the FIFO and one in the output registers, read out at once because they were free. (The payloads must fit in the payload FIFO too, or it stops earlier.)
+:::
+
+@@ task
+Finish `udp_checksum_gen`. The starter has the ports, the sum of [[04-udp-checksum]] with its states, the header registers, the header FIFO's pointers, memory, full and empty, its output registers and both clocked blocks. Write when a new header may be taken, the payload FIFO and the two combinational blocks of the header FIFO. Your `axis_fifo` from stage 1 (with your `fifo_sync` and memory) is compiled with your design.
+
+## The design
+
+Module `udp_checksum_gen` (the ports of `rtl/udp_checksum_gen.v`): a UDP datagram in without its length and checksum (`s_udp_hdr_*`, `s_eth_*`, `s_ip_*`, `s_udp_source_port`, `s_udp_dest_port`, `s_udp_payload_axis_*`), the same datagram out with them (`m_udp_hdr_*`, `m_eth_*`, `m_ip_*`, `m_udp_*`, `m_udp_payload_axis_*`), and `busy`. Parameters `PAYLOAD_FIFO_DEPTH` and `HEADER_FIFO_DEPTH`.
+
+1. In `STATE_IDLE`: `s_udp_hdr_ready_next` is 1 when the header FIFO has room and no record is being written (`!hdr_valid_reg`).
+2. An `axis_fifo` named `payload_fifo` with `DEPTH(PAYLOAD_FIFO_DEPTH)`: input from `s_udp_payload_axis_*` with `s_axis_tvalid` gated by `shift_payload_in`, its ready on a wire `s_udp_payload_fifo_tready`; output straight to `m_udp_payload_axis_*`. Then `assign s_udp_payload_axis_tready = s_udp_payload_fifo_tready && shift_payload_in;`
+3. Write: when `hdr_valid_reg` and the FIFO is not full, `header_fifo_write = 1` and the write pointer moves on.
+4. Read: when `m_udp_hdr_ready || !m_udp_hdr_valid`: if the FIFO is not empty, `header_fifo_read = 1`, `m_udp_hdr_valid_next = 1` and the read pointer moves on; otherwise `m_udp_hdr_valid_next = 0`.
+
+Why this module: it is the checksum generator of the stack, in front of `udp_ip_tx`.
+
+## The testbench
+
+Module `tb`, with `PAYLOAD_FIFO_DEPTH(64)` and `HEADER_FIFO_DEPTH(2)`. Send the reply to the running datagram, then four datagrams with the headers held off, and check every header, its order and the moment it comes out. The planted bugs are:
+
+- a generator whose payload FIFO takes bytes that the sum has not taken
+- a generator that records the payload's length instead of the datagram's
+- a generator that reads a record while the output registers still hold one nobody took
+- a generator that takes a new header in the cycle the last record is being written, before the FIFO's full flag counts it (the real file's line)
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The UDP checksum of a datagram covers its payload, but goes out in its header, before the
+// payload. So the payload waits in a FIFO while it is summed, and the header, with the finished
+// checksum and length, goes into a small FIFO of its own; only then can the datagram leave.
+module udp_checksum_gen #(
+    parameter PAYLOAD_FIFO_DEPTH = 2048,
+    parameter HEADER_FIFO_DEPTH = 8
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    // a UDP datagram without its length and checksum
+    input  wire        s_udp_hdr_valid,
+    output wire        s_udp_hdr_ready,
+    input  wire [47:0] s_eth_dest_mac,
+    input  wire [47:0] s_eth_src_mac,
+    input  wire [15:0] s_eth_type,
+    input  wire [3:0]  s_ip_version,
+    input  wire [3:0]  s_ip_ihl,
+    input  wire [5:0]  s_ip_dscp,
+    input  wire [1:0]  s_ip_ecn,
+    input  wire [15:0] s_ip_identification,
+    input  wire [2:0]  s_ip_flags,
+    input  wire [12:0] s_ip_fragment_offset,
+    input  wire [7:0]  s_ip_ttl,
+    input  wire [15:0] s_ip_header_checksum,
+    input  wire [31:0] s_ip_source_ip,
+    input  wire [31:0] s_ip_dest_ip,
+    input  wire [15:0] s_udp_source_port,
+    input  wire [15:0] s_udp_dest_port,
+    input  wire [7:0]  s_udp_payload_axis_tdata,
+    input  wire        s_udp_payload_axis_tvalid,
+    output wire        s_udp_payload_axis_tready,
+    input  wire        s_udp_payload_axis_tlast,
+    input  wire        s_udp_payload_axis_tuser,
+
+    // the same datagram with its length and checksum filled in
+    output wire        m_udp_hdr_valid,
+    input  wire        m_udp_hdr_ready,
+    output wire [47:0] m_eth_dest_mac,
+    output wire [47:0] m_eth_src_mac,
+    output wire [15:0] m_eth_type,
+    output wire [3:0]  m_ip_version,
+    output wire [3:0]  m_ip_ihl,
+    output wire [5:0]  m_ip_dscp,
+    output wire [1:0]  m_ip_ecn,
+    output wire [15:0] m_ip_length,
+    output wire [15:0] m_ip_identification,
+    output wire [2:0]  m_ip_flags,
+    output wire [12:0] m_ip_fragment_offset,
+    output wire [7:0]  m_ip_ttl,
+    output wire [7:0]  m_ip_protocol,
+    output wire [15:0] m_ip_header_checksum,
+    output wire [31:0] m_ip_source_ip,
+    output wire [31:0] m_ip_dest_ip,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum,
+    output wire [7:0]  m_udp_payload_axis_tdata,
+    output wire        m_udp_payload_axis_tvalid,
+    input  wire        m_udp_payload_axis_tready,
+    output wire        m_udp_payload_axis_tlast,
+    output wire        m_udp_payload_axis_tuser,
+
+    output wire        busy
+);
+
+localparam HEADER_FIFO_ADDR_WIDTH = $clog2(HEADER_FIFO_DEPTH);
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_SUM_HEADER_1 = 3'd1,
+    STATE_SUM_HEADER_2 = 3'd2,
+    STATE_SUM_HEADER_3 = 3'd3,
+    STATE_SUM_PAYLOAD = 3'd4,
+    STATE_FINISH_SUM = 3'd5;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg store_udp_hdr;
+reg shift_payload_in;
+reg [16:0] checksum_part;
+
+reg [15:0] frame_ptr_reg = 16'd0, frame_ptr_next;
+reg [31:0] checksum_reg = 32'd0, checksum_next;
+
+// the input header, kept while the payload is summed
+reg [47:0] eth_dest_mac_reg = 48'd0;
+reg [47:0] eth_src_mac_reg = 48'd0;
+reg [15:0] eth_type_reg = 16'd0;
+reg [3:0]  ip_version_reg = 4'd0;
+reg [3:0]  ip_ihl_reg = 4'd0;
+reg [5:0]  ip_dscp_reg = 6'd0;
+reg [1:0]  ip_ecn_reg = 2'd0;
+reg [15:0] ip_identification_reg = 16'd0;
+reg [2:0]  ip_flags_reg = 3'd0;
+reg [12:0] ip_fragment_offset_reg = 13'd0;
+reg [7:0]  ip_ttl_reg = 8'd0;
+reg [15:0] ip_header_checksum_reg = 16'd0;
+reg [31:0] ip_source_ip_reg = 32'd0;
+reg [31:0] ip_dest_ip_reg = 32'd0;
+reg [15:0] udp_source_port_reg = 16'd0;
+reg [15:0] udp_dest_port_reg = 16'd0;
+
+reg hdr_valid_reg = 1'b0, hdr_valid_next;
+
+reg s_udp_hdr_ready_reg = 1'b0, s_udp_hdr_ready_next;
+
+reg busy_reg = 1'b0;
+
+assign s_udp_hdr_ready = s_udp_hdr_ready_reg;
+assign busy = busy_reg;
+
+// Your code here: the payload FIFO (an axis_fifo of PAYLOAD_FIFO_DEPTH), which takes the payload
+// only while shift_payload_in is set, and s_udp_payload_axis_tready.
+
+// the header FIFO: one record per summed datagram, its length and checksum included
+localparam HDR_WIDTH = 48 + 48 + 16 + 4 + 4 + 6 + 2 + 16 + 3 + 13 + 8 + 16 + 32 + 32 + 16 + 16 + 16 + 16;
+
+reg [HEADER_FIFO_ADDR_WIDTH:0] header_fifo_wr_ptr_reg = {HEADER_FIFO_ADDR_WIDTH+1{1'b0}}, header_fifo_wr_ptr_next;
+reg [HEADER_FIFO_ADDR_WIDTH:0] header_fifo_rd_ptr_reg = {HEADER_FIFO_ADDR_WIDTH+1{1'b0}}, header_fifo_rd_ptr_next;
+reg [HDR_WIDTH-1:0] header_mem [(2**HEADER_FIFO_ADDR_WIDTH)-1:0];
+
+reg [47:0] m_eth_dest_mac_reg = 48'd0;
+reg [47:0] m_eth_src_mac_reg = 48'd0;
+reg [15:0] m_eth_type_reg = 16'd0;
+reg [3:0]  m_ip_version_reg = 4'd0;
+reg [3:0]  m_ip_ihl_reg = 4'd0;
+reg [5:0]  m_ip_dscp_reg = 6'd0;
+reg [1:0]  m_ip_ecn_reg = 2'd0;
+reg [15:0] m_ip_identification_reg = 16'd0;
+reg [2:0]  m_ip_flags_reg = 3'd0;
+reg [12:0] m_ip_fragment_offset_reg = 13'd0;
+reg [7:0]  m_ip_ttl_reg = 8'd0;
+reg [15:0] m_ip_header_checksum_reg = 16'd0;
+reg [31:0] m_ip_source_ip_reg = 32'd0;
+reg [31:0] m_ip_dest_ip_reg = 32'd0;
+reg [15:0] m_udp_source_port_reg = 16'd0;
+reg [15:0] m_udp_dest_port_reg = 16'd0;
+reg [15:0] m_udp_length_reg = 16'd0;
+reg [15:0] m_udp_checksum_reg = 16'd0;
+
+reg m_udp_hdr_valid_reg = 1'b0, m_udp_hdr_valid_next;
+
+// full when the pointers differ in the top bit only, empty when they are equal
+wire header_fifo_full = (header_fifo_wr_ptr_reg[HEADER_FIFO_ADDR_WIDTH] != header_fifo_rd_ptr_reg[HEADER_FIFO_ADDR_WIDTH]) &&
+                        (header_fifo_wr_ptr_reg[HEADER_FIFO_ADDR_WIDTH-1:0] == header_fifo_rd_ptr_reg[HEADER_FIFO_ADDR_WIDTH-1:0]);
+wire header_fifo_empty = header_fifo_wr_ptr_reg == header_fifo_rd_ptr_reg;
+wire header_fifo_ready = !header_fifo_full;
+
+reg header_fifo_write;
+reg header_fifo_read;
+
+assign m_udp_hdr_valid = m_udp_hdr_valid_reg;
+assign m_eth_dest_mac = m_eth_dest_mac_reg;
+assign m_eth_src_mac = m_eth_src_mac_reg;
+assign m_eth_type = m_eth_type_reg;
+assign m_ip_version = m_ip_version_reg;
+assign m_ip_ihl = m_ip_ihl_reg;
+assign m_ip_dscp = m_ip_dscp_reg;
+assign m_ip_ecn = m_ip_ecn_reg;
+assign m_ip_length = m_udp_length_reg + 16'd20;
+assign m_ip_identification = m_ip_identification_reg;
+assign m_ip_flags = m_ip_flags_reg;
+assign m_ip_fragment_offset = m_ip_fragment_offset_reg;
+assign m_ip_ttl = m_ip_ttl_reg;
+assign m_ip_protocol = 8'h11;
+assign m_ip_header_checksum = m_ip_header_checksum_reg;
+assign m_ip_source_ip = m_ip_source_ip_reg;
+assign m_ip_dest_ip = m_ip_dest_ip_reg;
+assign m_udp_source_port = m_udp_source_port_reg;
+assign m_udp_dest_port = m_udp_dest_port_reg;
+assign m_udp_length = m_udp_length_reg;
+assign m_udp_checksum = m_udp_checksum_reg;
+
+// Your code here: write a record (header_fifo_write, header_fifo_wr_ptr_next) when a sum is finished.
+always @* begin
+    header_fifo_write = 1'b0;
+    header_fifo_wr_ptr_next = header_fifo_wr_ptr_reg;
+end
+
+always @(posedge clk) begin
+    header_fifo_wr_ptr_reg <= header_fifo_wr_ptr_next;
+    if (header_fifo_write) begin
+        header_mem[header_fifo_wr_ptr_reg[HEADER_FIFO_ADDR_WIDTH-1:0]] <= {
+            eth_dest_mac_reg, eth_src_mac_reg, eth_type_reg, ip_version_reg, ip_ihl_reg, ip_dscp_reg, ip_ecn_reg,
+            ip_identification_reg, ip_flags_reg, ip_fragment_offset_reg, ip_ttl_reg, ip_header_checksum_reg,
+            ip_source_ip_reg, ip_dest_ip_reg, udp_source_port_reg, udp_dest_port_reg, frame_ptr_reg,
+            checksum_reg[15:0]};
+    end
+    if (rst) begin
+        header_fifo_wr_ptr_reg <= {HEADER_FIFO_ADDR_WIDTH+1{1'b0}};
+    end
+end
+
+// Your code here: read a record (header_fifo_read, header_fifo_rd_ptr_next, m_udp_hdr_valid_next)
+// when the output registers are free or being taken.
+always @* begin
+    header_fifo_read = 1'b0;
+    header_fifo_rd_ptr_next = header_fifo_rd_ptr_reg;
+    m_udp_hdr_valid_next = m_udp_hdr_valid_reg;
+end
+
+always @(posedge clk) begin
+    header_fifo_rd_ptr_reg <= header_fifo_rd_ptr_next;
+    m_udp_hdr_valid_reg <= m_udp_hdr_valid_next;
+    if (header_fifo_read) begin
+        {m_eth_dest_mac_reg, m_eth_src_mac_reg, m_eth_type_reg, m_ip_version_reg, m_ip_ihl_reg, m_ip_dscp_reg,
+         m_ip_ecn_reg, m_ip_identification_reg, m_ip_flags_reg, m_ip_fragment_offset_reg, m_ip_ttl_reg,
+         m_ip_header_checksum_reg, m_ip_source_ip_reg, m_ip_dest_ip_reg, m_udp_source_port_reg,
+         m_udp_dest_port_reg, m_udp_length_reg, m_udp_checksum_reg} <=
+            header_mem[header_fifo_rd_ptr_reg[HEADER_FIFO_ADDR_WIDTH-1:0]];
+    end
+    if (rst) begin
+        header_fifo_rd_ptr_reg <= {HEADER_FIFO_ADDR_WIDTH+1{1'b0}};
+        m_udp_hdr_valid_reg <= 1'b0;
+    end
+end
+
+// the sum: pseudo header, UDP header and payload, in a 32-bit accumulator folded at the end
+always @* begin
+    state_next = STATE_IDLE;
+
+    s_udp_hdr_ready_next = 1'b0;
+
+    store_udp_hdr = 1'b0;
+    shift_payload_in = 1'b0;
+    checksum_part = 17'd0;
+
+    frame_ptr_next = frame_ptr_reg;
+    checksum_next = checksum_reg;
+
+    hdr_valid_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            // a new datagram, when there is room for its record; not while the last record is
+            // being written, because header_fifo_full does not count it yet
+            s_udp_hdr_ready_next = 1'b0;    // Your code here: when may a new header be taken?
+            if (s_udp_hdr_ready && s_udp_hdr_valid) begin
+                store_udp_hdr = 1'b1;
+                frame_ptr_next = 16'd0;
+                // the protocol (0011) and the 8 header bytes, counted once in each length field
+                checksum_next = 32'h0011 + 32'h0010;
+                s_udp_hdr_ready_next = 1'b0;
+                state_next = STATE_SUM_HEADER_1;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_SUM_HEADER_1: begin
+            checksum_next = checksum_reg + ip_source_ip_reg[31:16] + ip_source_ip_reg[15:0];
+            state_next = STATE_SUM_HEADER_2;
+        end
+        STATE_SUM_HEADER_2: begin
+            checksum_next = checksum_reg + ip_dest_ip_reg[31:16] + ip_dest_ip_reg[15:0];
+            state_next = STATE_SUM_HEADER_3;
+        end
+        STATE_SUM_HEADER_3: begin
+            checksum_next = checksum_reg + udp_source_port_reg + udp_dest_port_reg;
+            frame_ptr_next = 16'd8;
+            state_next = STATE_SUM_PAYLOAD;
+        end
+        STATE_SUM_PAYLOAD: begin
+            // every byte in its half, plus 2: one for each of the two length fields
+            shift_payload_in = 1'b1;
+            if (s_udp_payload_axis_tready && s_udp_payload_axis_tvalid) begin
+                if (frame_ptr_reg[0]) begin
+                    checksum_next = checksum_reg + {8'h00, s_udp_payload_axis_tdata} + 2;
+                end else begin
+                    checksum_next = checksum_reg + {s_udp_payload_axis_tdata, 8'h00} + 2;
+                end
+                frame_ptr_next = frame_ptr_reg + 16'd1;
+                if (s_udp_payload_axis_tlast) begin
+                    state_next = STATE_FINISH_SUM;
+                end else begin
+                    state_next = STATE_SUM_PAYLOAD;
+                end
+            end else begin
+                state_next = STATE_SUM_PAYLOAD;
+            end
+        end
+        STATE_FINISH_SUM: begin
+            // fold the upper half in, then its carry, and complement
+            checksum_part = checksum_reg[15:0] + checksum_reg[31:16];
+            checksum_next = ~(checksum_part[15:0] + checksum_part[16]);
+            hdr_valid_next = 1'b1;
+            state_next = STATE_IDLE;
+        end
+        default: ;
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    s_udp_hdr_ready_reg <= s_udp_hdr_ready_next;
+    hdr_valid_reg <= hdr_valid_next;
+    busy_reg <= state_next != STATE_IDLE;
+
+    frame_ptr_reg <= frame_ptr_next;
+    checksum_reg <= checksum_next;
+
+    if (store_udp_hdr) begin
+        eth_dest_mac_reg <= s_eth_dest_mac;
+        eth_src_mac_reg <= s_eth_src_mac;
+        eth_type_reg <= s_eth_type;
+        ip_version_reg <= s_ip_version;
+        ip_ihl_reg <= s_ip_ihl;
+        ip_dscp_reg <= s_ip_dscp;
+        ip_ecn_reg <= s_ip_ecn;
+        ip_identification_reg <= s_ip_identification;
+        ip_flags_reg <= s_ip_flags;
+        ip_fragment_offset_reg <= s_ip_fragment_offset;
+        ip_ttl_reg <= s_ip_ttl;
+        ip_header_checksum_reg <= s_ip_header_checksum;
+        ip_source_ip_reg <= s_ip_source_ip;
+        ip_dest_ip_reg <= s_ip_dest_ip;
+        udp_source_port_reg <= s_udp_source_port;
+        udp_dest_port_reg <= s_udp_dest_port;
+    end
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        s_udp_hdr_ready_reg <= 1'b0;
+        hdr_valid_reg <= 1'b0;
+        busy_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The UDP checksum of a datagram covers its payload, but goes out in its header, before the
+// payload. So the payload waits in a FIFO while it is summed, and the header, with the finished
+// checksum and length, goes into a small FIFO of its own; only then can the datagram leave.
+module udp_checksum_gen #(
+    parameter PAYLOAD_FIFO_DEPTH = 2048,
+    parameter HEADER_FIFO_DEPTH = 8
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    // a UDP datagram without its length and checksum
+    input  wire        s_udp_hdr_valid,
+    output wire        s_udp_hdr_ready,
+    input  wire [47:0] s_eth_dest_mac,
+    input  wire [47:0] s_eth_src_mac,
+    input  wire [15:0] s_eth_type,
+    input  wire [3:0]  s_ip_version,
+    input  wire [3:0]  s_ip_ihl,
+    input  wire [5:0]  s_ip_dscp,
+    input  wire [1:0]  s_ip_ecn,
+    input  wire [15:0] s_ip_identification,
+    input  wire [2:0]  s_ip_flags,
+    input  wire [12:0] s_ip_fragment_offset,
+    input  wire [7:0]  s_ip_ttl,
+    input  wire [15:0] s_ip_header_checksum,
+    input  wire [31:0] s_ip_source_ip,
+    input  wire [31:0] s_ip_dest_ip,
+    input  wire [15:0] s_udp_source_port,
+    input  wire [15:0] s_udp_dest_port,
+    input  wire [7:0]  s_udp_payload_axis_tdata,
+    input  wire        s_udp_payload_axis_tvalid,
+    output wire        s_udp_payload_axis_tready,
+    input  wire        s_udp_payload_axis_tlast,
+    input  wire        s_udp_payload_axis_tuser,
+
+    // the same datagram with its length and checksum filled in
+    output wire        m_udp_hdr_valid,
+    input  wire        m_udp_hdr_ready,
+    output wire [47:0] m_eth_dest_mac,
+    output wire [47:0] m_eth_src_mac,
+    output wire [15:0] m_eth_type,
+    output wire [3:0]  m_ip_version,
+    output wire [3:0]  m_ip_ihl,
+    output wire [5:0]  m_ip_dscp,
+    output wire [1:0]  m_ip_ecn,
+    output wire [15:0] m_ip_length,
+    output wire [15:0] m_ip_identification,
+    output wire [2:0]  m_ip_flags,
+    output wire [12:0] m_ip_fragment_offset,
+    output wire [7:0]  m_ip_ttl,
+    output wire [7:0]  m_ip_protocol,
+    output wire [15:0] m_ip_header_checksum,
+    output wire [31:0] m_ip_source_ip,
+    output wire [31:0] m_ip_dest_ip,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum,
+    output wire [7:0]  m_udp_payload_axis_tdata,
+    output wire        m_udp_payload_axis_tvalid,
+    input  wire        m_udp_payload_axis_tready,
+    output wire        m_udp_payload_axis_tlast,
+    output wire        m_udp_payload_axis_tuser,
+
+    output wire        busy
+);
+
+localparam HEADER_FIFO_ADDR_WIDTH = $clog2(HEADER_FIFO_DEPTH);
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_SUM_HEADER_1 = 3'd1,
+    STATE_SUM_HEADER_2 = 3'd2,
+    STATE_SUM_HEADER_3 = 3'd3,
+    STATE_SUM_PAYLOAD = 3'd4,
+    STATE_FINISH_SUM = 3'd5;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg store_udp_hdr;
+reg shift_payload_in;
+reg [16:0] checksum_part;
+
+reg [15:0] frame_ptr_reg = 16'd0, frame_ptr_next;
+reg [31:0] checksum_reg = 32'd0, checksum_next;
+
+// the input header, kept while the payload is summed
+reg [47:0] eth_dest_mac_reg = 48'd0;
+reg [47:0] eth_src_mac_reg = 48'd0;
+reg [15:0] eth_type_reg = 16'd0;
+reg [3:0]  ip_version_reg = 4'd0;
+reg [3:0]  ip_ihl_reg = 4'd0;
+reg [5:0]  ip_dscp_reg = 6'd0;
+reg [1:0]  ip_ecn_reg = 2'd0;
+reg [15:0] ip_identification_reg = 16'd0;
+reg [2:0]  ip_flags_reg = 3'd0;
+reg [12:0] ip_fragment_offset_reg = 13'd0;
+reg [7:0]  ip_ttl_reg = 8'd0;
+reg [15:0] ip_header_checksum_reg = 16'd0;
+reg [31:0] ip_source_ip_reg = 32'd0;
+reg [31:0] ip_dest_ip_reg = 32'd0;
+reg [15:0] udp_source_port_reg = 16'd0;
+reg [15:0] udp_dest_port_reg = 16'd0;
+
+reg hdr_valid_reg = 1'b0, hdr_valid_next;
+
+reg s_udp_hdr_ready_reg = 1'b0, s_udp_hdr_ready_next;
+
+reg busy_reg = 1'b0;
+
+assign s_udp_hdr_ready = s_udp_hdr_ready_reg;
+assign busy = busy_reg;
+
+// the payload FIFO: it takes the payload only while it is summed
+wire s_udp_payload_fifo_tready;
+
+axis_fifo #(
+    .DEPTH(PAYLOAD_FIFO_DEPTH)
+) payload_fifo (
+    .clk(clk),
+    .rst(rst),
+    .s_axis_tdata(s_udp_payload_axis_tdata),
+    .s_axis_tvalid(s_udp_payload_axis_tvalid && shift_payload_in),
+    .s_axis_tready(s_udp_payload_fifo_tready),
+    .s_axis_tlast(s_udp_payload_axis_tlast),
+    .s_axis_tuser(s_udp_payload_axis_tuser),
+    .m_axis_tdata(m_udp_payload_axis_tdata),
+    .m_axis_tvalid(m_udp_payload_axis_tvalid),
+    .m_axis_tready(m_udp_payload_axis_tready),
+    .m_axis_tlast(m_udp_payload_axis_tlast),
+    .m_axis_tuser(m_udp_payload_axis_tuser)
+);
+
+assign s_udp_payload_axis_tready = s_udp_payload_fifo_tready && shift_payload_in;
+
+// the header FIFO: one record per summed datagram, its length and checksum included
+localparam HDR_WIDTH = 48 + 48 + 16 + 4 + 4 + 6 + 2 + 16 + 3 + 13 + 8 + 16 + 32 + 32 + 16 + 16 + 16 + 16;
+
+reg [HEADER_FIFO_ADDR_WIDTH:0] header_fifo_wr_ptr_reg = {HEADER_FIFO_ADDR_WIDTH+1{1'b0}}, header_fifo_wr_ptr_next;
+reg [HEADER_FIFO_ADDR_WIDTH:0] header_fifo_rd_ptr_reg = {HEADER_FIFO_ADDR_WIDTH+1{1'b0}}, header_fifo_rd_ptr_next;
+reg [HDR_WIDTH-1:0] header_mem [(2**HEADER_FIFO_ADDR_WIDTH)-1:0];
+
+reg [47:0] m_eth_dest_mac_reg = 48'd0;
+reg [47:0] m_eth_src_mac_reg = 48'd0;
+reg [15:0] m_eth_type_reg = 16'd0;
+reg [3:0]  m_ip_version_reg = 4'd0;
+reg [3:0]  m_ip_ihl_reg = 4'd0;
+reg [5:0]  m_ip_dscp_reg = 6'd0;
+reg [1:0]  m_ip_ecn_reg = 2'd0;
+reg [15:0] m_ip_identification_reg = 16'd0;
+reg [2:0]  m_ip_flags_reg = 3'd0;
+reg [12:0] m_ip_fragment_offset_reg = 13'd0;
+reg [7:0]  m_ip_ttl_reg = 8'd0;
+reg [15:0] m_ip_header_checksum_reg = 16'd0;
+reg [31:0] m_ip_source_ip_reg = 32'd0;
+reg [31:0] m_ip_dest_ip_reg = 32'd0;
+reg [15:0] m_udp_source_port_reg = 16'd0;
+reg [15:0] m_udp_dest_port_reg = 16'd0;
+reg [15:0] m_udp_length_reg = 16'd0;
+reg [15:0] m_udp_checksum_reg = 16'd0;
+
+reg m_udp_hdr_valid_reg = 1'b0, m_udp_hdr_valid_next;
+
+// full when the pointers differ in the top bit only, empty when they are equal
+wire header_fifo_full = (header_fifo_wr_ptr_reg[HEADER_FIFO_ADDR_WIDTH] != header_fifo_rd_ptr_reg[HEADER_FIFO_ADDR_WIDTH]) &&
+                        (header_fifo_wr_ptr_reg[HEADER_FIFO_ADDR_WIDTH-1:0] == header_fifo_rd_ptr_reg[HEADER_FIFO_ADDR_WIDTH-1:0]);
+wire header_fifo_empty = header_fifo_wr_ptr_reg == header_fifo_rd_ptr_reg;
+wire header_fifo_ready = !header_fifo_full;
+
+reg header_fifo_write;
+reg header_fifo_read;
+
+assign m_udp_hdr_valid = m_udp_hdr_valid_reg;
+assign m_eth_dest_mac = m_eth_dest_mac_reg;
+assign m_eth_src_mac = m_eth_src_mac_reg;
+assign m_eth_type = m_eth_type_reg;
+assign m_ip_version = m_ip_version_reg;
+assign m_ip_ihl = m_ip_ihl_reg;
+assign m_ip_dscp = m_ip_dscp_reg;
+assign m_ip_ecn = m_ip_ecn_reg;
+assign m_ip_length = m_udp_length_reg + 16'd20;
+assign m_ip_identification = m_ip_identification_reg;
+assign m_ip_flags = m_ip_flags_reg;
+assign m_ip_fragment_offset = m_ip_fragment_offset_reg;
+assign m_ip_ttl = m_ip_ttl_reg;
+assign m_ip_protocol = 8'h11;
+assign m_ip_header_checksum = m_ip_header_checksum_reg;
+assign m_ip_source_ip = m_ip_source_ip_reg;
+assign m_ip_dest_ip = m_ip_dest_ip_reg;
+assign m_udp_source_port = m_udp_source_port_reg;
+assign m_udp_dest_port = m_udp_dest_port_reg;
+assign m_udp_length = m_udp_length_reg;
+assign m_udp_checksum = m_udp_checksum_reg;
+
+// write a record when a sum is finished
+always @* begin
+    header_fifo_write = 1'b0;
+    header_fifo_wr_ptr_next = header_fifo_wr_ptr_reg;
+    if (hdr_valid_reg && !header_fifo_full) begin
+        header_fifo_write = 1'b1;
+        header_fifo_wr_ptr_next = header_fifo_wr_ptr_reg + 1;
+    end
+end
+
+always @(posedge clk) begin
+    header_fifo_wr_ptr_reg <= header_fifo_wr_ptr_next;
+    if (header_fifo_write) begin
+        header_mem[header_fifo_wr_ptr_reg[HEADER_FIFO_ADDR_WIDTH-1:0]] <= {
+            eth_dest_mac_reg, eth_src_mac_reg, eth_type_reg, ip_version_reg, ip_ihl_reg, ip_dscp_reg, ip_ecn_reg,
+            ip_identification_reg, ip_flags_reg, ip_fragment_offset_reg, ip_ttl_reg, ip_header_checksum_reg,
+            ip_source_ip_reg, ip_dest_ip_reg, udp_source_port_reg, udp_dest_port_reg, frame_ptr_reg,
+            checksum_reg[15:0]};
+    end
+    if (rst) begin
+        header_fifo_wr_ptr_reg <= {HEADER_FIFO_ADDR_WIDTH+1{1'b0}};
+    end
+end
+
+// read a record into the output registers when they are free or being taken
+always @* begin
+    header_fifo_read = 1'b0;
+    header_fifo_rd_ptr_next = header_fifo_rd_ptr_reg;
+    m_udp_hdr_valid_next = m_udp_hdr_valid_reg;
+    if (m_udp_hdr_ready || !m_udp_hdr_valid) begin
+        if (!header_fifo_empty) begin
+            header_fifo_read = 1'b1;
+            m_udp_hdr_valid_next = 1'b1;
+            header_fifo_rd_ptr_next = header_fifo_rd_ptr_reg + 1;
+        end else begin
+            m_udp_hdr_valid_next = 1'b0;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    header_fifo_rd_ptr_reg <= header_fifo_rd_ptr_next;
+    m_udp_hdr_valid_reg <= m_udp_hdr_valid_next;
+    if (header_fifo_read) begin
+        {m_eth_dest_mac_reg, m_eth_src_mac_reg, m_eth_type_reg, m_ip_version_reg, m_ip_ihl_reg, m_ip_dscp_reg,
+         m_ip_ecn_reg, m_ip_identification_reg, m_ip_flags_reg, m_ip_fragment_offset_reg, m_ip_ttl_reg,
+         m_ip_header_checksum_reg, m_ip_source_ip_reg, m_ip_dest_ip_reg, m_udp_source_port_reg,
+         m_udp_dest_port_reg, m_udp_length_reg, m_udp_checksum_reg} <=
+            header_mem[header_fifo_rd_ptr_reg[HEADER_FIFO_ADDR_WIDTH-1:0]];
+    end
+    if (rst) begin
+        header_fifo_rd_ptr_reg <= {HEADER_FIFO_ADDR_WIDTH+1{1'b0}};
+        m_udp_hdr_valid_reg <= 1'b0;
+    end
+end
+
+// the sum: pseudo header, UDP header and payload, in a 32-bit accumulator folded at the end
+always @* begin
+    state_next = STATE_IDLE;
+
+    s_udp_hdr_ready_next = 1'b0;
+
+    store_udp_hdr = 1'b0;
+    shift_payload_in = 1'b0;
+    checksum_part = 17'd0;
+
+    frame_ptr_next = frame_ptr_reg;
+    checksum_next = checksum_reg;
+
+    hdr_valid_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            // a new datagram, when there is room for its record; not while the last record is
+            // being written, because header_fifo_full does not count it yet
+            s_udp_hdr_ready_next = header_fifo_ready && !hdr_valid_reg;
+            if (s_udp_hdr_ready && s_udp_hdr_valid) begin
+                store_udp_hdr = 1'b1;
+                frame_ptr_next = 16'd0;
+                // the protocol (0011) and the 8 header bytes, counted once in each length field
+                checksum_next = 32'h0011 + 32'h0010;
+                s_udp_hdr_ready_next = 1'b0;
+                state_next = STATE_SUM_HEADER_1;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_SUM_HEADER_1: begin
+            checksum_next = checksum_reg + ip_source_ip_reg[31:16] + ip_source_ip_reg[15:0];
+            state_next = STATE_SUM_HEADER_2;
+        end
+        STATE_SUM_HEADER_2: begin
+            checksum_next = checksum_reg + ip_dest_ip_reg[31:16] + ip_dest_ip_reg[15:0];
+            state_next = STATE_SUM_HEADER_3;
+        end
+        STATE_SUM_HEADER_3: begin
+            checksum_next = checksum_reg + udp_source_port_reg + udp_dest_port_reg;
+            frame_ptr_next = 16'd8;
+            state_next = STATE_SUM_PAYLOAD;
+        end
+        STATE_SUM_PAYLOAD: begin
+            // every byte in its half, plus 2: one for each of the two length fields
+            shift_payload_in = 1'b1;
+            if (s_udp_payload_axis_tready && s_udp_payload_axis_tvalid) begin
+                if (frame_ptr_reg[0]) begin
+                    checksum_next = checksum_reg + {8'h00, s_udp_payload_axis_tdata} + 2;
+                end else begin
+                    checksum_next = checksum_reg + {s_udp_payload_axis_tdata, 8'h00} + 2;
+                end
+                frame_ptr_next = frame_ptr_reg + 16'd1;
+                if (s_udp_payload_axis_tlast) begin
+                    state_next = STATE_FINISH_SUM;
+                end else begin
+                    state_next = STATE_SUM_PAYLOAD;
+                end
+            end else begin
+                state_next = STATE_SUM_PAYLOAD;
+            end
+        end
+        STATE_FINISH_SUM: begin
+            // fold the upper half in, then its carry, and complement
+            checksum_part = checksum_reg[15:0] + checksum_reg[31:16];
+            checksum_next = ~(checksum_part[15:0] + checksum_part[16]);
+            hdr_valid_next = 1'b1;
+            state_next = STATE_IDLE;
+        end
+        default: ;
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    s_udp_hdr_ready_reg <= s_udp_hdr_ready_next;
+    hdr_valid_reg <= hdr_valid_next;
+    busy_reg <= state_next != STATE_IDLE;
+
+    frame_ptr_reg <= frame_ptr_next;
+    checksum_reg <= checksum_next;
+
+    if (store_udp_hdr) begin
+        eth_dest_mac_reg <= s_eth_dest_mac;
+        eth_src_mac_reg <= s_eth_src_mac;
+        eth_type_reg <= s_eth_type;
+        ip_version_reg <= s_ip_version;
+        ip_ihl_reg <= s_ip_ihl;
+        ip_dscp_reg <= s_ip_dscp;
+        ip_ecn_reg <= s_ip_ecn;
+        ip_identification_reg <= s_ip_identification;
+        ip_flags_reg <= s_ip_flags;
+        ip_fragment_offset_reg <= s_ip_fragment_offset;
+        ip_ttl_reg <= s_ip_ttl;
+        ip_header_checksum_reg <= s_ip_header_checksum;
+        ip_source_ip_reg <= s_ip_source_ip;
+        ip_dest_ip_reg <= s_ip_dest_ip;
+        udp_source_port_reg <= s_udp_source_port;
+        udp_dest_port_reg <= s_udp_dest_port;
+    end
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        s_udp_hdr_ready_reg <= 1'b0;
+        hdr_valid_reg <= 1'b0;
+        busy_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+reg         s_udp_hdr_valid = 1'b0;
+wire        s_udp_hdr_ready;
+reg  [31:0] s_ip_source_ip = 32'hC0A80180;
+reg  [31:0] s_ip_dest_ip = 32'hC0A80164;
+reg  [15:0] s_udp_source_port = 16'd1234;
+reg  [7:0]  s_udp_payload_axis_tdata = 8'd0;
+reg         s_udp_payload_axis_tvalid = 1'b0;
+wire        s_udp_payload_axis_tready;
+reg         s_udp_payload_axis_tlast = 1'b0;
+wire        m_udp_hdr_valid;
+reg         m_udp_hdr_ready = 1'b1;
+wire [15:0] m_ip_length, m_udp_source_port, m_udp_length, m_udp_checksum;
+wire [7:0]  m_udp_payload_axis_tdata;
+wire        m_udp_payload_axis_tvalid, m_udp_payload_axis_tlast, m_udp_payload_axis_tuser;
+
+udp_checksum_gen #(.PAYLOAD_FIFO_DEPTH(64), .HEADER_FIFO_DEPTH(2)) dut (
+    .clk(clk), .rst(rst),
+    .s_udp_hdr_valid(s_udp_hdr_valid), .s_udp_hdr_ready(s_udp_hdr_ready),
+    .s_eth_dest_mac(48'h020000000001), .s_eth_src_mac(48'h020000000000), .s_eth_type(16'h0800),
+    .s_ip_version(4'd4), .s_ip_ihl(4'd5), .s_ip_dscp(6'd0), .s_ip_ecn(2'd0), .s_ip_identification(16'd0),
+    .s_ip_flags(3'b010), .s_ip_fragment_offset(13'd0), .s_ip_ttl(8'd64), .s_ip_header_checksum(16'd0),
+    .s_ip_source_ip(s_ip_source_ip), .s_ip_dest_ip(s_ip_dest_ip),
+    .s_udp_source_port(s_udp_source_port), .s_udp_dest_port(16'd1234),
+    .s_udp_payload_axis_tdata(s_udp_payload_axis_tdata), .s_udp_payload_axis_tvalid(s_udp_payload_axis_tvalid),
+    .s_udp_payload_axis_tready(s_udp_payload_axis_tready), .s_udp_payload_axis_tlast(s_udp_payload_axis_tlast),
+    .s_udp_payload_axis_tuser(1'b0),
+    .m_udp_hdr_valid(m_udp_hdr_valid), .m_udp_hdr_ready(m_udp_hdr_ready),
+    .m_eth_dest_mac(), .m_eth_src_mac(), .m_eth_type(), .m_ip_version(), .m_ip_ihl(), .m_ip_dscp(), .m_ip_ecn(),
+    .m_ip_length(m_ip_length), .m_ip_identification(), .m_ip_flags(), .m_ip_fragment_offset(), .m_ip_ttl(),
+    .m_ip_protocol(), .m_ip_header_checksum(), .m_ip_source_ip(), .m_ip_dest_ip(),
+    .m_udp_source_port(m_udp_source_port), .m_udp_dest_port(), .m_udp_length(m_udp_length),
+    .m_udp_checksum(m_udp_checksum),
+    .m_udp_payload_axis_tdata(m_udp_payload_axis_tdata), .m_udp_payload_axis_tvalid(m_udp_payload_axis_tvalid),
+    .m_udp_payload_axis_tready(1'b1), .m_udp_payload_axis_tlast(m_udp_payload_axis_tlast),
+    .m_udp_payload_axis_tuser(m_udp_payload_axis_tuser),
+    .busy()
+);
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer k, n;
+integer taken_last = 0;       // payloads whose last byte the module has taken
+reg [7:0]  pay [0:63];
+reg [95:0] text;
+
+// every header taken, with the number of whole payloads taken in by then; every byte out
+integer    n_hdr = 0, n_out = 0;
+reg [15:0] got_port [0:7];
+reg [15:0] got_len [0:7];
+reg [15:0] got_sum [0:7];
+reg [15:0] got_iplen = 16'd0;
+integer    in_by_then [0:7];
+reg [7:0]  out [0:255];
+
+always @(posedge clk) begin
+    if (s_udp_payload_axis_tvalid && s_udp_payload_axis_tready && s_udp_payload_axis_tlast)
+        taken_last = taken_last + 1;
+    if (m_udp_hdr_valid && m_udp_hdr_ready) begin
+        got_port[n_hdr] = m_udp_source_port;
+        got_len[n_hdr] = m_udp_length;
+        got_sum[n_hdr] = m_udp_checksum;
+        got_iplen = m_ip_length;
+        in_by_then[n_hdr] = taken_last;
+        n_hdr = n_hdr + 1;
+    end
+    if (m_udp_payload_axis_tvalid) begin
+        out[n_out] = m_udp_payload_axis_tdata;
+        n_out = n_out + 1;
+    end
+end
+
+// the header fields are set before; the payload is pay[0..n-1]
+task send;
+    begin
+        @(negedge clk);
+        s_udp_hdr_valid = 1'b1;
+        @(posedge clk);
+        while (!s_udp_hdr_ready) @(posedge clk);
+        @(negedge clk);
+        s_udp_hdr_valid = 1'b0;
+        for (k = 0; k < n; k = k + 1) begin
+            s_udp_payload_axis_tvalid = 1'b1;
+            s_udp_payload_axis_tdata = pay[k];
+            s_udp_payload_axis_tlast = (k == n - 1);
+            @(posedge clk);
+            while (!s_udp_payload_axis_tready) @(posedge clk);
+            @(negedge clk);
+        end
+        s_udp_payload_axis_tvalid = 1'b0;
+        s_udp_payload_axis_tlast = 1'b0;
+    end
+endtask
+
+task fail_if;
+    input bad;
+    input [8*60-1:0] what;
+    begin
+        if (bad) begin
+            errors = errors + 1;
+            $display("t=%0d ns: %0s", $time, what);
+        end
+    end
+endtask
+
+initial begin
+    #100000;
+    $display("TEST FAILED: timed out");
+    $finish;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (4) @(posedge clk);
+    @(negedge clk) rst = 1'b0;
+
+    // 1. the reply to the running datagram: the header comes out after its payload went in,
+    //    with length 11, checksum 9099 and an IPv4 length of 31; then hey
+    pay[0] = 8'h68; pay[1] = 8'h65; pay[2] = 8'h79;
+    n = 3;
+    send;
+    repeat (20) @(posedge clk);
+    fail_if(n_hdr != 1 || got_len[0] !== 16'd11 || got_sum[0] !== 16'h9099, "length 11, checksum 9099");
+    fail_if(got_iplen !== 16'd31, "IPv4 length 31");
+    fail_if(in_by_then[0] != 1, "the header only after its payload went in");
+    fail_if(n_out != 3 || out[0] !== 8'h68 || out[2] !== 8'h79, "then hey");
+
+    // 2. the headers are held off while four datagrams are summed: the output registers hold
+    //    one record and the FIFO two, so the fourth waits; then all four come out in order
+    m_udp_hdr_ready = 1'b0;
+    fork
+        begin
+            send;
+            text = 96'h68656C6C6F2C20776F726C64;
+            for (k = 0; k < 12; k = k + 1) pay[k] = text[95 - 8 * k -: 8];
+            n = 12;
+            s_udp_source_port = 16'd5678;
+            s_ip_source_ip = 32'hC0A80164; s_ip_dest_ip = 32'hC0A80180;
+            send;
+            pay[0] = 8'h72; pay[1] = 8'h02;
+            n = 2;
+            s_udp_source_port = 16'd1234;
+            send;
+            pay[0] = 8'h68; pay[1] = 8'h65; pay[2] = 8'h79;
+            n = 3;
+            send;
+        end
+        begin
+            repeat (200) @(negedge clk);
+            m_udp_hdr_ready = 1'b1;
+        end
+    join
+    repeat (20) @(posedge clk);
+    fail_if(n_hdr != 5, "four more headers");
+    fail_if(got_port[1] !== 16'd1234 || got_sum[1] !== 16'h9099, "the first held header: hey, 9099");
+    fail_if(got_port[2] !== 16'd5678 || got_sum[2] !== 16'h2045 || got_len[2] !== 16'd20, "then hello, world, 2045");
+    fail_if(got_port[3] !== 16'd1234 || got_sum[3] !== 16'hFFFE || got_len[3] !== 16'd10, "then 72 02, FFFE");
+    fail_if(got_port[4] !== 16'd1234 || got_sum[4] !== 16'h9099 || got_len[4] !== 16'd11, "then hey again, 9099");
+    fail_if(n_out != 3 + 3 + 12 + 2 + 3, "every payload byte out once");
+
+    if (errors == 0) $display("TEST PASSED");
+    else $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+A FIFO instance and two small blocks around the sum. The order is the whole point: a record is written only when its payload is in, and read only when the output registers are free.
+
+- **The reply** catches the ungated FIFO (the first payload byte is written once for every cycle it waits during the header sum, so `h` comes out four times) and the payload length recorded (3 instead of 11).
+- **The four held datagrams** catch the read that overwrites the output registers (the first records are lost before anyone takes them) and the header taken while the last record is being written: the fourth datagram is accepted on a full flag that does not yet count the third record, its sum finds the FIFO full, and its record is dropped: three headers instead of four, with all the payload bytes out.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+reg         s_udp_hdr_valid = 1'b0;
+wire        s_udp_hdr_ready;
+reg  [47:0] s_eth_dest_mac = 48'd0;
+reg  [7:0]  s_ip_ttl = 8'd0;
+reg  [15:0] s_ip_identification = 16'd0;
+reg  [31:0] s_ip_source_ip = 32'd0, s_ip_dest_ip = 32'd0;
+reg  [15:0] s_udp_source_port = 16'd0, s_udp_dest_port = 16'd0;
+reg  [7:0]  s_udp_payload_axis_tdata = 8'd0;
+reg         s_udp_payload_axis_tvalid = 1'b0;
+wire        s_udp_payload_axis_tready;
+reg         s_udp_payload_axis_tlast = 1'b0, s_udp_payload_axis_tuser = 1'b0;
+wire        m_udp_hdr_valid;
+reg         m_udp_hdr_ready = 1'b1;
+wire [47:0] m_eth_dest_mac;
+wire [15:0] m_ip_length, m_ip_identification, m_udp_source_port, m_udp_dest_port, m_udp_length, m_udp_checksum;
+wire [7:0]  m_ip_ttl, m_ip_protocol;
+wire [31:0] m_ip_source_ip, m_ip_dest_ip;
+wire [7:0]  m_udp_payload_axis_tdata;
+wire        m_udp_payload_axis_tvalid;
+reg         m_udp_payload_axis_tready = 1'b1;
+wire        m_udp_payload_axis_tlast, m_udp_payload_axis_tuser;
+
+udp_checksum_gen #(.PAYLOAD_FIFO_DEPTH(128), .HEADER_FIFO_DEPTH(4)) dut (
+    .clk(clk), .rst(rst),
+    .s_udp_hdr_valid(s_udp_hdr_valid), .s_udp_hdr_ready(s_udp_hdr_ready),
+    .s_eth_dest_mac(s_eth_dest_mac), .s_eth_src_mac(48'h020000000000), .s_eth_type(16'h0800),
+    .s_ip_version(4'd4), .s_ip_ihl(4'd5), .s_ip_dscp(6'd0), .s_ip_ecn(2'd0), .s_ip_identification(s_ip_identification),
+    .s_ip_flags(3'b010), .s_ip_fragment_offset(13'd0), .s_ip_ttl(s_ip_ttl), .s_ip_header_checksum(16'd0),
+    .s_ip_source_ip(s_ip_source_ip), .s_ip_dest_ip(s_ip_dest_ip),
+    .s_udp_source_port(s_udp_source_port), .s_udp_dest_port(s_udp_dest_port),
+    .s_udp_payload_axis_tdata(s_udp_payload_axis_tdata), .s_udp_payload_axis_tvalid(s_udp_payload_axis_tvalid),
+    .s_udp_payload_axis_tready(s_udp_payload_axis_tready), .s_udp_payload_axis_tlast(s_udp_payload_axis_tlast),
+    .s_udp_payload_axis_tuser(s_udp_payload_axis_tuser),
+    .m_udp_hdr_valid(m_udp_hdr_valid), .m_udp_hdr_ready(m_udp_hdr_ready),
+    .m_eth_dest_mac(m_eth_dest_mac), .m_eth_src_mac(), .m_eth_type(), .m_ip_version(), .m_ip_ihl(), .m_ip_dscp(),
+    .m_ip_ecn(), .m_ip_length(m_ip_length), .m_ip_identification(m_ip_identification), .m_ip_flags(),
+    .m_ip_fragment_offset(), .m_ip_ttl(m_ip_ttl), .m_ip_protocol(m_ip_protocol), .m_ip_header_checksum(),
+    .m_ip_source_ip(m_ip_source_ip), .m_ip_dest_ip(m_ip_dest_ip),
+    .m_udp_source_port(m_udp_source_port), .m_udp_dest_port(m_udp_dest_port), .m_udp_length(m_udp_length),
+    .m_udp_checksum(m_udp_checksum),
+    .m_udp_payload_axis_tdata(m_udp_payload_axis_tdata), .m_udp_payload_axis_tvalid(m_udp_payload_axis_tvalid),
+    .m_udp_payload_axis_tready(m_udp_payload_axis_tready), .m_udp_payload_axis_tlast(m_udp_payload_axis_tlast),
+    .m_udp_payload_axis_tuser(m_udp_payload_axis_tuser),
+    .busy()
+);
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer seed = 905;
+integer i, k, n;
+reg     gaps = 1'b0, random_ready = 1'b0;
+reg     bad;
+reg [7:0]  pay [0:1599];
+reg [31:0] acc;
+reg [15:0] len16;
+integer    taken_last = 0;
+
+// what must come out: a record per datagram, in order, and every payload byte
+reg [239:0] exp_hdr [0:1023];   // {mac, ttl, id, ip length, protocol, src, dst, ports, length, checksum}
+integer     exp_in [0:1023];    // how many payloads must have gone in when header i comes out
+integer     hdr_wr = 0, hdr_rd = 0;
+reg [9:0]   exp_pay [0:131071];
+integer     pay_wr = 0, pay_rd = 0;
+
+wire [239:0] hdr_now = {m_eth_dest_mac, m_ip_ttl, m_ip_identification, m_ip_length, m_ip_protocol, m_ip_source_ip,
+                        m_ip_dest_ip, m_udp_source_port, m_udp_dest_port, m_udp_length, m_udp_checksum, 16'h0};
+
+task expect_datagram;
+    begin
+        len16 = 8 + n;
+        acc = s_ip_source_ip[31:16] + s_ip_source_ip[15:0] + s_ip_dest_ip[31:16] + s_ip_dest_ip[15:0] +
+              16'h0011 + len16 + s_udp_source_port + s_udp_dest_port + len16;
+        for (k = 0; k < n; k = k + 1) acc = acc + ((k % 2) ? pay[k] : {pay[k], 8'h00});
+        while (acc[31:16] != 0) acc = acc[15:0] + acc[31:16];
+        exp_hdr[hdr_wr] = {s_eth_dest_mac, s_ip_ttl, s_ip_identification, len16 + 16'd20, 8'h11, s_ip_source_ip,
+                           s_ip_dest_ip, s_udp_source_port, s_udp_dest_port, len16, ~acc[15:0], 16'h0};
+        exp_in[hdr_wr] = hdr_wr + 1;
+        hdr_wr = hdr_wr + 1;
+        for (k = 0; k < n; k = k + 1) begin
+            exp_pay[pay_wr] = {bad && k == n - 1, k == n - 1, pay[k]};
+            pay_wr = pay_wr + 1;
+        end
+    end
+endtask
+
+task send;
+    begin
+        expect_datagram;
+        @(negedge clk);
+        s_udp_hdr_valid = 1'b1;
+        @(posedge clk);
+        while (!s_udp_hdr_ready) @(posedge clk);
+        @(negedge clk);
+        s_udp_hdr_valid = 1'b0;
+        for (k = 0; k < n; k = k + 1) begin
+            while (gaps && ($unsigned($random(seed)) % 4 == 0)) begin
+                s_udp_payload_axis_tvalid = 1'b0;
+                @(negedge clk);
+            end
+            s_udp_payload_axis_tvalid = 1'b1;
+            s_udp_payload_axis_tdata = pay[k];
+            s_udp_payload_axis_tlast = (k == n - 1);
+            s_udp_payload_axis_tuser = bad && (k == n - 1);
+            @(posedge clk);
+            while (!s_udp_payload_axis_tready) @(posedge clk);
+            @(negedge clk);
+        end
+        s_udp_payload_axis_tvalid = 1'b0;
+        s_udp_payload_axis_tlast = 1'b0;
+        s_udp_payload_axis_tuser = 1'b0;
+    end
+endtask
+
+task random_datagram;
+    begin
+        s_eth_dest_mac = {$random(seed), $random(seed)}; s_ip_ttl = $random(seed); s_ip_identification = $random(seed);
+        s_ip_source_ip = $random(seed); s_ip_dest_ip = $random(seed);
+        s_udp_source_port = $random(seed); s_udp_dest_port = $random(seed);
+        n = 1 + $unsigned($random(seed)) % 100;
+        for (k = 0; k < n; k = k + 1) pay[k] = $random(seed);
+        bad = ($unsigned($random(seed)) % 10) == 0;
+    end
+endtask
+
+always @(posedge clk) begin
+    if (!rst) begin
+        if (s_udp_payload_axis_tvalid && s_udp_payload_axis_tready && s_udp_payload_axis_tlast)
+            taken_last = taken_last + 1;
+        if (m_udp_hdr_valid && m_udp_hdr_ready) begin
+            if (hdr_rd >= hdr_wr) begin
+                errors = errors + 1;
+                if (errors <= 6) $display("t=%0d ns: a header came out that should not have", $time);
+            end else begin
+                if (hdr_now !== exp_hdr[hdr_rd]) begin
+                    errors = errors + 1;
+                    if (errors <= 6) $display("t=%0d ns: header %0d is %h, expected %h", $time, hdr_rd, hdr_now, exp_hdr[hdr_rd]);
+                end
+                if (taken_last < exp_in[hdr_rd]) begin
+                    errors = errors + 1;
+                    if (errors <= 6) $display("t=%0d ns: header %0d came out before its payload went in", $time, hdr_rd);
+                end
+                hdr_rd = hdr_rd + 1;
+            end
+        end
+        if (m_udp_payload_axis_tvalid && m_udp_payload_axis_tready) begin
+            if (pay_rd >= pay_wr) begin
+                errors = errors + 1;
+                if (errors <= 6) $display("t=%0d ns: a payload byte came out that should not have", $time);
+            end else begin
+                if ({m_udp_payload_axis_tuser, m_udp_payload_axis_tlast, m_udp_payload_axis_tdata} !== exp_pay[pay_rd]) begin
+                    errors = errors + 1;
+                    if (errors <= 6) $display("t=%0d ns: payload byte %0d is %h (tlast %b, tuser %b), expected %h",
+                                              $time, pay_rd, m_udp_payload_axis_tdata, m_udp_payload_axis_tlast,
+                                              m_udp_payload_axis_tuser, exp_pay[pay_rd]);
+                end
+                pay_rd = pay_rd + 1;
+            end
+        end
+    end
+end
+
+always @(negedge clk) begin
+    if (random_ready) begin
+        m_udp_hdr_ready = ($unsigned($random(seed)) % 3) != 0;
+        m_udp_payload_axis_tready = ($unsigned($random(seed)) % 3) != 0;
+    end
+end
+
+task check_counts;
+    begin
+        repeat (300) @(posedge clk);
+        if (hdr_rd != hdr_wr || pay_rd != pay_wr) begin
+            errors = errors + 1;
+            $display("t=%0d ns: headers %0d of %0d, payload bytes %0d of %0d", $time, hdr_rd, hdr_wr, pay_rd, pay_wr);
+        end
+    end
+endtask
+
+initial begin
+    #1000000;
+    $display("t=%0d ns: the module stopped", $time);
+    $display("TEST FAILED: timed out");
+    $finish;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (4) @(posedge clk);
+    @(negedge clk) rst = 1'b0;
+
+    // the reply to the running datagram (9099); hello, world from 5678 (2045); 72 02 (FFFE)
+    s_eth_dest_mac = 48'h020000000001; s_ip_ttl = 64; bad = 1'b0;
+    s_ip_source_ip = 32'hC0A80180; s_ip_dest_ip = 32'hC0A80164; s_udp_source_port = 1234; s_udp_dest_port = 1234;
+    n = 3; pay[0] = 8'h68; pay[1] = 8'h65; pay[2] = 8'h79; send;
+    s_ip_source_ip = 32'hC0A80164; s_ip_dest_ip = 32'hC0A80180; s_udp_source_port = 5678;
+    {pay[0], pay[1], pay[2], pay[3], pay[4], pay[5], pay[6], pay[7], pay[8], pay[9], pay[10], pay[11]} =
+        96'h68656C6C6F2C20776F726C64;
+    n = 12; send;
+    s_udp_source_port = 1234; n = 2; pay[0] = 8'h72; pay[1] = 8'h02; send;
+    // a datagram marked bad, and six held off behind a header that is not taken
+    bad = 1'b1; n = 5; for (k = 0; k < 5; k = k + 1) pay[k] = 8'h30 + k; send;
+    bad = 1'b0;
+    m_udp_hdr_ready = 1'b0;
+    fork
+        for (i = 0; i < 6; i = i + 1) begin
+            n = 4 + i; for (k = 0; k < n; k = k + 1) pay[k] = 8'h40 + i + k; s_udp_dest_port = 16'd2000 + i; send;
+        end
+        begin
+            repeat (300) @(negedge clk);
+            m_udp_hdr_ready = 1'b1;
+        end
+    join
+    check_counts;
+    if (exp_hdr[0][31:16] !== 16'h9099 || exp_hdr[1][31:16] !== 16'h2045 || exp_hdr[2][31:16] !== 16'hFFFE) begin
+        errors = errors + 1;
+        $display("the model's checksums are %h %h %h", exp_hdr[0][31:16], exp_hdr[1][31:16], exp_hdr[2][31:16]);
+    end
+
+    // random datagrams, gaps and ready signals
+    $dumpoff;
+    gaps = 1'b1;
+    random_ready = 1'b1;
+    for (i = 0; i < 200; i = i + 1) begin
+        random_datagram;
+        send;
+    end
+    random_ready = 1'b0;
+    m_udp_hdr_ready = 1'b1;
+    m_udp_payload_axis_tready = 1'b1;
+    check_counts;
+
+    if (errors == 0) $display("TEST PASSED");
+    else $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ mutant The payload FIFO takes bytes the sum has not taken
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The UDP checksum of a datagram covers its payload, but goes out in its header, before the
+// payload. So the payload waits in a FIFO while it is summed, and the header, with the finished
+// checksum and length, goes into a small FIFO of its own; only then can the datagram leave.
+module udp_checksum_gen #(
+    parameter PAYLOAD_FIFO_DEPTH = 2048,
+    parameter HEADER_FIFO_DEPTH = 8
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    // a UDP datagram without its length and checksum
+    input  wire        s_udp_hdr_valid,
+    output wire        s_udp_hdr_ready,
+    input  wire [47:0] s_eth_dest_mac,
+    input  wire [47:0] s_eth_src_mac,
+    input  wire [15:0] s_eth_type,
+    input  wire [3:0]  s_ip_version,
+    input  wire [3:0]  s_ip_ihl,
+    input  wire [5:0]  s_ip_dscp,
+    input  wire [1:0]  s_ip_ecn,
+    input  wire [15:0] s_ip_identification,
+    input  wire [2:0]  s_ip_flags,
+    input  wire [12:0] s_ip_fragment_offset,
+    input  wire [7:0]  s_ip_ttl,
+    input  wire [15:0] s_ip_header_checksum,
+    input  wire [31:0] s_ip_source_ip,
+    input  wire [31:0] s_ip_dest_ip,
+    input  wire [15:0] s_udp_source_port,
+    input  wire [15:0] s_udp_dest_port,
+    input  wire [7:0]  s_udp_payload_axis_tdata,
+    input  wire        s_udp_payload_axis_tvalid,
+    output wire        s_udp_payload_axis_tready,
+    input  wire        s_udp_payload_axis_tlast,
+    input  wire        s_udp_payload_axis_tuser,
+
+    // the same datagram with its length and checksum filled in
+    output wire        m_udp_hdr_valid,
+    input  wire        m_udp_hdr_ready,
+    output wire [47:0] m_eth_dest_mac,
+    output wire [47:0] m_eth_src_mac,
+    output wire [15:0] m_eth_type,
+    output wire [3:0]  m_ip_version,
+    output wire [3:0]  m_ip_ihl,
+    output wire [5:0]  m_ip_dscp,
+    output wire [1:0]  m_ip_ecn,
+    output wire [15:0] m_ip_length,
+    output wire [15:0] m_ip_identification,
+    output wire [2:0]  m_ip_flags,
+    output wire [12:0] m_ip_fragment_offset,
+    output wire [7:0]  m_ip_ttl,
+    output wire [7:0]  m_ip_protocol,
+    output wire [15:0] m_ip_header_checksum,
+    output wire [31:0] m_ip_source_ip,
+    output wire [31:0] m_ip_dest_ip,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum,
+    output wire [7:0]  m_udp_payload_axis_tdata,
+    output wire        m_udp_payload_axis_tvalid,
+    input  wire        m_udp_payload_axis_tready,
+    output wire        m_udp_payload_axis_tlast,
+    output wire        m_udp_payload_axis_tuser,
+
+    output wire        busy
+);
+
+localparam HEADER_FIFO_ADDR_WIDTH = $clog2(HEADER_FIFO_DEPTH);
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_SUM_HEADER_1 = 3'd1,
+    STATE_SUM_HEADER_2 = 3'd2,
+    STATE_SUM_HEADER_3 = 3'd3,
+    STATE_SUM_PAYLOAD = 3'd4,
+    STATE_FINISH_SUM = 3'd5;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg store_udp_hdr;
+reg shift_payload_in;
+reg [16:0] checksum_part;
+
+reg [15:0] frame_ptr_reg = 16'd0, frame_ptr_next;
+reg [31:0] checksum_reg = 32'd0, checksum_next;
+
+// the input header, kept while the payload is summed
+reg [47:0] eth_dest_mac_reg = 48'd0;
+reg [47:0] eth_src_mac_reg = 48'd0;
+reg [15:0] eth_type_reg = 16'd0;
+reg [3:0]  ip_version_reg = 4'd0;
+reg [3:0]  ip_ihl_reg = 4'd0;
+reg [5:0]  ip_dscp_reg = 6'd0;
+reg [1:0]  ip_ecn_reg = 2'd0;
+reg [15:0] ip_identification_reg = 16'd0;
+reg [2:0]  ip_flags_reg = 3'd0;
+reg [12:0] ip_fragment_offset_reg = 13'd0;
+reg [7:0]  ip_ttl_reg = 8'd0;
+reg [15:0] ip_header_checksum_reg = 16'd0;
+reg [31:0] ip_source_ip_reg = 32'd0;
+reg [31:0] ip_dest_ip_reg = 32'd0;
+reg [15:0] udp_source_port_reg = 16'd0;
+reg [15:0] udp_dest_port_reg = 16'd0;
+
+reg hdr_valid_reg = 1'b0, hdr_valid_next;
+
+reg s_udp_hdr_ready_reg = 1'b0, s_udp_hdr_ready_next;
+
+reg busy_reg = 1'b0;
+
+assign s_udp_hdr_ready = s_udp_hdr_ready_reg;
+assign busy = busy_reg;
+
+// the payload FIFO: it takes the payload only while it is summed
+wire s_udp_payload_fifo_tready;
+
+axis_fifo #(
+    .DEPTH(PAYLOAD_FIFO_DEPTH)
+) payload_fifo (
+    .clk(clk),
+    .rst(rst),
+    .s_axis_tdata(s_udp_payload_axis_tdata),
+    .s_axis_tvalid(s_udp_payload_axis_tvalid),
+    .s_axis_tready(s_udp_payload_fifo_tready),
+    .s_axis_tlast(s_udp_payload_axis_tlast),
+    .s_axis_tuser(s_udp_payload_axis_tuser),
+    .m_axis_tdata(m_udp_payload_axis_tdata),
+    .m_axis_tvalid(m_udp_payload_axis_tvalid),
+    .m_axis_tready(m_udp_payload_axis_tready),
+    .m_axis_tlast(m_udp_payload_axis_tlast),
+    .m_axis_tuser(m_udp_payload_axis_tuser)
+);
+
+assign s_udp_payload_axis_tready = s_udp_payload_fifo_tready && shift_payload_in;
+
+// the header FIFO: one record per summed datagram, its length and checksum included
+localparam HDR_WIDTH = 48 + 48 + 16 + 4 + 4 + 6 + 2 + 16 + 3 + 13 + 8 + 16 + 32 + 32 + 16 + 16 + 16 + 16;
+
+reg [HEADER_FIFO_ADDR_WIDTH:0] header_fifo_wr_ptr_reg = {HEADER_FIFO_ADDR_WIDTH+1{1'b0}}, header_fifo_wr_ptr_next;
+reg [HEADER_FIFO_ADDR_WIDTH:0] header_fifo_rd_ptr_reg = {HEADER_FIFO_ADDR_WIDTH+1{1'b0}}, header_fifo_rd_ptr_next;
+reg [HDR_WIDTH-1:0] header_mem [(2**HEADER_FIFO_ADDR_WIDTH)-1:0];
+
+reg [47:0] m_eth_dest_mac_reg = 48'd0;
+reg [47:0] m_eth_src_mac_reg = 48'd0;
+reg [15:0] m_eth_type_reg = 16'd0;
+reg [3:0]  m_ip_version_reg = 4'd0;
+reg [3:0]  m_ip_ihl_reg = 4'd0;
+reg [5:0]  m_ip_dscp_reg = 6'd0;
+reg [1:0]  m_ip_ecn_reg = 2'd0;
+reg [15:0] m_ip_identification_reg = 16'd0;
+reg [2:0]  m_ip_flags_reg = 3'd0;
+reg [12:0] m_ip_fragment_offset_reg = 13'd0;
+reg [7:0]  m_ip_ttl_reg = 8'd0;
+reg [15:0] m_ip_header_checksum_reg = 16'd0;
+reg [31:0] m_ip_source_ip_reg = 32'd0;
+reg [31:0] m_ip_dest_ip_reg = 32'd0;
+reg [15:0] m_udp_source_port_reg = 16'd0;
+reg [15:0] m_udp_dest_port_reg = 16'd0;
+reg [15:0] m_udp_length_reg = 16'd0;
+reg [15:0] m_udp_checksum_reg = 16'd0;
+
+reg m_udp_hdr_valid_reg = 1'b0, m_udp_hdr_valid_next;
+
+// full when the pointers differ in the top bit only, empty when they are equal
+wire header_fifo_full = (header_fifo_wr_ptr_reg[HEADER_FIFO_ADDR_WIDTH] != header_fifo_rd_ptr_reg[HEADER_FIFO_ADDR_WIDTH]) &&
+                        (header_fifo_wr_ptr_reg[HEADER_FIFO_ADDR_WIDTH-1:0] == header_fifo_rd_ptr_reg[HEADER_FIFO_ADDR_WIDTH-1:0]);
+wire header_fifo_empty = header_fifo_wr_ptr_reg == header_fifo_rd_ptr_reg;
+wire header_fifo_ready = !header_fifo_full;
+
+reg header_fifo_write;
+reg header_fifo_read;
+
+assign m_udp_hdr_valid = m_udp_hdr_valid_reg;
+assign m_eth_dest_mac = m_eth_dest_mac_reg;
+assign m_eth_src_mac = m_eth_src_mac_reg;
+assign m_eth_type = m_eth_type_reg;
+assign m_ip_version = m_ip_version_reg;
+assign m_ip_ihl = m_ip_ihl_reg;
+assign m_ip_dscp = m_ip_dscp_reg;
+assign m_ip_ecn = m_ip_ecn_reg;
+assign m_ip_length = m_udp_length_reg + 16'd20;
+assign m_ip_identification = m_ip_identification_reg;
+assign m_ip_flags = m_ip_flags_reg;
+assign m_ip_fragment_offset = m_ip_fragment_offset_reg;
+assign m_ip_ttl = m_ip_ttl_reg;
+assign m_ip_protocol = 8'h11;
+assign m_ip_header_checksum = m_ip_header_checksum_reg;
+assign m_ip_source_ip = m_ip_source_ip_reg;
+assign m_ip_dest_ip = m_ip_dest_ip_reg;
+assign m_udp_source_port = m_udp_source_port_reg;
+assign m_udp_dest_port = m_udp_dest_port_reg;
+assign m_udp_length = m_udp_length_reg;
+assign m_udp_checksum = m_udp_checksum_reg;
+
+// write a record when a sum is finished
+always @* begin
+    header_fifo_write = 1'b0;
+    header_fifo_wr_ptr_next = header_fifo_wr_ptr_reg;
+    if (hdr_valid_reg && !header_fifo_full) begin
+        header_fifo_write = 1'b1;
+        header_fifo_wr_ptr_next = header_fifo_wr_ptr_reg + 1;
+    end
+end
+
+always @(posedge clk) begin
+    header_fifo_wr_ptr_reg <= header_fifo_wr_ptr_next;
+    if (header_fifo_write) begin
+        header_mem[header_fifo_wr_ptr_reg[HEADER_FIFO_ADDR_WIDTH-1:0]] <= {
+            eth_dest_mac_reg, eth_src_mac_reg, eth_type_reg, ip_version_reg, ip_ihl_reg, ip_dscp_reg, ip_ecn_reg,
+            ip_identification_reg, ip_flags_reg, ip_fragment_offset_reg, ip_ttl_reg, ip_header_checksum_reg,
+            ip_source_ip_reg, ip_dest_ip_reg, udp_source_port_reg, udp_dest_port_reg, frame_ptr_reg,
+            checksum_reg[15:0]};
+    end
+    if (rst) begin
+        header_fifo_wr_ptr_reg <= {HEADER_FIFO_ADDR_WIDTH+1{1'b0}};
+    end
+end
+
+// read a record into the output registers when they are free or being taken
+always @* begin
+    header_fifo_read = 1'b0;
+    header_fifo_rd_ptr_next = header_fifo_rd_ptr_reg;
+    m_udp_hdr_valid_next = m_udp_hdr_valid_reg;
+    if (m_udp_hdr_ready || !m_udp_hdr_valid) begin
+        if (!header_fifo_empty) begin
+            header_fifo_read = 1'b1;
+            m_udp_hdr_valid_next = 1'b1;
+            header_fifo_rd_ptr_next = header_fifo_rd_ptr_reg + 1;
+        end else begin
+            m_udp_hdr_valid_next = 1'b0;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    header_fifo_rd_ptr_reg <= header_fifo_rd_ptr_next;
+    m_udp_hdr_valid_reg <= m_udp_hdr_valid_next;
+    if (header_fifo_read) begin
+        {m_eth_dest_mac_reg, m_eth_src_mac_reg, m_eth_type_reg, m_ip_version_reg, m_ip_ihl_reg, m_ip_dscp_reg,
+         m_ip_ecn_reg, m_ip_identification_reg, m_ip_flags_reg, m_ip_fragment_offset_reg, m_ip_ttl_reg,
+         m_ip_header_checksum_reg, m_ip_source_ip_reg, m_ip_dest_ip_reg, m_udp_source_port_reg,
+         m_udp_dest_port_reg, m_udp_length_reg, m_udp_checksum_reg} <=
+            header_mem[header_fifo_rd_ptr_reg[HEADER_FIFO_ADDR_WIDTH-1:0]];
+    end
+    if (rst) begin
+        header_fifo_rd_ptr_reg <= {HEADER_FIFO_ADDR_WIDTH+1{1'b0}};
+        m_udp_hdr_valid_reg <= 1'b0;
+    end
+end
+
+// the sum: pseudo header, UDP header and payload, in a 32-bit accumulator folded at the end
+always @* begin
+    state_next = STATE_IDLE;
+
+    s_udp_hdr_ready_next = 1'b0;
+
+    store_udp_hdr = 1'b0;
+    shift_payload_in = 1'b0;
+    checksum_part = 17'd0;
+
+    frame_ptr_next = frame_ptr_reg;
+    checksum_next = checksum_reg;
+
+    hdr_valid_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            // a new datagram, when there is room for its record; not while the last record is
+            // being written, because header_fifo_full does not count it yet
+            s_udp_hdr_ready_next = header_fifo_ready && !hdr_valid_reg;
+            if (s_udp_hdr_ready && s_udp_hdr_valid) begin
+                store_udp_hdr = 1'b1;
+                frame_ptr_next = 16'd0;
+                // the protocol (0011) and the 8 header bytes, counted once in each length field
+                checksum_next = 32'h0011 + 32'h0010;
+                s_udp_hdr_ready_next = 1'b0;
+                state_next = STATE_SUM_HEADER_1;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_SUM_HEADER_1: begin
+            checksum_next = checksum_reg + ip_source_ip_reg[31:16] + ip_source_ip_reg[15:0];
+            state_next = STATE_SUM_HEADER_2;
+        end
+        STATE_SUM_HEADER_2: begin
+            checksum_next = checksum_reg + ip_dest_ip_reg[31:16] + ip_dest_ip_reg[15:0];
+            state_next = STATE_SUM_HEADER_3;
+        end
+        STATE_SUM_HEADER_3: begin
+            checksum_next = checksum_reg + udp_source_port_reg + udp_dest_port_reg;
+            frame_ptr_next = 16'd8;
+            state_next = STATE_SUM_PAYLOAD;
+        end
+        STATE_SUM_PAYLOAD: begin
+            // every byte in its half, plus 2: one for each of the two length fields
+            shift_payload_in = 1'b1;
+            if (s_udp_payload_axis_tready && s_udp_payload_axis_tvalid) begin
+                if (frame_ptr_reg[0]) begin
+                    checksum_next = checksum_reg + {8'h00, s_udp_payload_axis_tdata} + 2;
+                end else begin
+                    checksum_next = checksum_reg + {s_udp_payload_axis_tdata, 8'h00} + 2;
+                end
+                frame_ptr_next = frame_ptr_reg + 16'd1;
+                if (s_udp_payload_axis_tlast) begin
+                    state_next = STATE_FINISH_SUM;
+                end else begin
+                    state_next = STATE_SUM_PAYLOAD;
+                end
+            end else begin
+                state_next = STATE_SUM_PAYLOAD;
+            end
+        end
+        STATE_FINISH_SUM: begin
+            // fold the upper half in, then its carry, and complement
+            checksum_part = checksum_reg[15:0] + checksum_reg[31:16];
+            checksum_next = ~(checksum_part[15:0] + checksum_part[16]);
+            hdr_valid_next = 1'b1;
+            state_next = STATE_IDLE;
+        end
+        default: ;
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    s_udp_hdr_ready_reg <= s_udp_hdr_ready_next;
+    hdr_valid_reg <= hdr_valid_next;
+    busy_reg <= state_next != STATE_IDLE;
+
+    frame_ptr_reg <= frame_ptr_next;
+    checksum_reg <= checksum_next;
+
+    if (store_udp_hdr) begin
+        eth_dest_mac_reg <= s_eth_dest_mac;
+        eth_src_mac_reg <= s_eth_src_mac;
+        eth_type_reg <= s_eth_type;
+        ip_version_reg <= s_ip_version;
+        ip_ihl_reg <= s_ip_ihl;
+        ip_dscp_reg <= s_ip_dscp;
+        ip_ecn_reg <= s_ip_ecn;
+        ip_identification_reg <= s_ip_identification;
+        ip_flags_reg <= s_ip_flags;
+        ip_fragment_offset_reg <= s_ip_fragment_offset;
+        ip_ttl_reg <= s_ip_ttl;
+        ip_header_checksum_reg <= s_ip_header_checksum;
+        ip_source_ip_reg <= s_ip_source_ip;
+        ip_dest_ip_reg <= s_ip_dest_ip;
+        udp_source_port_reg <= s_udp_source_port;
+        udp_dest_port_reg <= s_udp_dest_port;
+    end
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        s_udp_hdr_ready_reg <= 1'b0;
+        hdr_valid_reg <= 1'b0;
+        busy_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The record holds the payload's length, not the datagram's
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The UDP checksum of a datagram covers its payload, but goes out in its header, before the
+// payload. So the payload waits in a FIFO while it is summed, and the header, with the finished
+// checksum and length, goes into a small FIFO of its own; only then can the datagram leave.
+module udp_checksum_gen #(
+    parameter PAYLOAD_FIFO_DEPTH = 2048,
+    parameter HEADER_FIFO_DEPTH = 8
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    // a UDP datagram without its length and checksum
+    input  wire        s_udp_hdr_valid,
+    output wire        s_udp_hdr_ready,
+    input  wire [47:0] s_eth_dest_mac,
+    input  wire [47:0] s_eth_src_mac,
+    input  wire [15:0] s_eth_type,
+    input  wire [3:0]  s_ip_version,
+    input  wire [3:0]  s_ip_ihl,
+    input  wire [5:0]  s_ip_dscp,
+    input  wire [1:0]  s_ip_ecn,
+    input  wire [15:0] s_ip_identification,
+    input  wire [2:0]  s_ip_flags,
+    input  wire [12:0] s_ip_fragment_offset,
+    input  wire [7:0]  s_ip_ttl,
+    input  wire [15:0] s_ip_header_checksum,
+    input  wire [31:0] s_ip_source_ip,
+    input  wire [31:0] s_ip_dest_ip,
+    input  wire [15:0] s_udp_source_port,
+    input  wire [15:0] s_udp_dest_port,
+    input  wire [7:0]  s_udp_payload_axis_tdata,
+    input  wire        s_udp_payload_axis_tvalid,
+    output wire        s_udp_payload_axis_tready,
+    input  wire        s_udp_payload_axis_tlast,
+    input  wire        s_udp_payload_axis_tuser,
+
+    // the same datagram with its length and checksum filled in
+    output wire        m_udp_hdr_valid,
+    input  wire        m_udp_hdr_ready,
+    output wire [47:0] m_eth_dest_mac,
+    output wire [47:0] m_eth_src_mac,
+    output wire [15:0] m_eth_type,
+    output wire [3:0]  m_ip_version,
+    output wire [3:0]  m_ip_ihl,
+    output wire [5:0]  m_ip_dscp,
+    output wire [1:0]  m_ip_ecn,
+    output wire [15:0] m_ip_length,
+    output wire [15:0] m_ip_identification,
+    output wire [2:0]  m_ip_flags,
+    output wire [12:0] m_ip_fragment_offset,
+    output wire [7:0]  m_ip_ttl,
+    output wire [7:0]  m_ip_protocol,
+    output wire [15:0] m_ip_header_checksum,
+    output wire [31:0] m_ip_source_ip,
+    output wire [31:0] m_ip_dest_ip,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum,
+    output wire [7:0]  m_udp_payload_axis_tdata,
+    output wire        m_udp_payload_axis_tvalid,
+    input  wire        m_udp_payload_axis_tready,
+    output wire        m_udp_payload_axis_tlast,
+    output wire        m_udp_payload_axis_tuser,
+
+    output wire        busy
+);
+
+localparam HEADER_FIFO_ADDR_WIDTH = $clog2(HEADER_FIFO_DEPTH);
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_SUM_HEADER_1 = 3'd1,
+    STATE_SUM_HEADER_2 = 3'd2,
+    STATE_SUM_HEADER_3 = 3'd3,
+    STATE_SUM_PAYLOAD = 3'd4,
+    STATE_FINISH_SUM = 3'd5;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg store_udp_hdr;
+reg shift_payload_in;
+reg [16:0] checksum_part;
+
+reg [15:0] frame_ptr_reg = 16'd0, frame_ptr_next;
+reg [31:0] checksum_reg = 32'd0, checksum_next;
+
+// the input header, kept while the payload is summed
+reg [47:0] eth_dest_mac_reg = 48'd0;
+reg [47:0] eth_src_mac_reg = 48'd0;
+reg [15:0] eth_type_reg = 16'd0;
+reg [3:0]  ip_version_reg = 4'd0;
+reg [3:0]  ip_ihl_reg = 4'd0;
+reg [5:0]  ip_dscp_reg = 6'd0;
+reg [1:0]  ip_ecn_reg = 2'd0;
+reg [15:0] ip_identification_reg = 16'd0;
+reg [2:0]  ip_flags_reg = 3'd0;
+reg [12:0] ip_fragment_offset_reg = 13'd0;
+reg [7:0]  ip_ttl_reg = 8'd0;
+reg [15:0] ip_header_checksum_reg = 16'd0;
+reg [31:0] ip_source_ip_reg = 32'd0;
+reg [31:0] ip_dest_ip_reg = 32'd0;
+reg [15:0] udp_source_port_reg = 16'd0;
+reg [15:0] udp_dest_port_reg = 16'd0;
+
+reg hdr_valid_reg = 1'b0, hdr_valid_next;
+
+reg s_udp_hdr_ready_reg = 1'b0, s_udp_hdr_ready_next;
+
+reg busy_reg = 1'b0;
+
+assign s_udp_hdr_ready = s_udp_hdr_ready_reg;
+assign busy = busy_reg;
+
+// the payload FIFO: it takes the payload only while it is summed
+wire s_udp_payload_fifo_tready;
+
+axis_fifo #(
+    .DEPTH(PAYLOAD_FIFO_DEPTH)
+) payload_fifo (
+    .clk(clk),
+    .rst(rst),
+    .s_axis_tdata(s_udp_payload_axis_tdata),
+    .s_axis_tvalid(s_udp_payload_axis_tvalid && shift_payload_in),
+    .s_axis_tready(s_udp_payload_fifo_tready),
+    .s_axis_tlast(s_udp_payload_axis_tlast),
+    .s_axis_tuser(s_udp_payload_axis_tuser),
+    .m_axis_tdata(m_udp_payload_axis_tdata),
+    .m_axis_tvalid(m_udp_payload_axis_tvalid),
+    .m_axis_tready(m_udp_payload_axis_tready),
+    .m_axis_tlast(m_udp_payload_axis_tlast),
+    .m_axis_tuser(m_udp_payload_axis_tuser)
+);
+
+assign s_udp_payload_axis_tready = s_udp_payload_fifo_tready && shift_payload_in;
+
+// the header FIFO: one record per summed datagram, its length and checksum included
+localparam HDR_WIDTH = 48 + 48 + 16 + 4 + 4 + 6 + 2 + 16 + 3 + 13 + 8 + 16 + 32 + 32 + 16 + 16 + 16 + 16;
+
+reg [HEADER_FIFO_ADDR_WIDTH:0] header_fifo_wr_ptr_reg = {HEADER_FIFO_ADDR_WIDTH+1{1'b0}}, header_fifo_wr_ptr_next;
+reg [HEADER_FIFO_ADDR_WIDTH:0] header_fifo_rd_ptr_reg = {HEADER_FIFO_ADDR_WIDTH+1{1'b0}}, header_fifo_rd_ptr_next;
+reg [HDR_WIDTH-1:0] header_mem [(2**HEADER_FIFO_ADDR_WIDTH)-1:0];
+
+reg [47:0] m_eth_dest_mac_reg = 48'd0;
+reg [47:0] m_eth_src_mac_reg = 48'd0;
+reg [15:0] m_eth_type_reg = 16'd0;
+reg [3:0]  m_ip_version_reg = 4'd0;
+reg [3:0]  m_ip_ihl_reg = 4'd0;
+reg [5:0]  m_ip_dscp_reg = 6'd0;
+reg [1:0]  m_ip_ecn_reg = 2'd0;
+reg [15:0] m_ip_identification_reg = 16'd0;
+reg [2:0]  m_ip_flags_reg = 3'd0;
+reg [12:0] m_ip_fragment_offset_reg = 13'd0;
+reg [7:0]  m_ip_ttl_reg = 8'd0;
+reg [15:0] m_ip_header_checksum_reg = 16'd0;
+reg [31:0] m_ip_source_ip_reg = 32'd0;
+reg [31:0] m_ip_dest_ip_reg = 32'd0;
+reg [15:0] m_udp_source_port_reg = 16'd0;
+reg [15:0] m_udp_dest_port_reg = 16'd0;
+reg [15:0] m_udp_length_reg = 16'd0;
+reg [15:0] m_udp_checksum_reg = 16'd0;
+
+reg m_udp_hdr_valid_reg = 1'b0, m_udp_hdr_valid_next;
+
+// full when the pointers differ in the top bit only, empty when they are equal
+wire header_fifo_full = (header_fifo_wr_ptr_reg[HEADER_FIFO_ADDR_WIDTH] != header_fifo_rd_ptr_reg[HEADER_FIFO_ADDR_WIDTH]) &&
+                        (header_fifo_wr_ptr_reg[HEADER_FIFO_ADDR_WIDTH-1:0] == header_fifo_rd_ptr_reg[HEADER_FIFO_ADDR_WIDTH-1:0]);
+wire header_fifo_empty = header_fifo_wr_ptr_reg == header_fifo_rd_ptr_reg;
+wire header_fifo_ready = !header_fifo_full;
+
+reg header_fifo_write;
+reg header_fifo_read;
+
+assign m_udp_hdr_valid = m_udp_hdr_valid_reg;
+assign m_eth_dest_mac = m_eth_dest_mac_reg;
+assign m_eth_src_mac = m_eth_src_mac_reg;
+assign m_eth_type = m_eth_type_reg;
+assign m_ip_version = m_ip_version_reg;
+assign m_ip_ihl = m_ip_ihl_reg;
+assign m_ip_dscp = m_ip_dscp_reg;
+assign m_ip_ecn = m_ip_ecn_reg;
+assign m_ip_length = m_udp_length_reg + 16'd20;
+assign m_ip_identification = m_ip_identification_reg;
+assign m_ip_flags = m_ip_flags_reg;
+assign m_ip_fragment_offset = m_ip_fragment_offset_reg;
+assign m_ip_ttl = m_ip_ttl_reg;
+assign m_ip_protocol = 8'h11;
+assign m_ip_header_checksum = m_ip_header_checksum_reg;
+assign m_ip_source_ip = m_ip_source_ip_reg;
+assign m_ip_dest_ip = m_ip_dest_ip_reg;
+assign m_udp_source_port = m_udp_source_port_reg;
+assign m_udp_dest_port = m_udp_dest_port_reg;
+assign m_udp_length = m_udp_length_reg;
+assign m_udp_checksum = m_udp_checksum_reg;
+
+// write a record when a sum is finished
+always @* begin
+    header_fifo_write = 1'b0;
+    header_fifo_wr_ptr_next = header_fifo_wr_ptr_reg;
+    if (hdr_valid_reg && !header_fifo_full) begin
+        header_fifo_write = 1'b1;
+        header_fifo_wr_ptr_next = header_fifo_wr_ptr_reg + 1;
+    end
+end
+
+always @(posedge clk) begin
+    header_fifo_wr_ptr_reg <= header_fifo_wr_ptr_next;
+    if (header_fifo_write) begin
+        header_mem[header_fifo_wr_ptr_reg[HEADER_FIFO_ADDR_WIDTH-1:0]] <= {
+            eth_dest_mac_reg, eth_src_mac_reg, eth_type_reg, ip_version_reg, ip_ihl_reg, ip_dscp_reg, ip_ecn_reg,
+            ip_identification_reg, ip_flags_reg, ip_fragment_offset_reg, ip_ttl_reg, ip_header_checksum_reg,
+            ip_source_ip_reg, ip_dest_ip_reg, udp_source_port_reg, udp_dest_port_reg, frame_ptr_reg - 16'd8,
+            checksum_reg[15:0]};
+    end
+    if (rst) begin
+        header_fifo_wr_ptr_reg <= {HEADER_FIFO_ADDR_WIDTH+1{1'b0}};
+    end
+end
+
+// read a record into the output registers when they are free or being taken
+always @* begin
+    header_fifo_read = 1'b0;
+    header_fifo_rd_ptr_next = header_fifo_rd_ptr_reg;
+    m_udp_hdr_valid_next = m_udp_hdr_valid_reg;
+    if (m_udp_hdr_ready || !m_udp_hdr_valid) begin
+        if (!header_fifo_empty) begin
+            header_fifo_read = 1'b1;
+            m_udp_hdr_valid_next = 1'b1;
+            header_fifo_rd_ptr_next = header_fifo_rd_ptr_reg + 1;
+        end else begin
+            m_udp_hdr_valid_next = 1'b0;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    header_fifo_rd_ptr_reg <= header_fifo_rd_ptr_next;
+    m_udp_hdr_valid_reg <= m_udp_hdr_valid_next;
+    if (header_fifo_read) begin
+        {m_eth_dest_mac_reg, m_eth_src_mac_reg, m_eth_type_reg, m_ip_version_reg, m_ip_ihl_reg, m_ip_dscp_reg,
+         m_ip_ecn_reg, m_ip_identification_reg, m_ip_flags_reg, m_ip_fragment_offset_reg, m_ip_ttl_reg,
+         m_ip_header_checksum_reg, m_ip_source_ip_reg, m_ip_dest_ip_reg, m_udp_source_port_reg,
+         m_udp_dest_port_reg, m_udp_length_reg, m_udp_checksum_reg} <=
+            header_mem[header_fifo_rd_ptr_reg[HEADER_FIFO_ADDR_WIDTH-1:0]];
+    end
+    if (rst) begin
+        header_fifo_rd_ptr_reg <= {HEADER_FIFO_ADDR_WIDTH+1{1'b0}};
+        m_udp_hdr_valid_reg <= 1'b0;
+    end
+end
+
+// the sum: pseudo header, UDP header and payload, in a 32-bit accumulator folded at the end
+always @* begin
+    state_next = STATE_IDLE;
+
+    s_udp_hdr_ready_next = 1'b0;
+
+    store_udp_hdr = 1'b0;
+    shift_payload_in = 1'b0;
+    checksum_part = 17'd0;
+
+    frame_ptr_next = frame_ptr_reg;
+    checksum_next = checksum_reg;
+
+    hdr_valid_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            // a new datagram, when there is room for its record; not while the last record is
+            // being written, because header_fifo_full does not count it yet
+            s_udp_hdr_ready_next = header_fifo_ready && !hdr_valid_reg;
+            if (s_udp_hdr_ready && s_udp_hdr_valid) begin
+                store_udp_hdr = 1'b1;
+                frame_ptr_next = 16'd0;
+                // the protocol (0011) and the 8 header bytes, counted once in each length field
+                checksum_next = 32'h0011 + 32'h0010;
+                s_udp_hdr_ready_next = 1'b0;
+                state_next = STATE_SUM_HEADER_1;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_SUM_HEADER_1: begin
+            checksum_next = checksum_reg + ip_source_ip_reg[31:16] + ip_source_ip_reg[15:0];
+            state_next = STATE_SUM_HEADER_2;
+        end
+        STATE_SUM_HEADER_2: begin
+            checksum_next = checksum_reg + ip_dest_ip_reg[31:16] + ip_dest_ip_reg[15:0];
+            state_next = STATE_SUM_HEADER_3;
+        end
+        STATE_SUM_HEADER_3: begin
+            checksum_next = checksum_reg + udp_source_port_reg + udp_dest_port_reg;
+            frame_ptr_next = 16'd8;
+            state_next = STATE_SUM_PAYLOAD;
+        end
+        STATE_SUM_PAYLOAD: begin
+            // every byte in its half, plus 2: one for each of the two length fields
+            shift_payload_in = 1'b1;
+            if (s_udp_payload_axis_tready && s_udp_payload_axis_tvalid) begin
+                if (frame_ptr_reg[0]) begin
+                    checksum_next = checksum_reg + {8'h00, s_udp_payload_axis_tdata} + 2;
+                end else begin
+                    checksum_next = checksum_reg + {s_udp_payload_axis_tdata, 8'h00} + 2;
+                end
+                frame_ptr_next = frame_ptr_reg + 16'd1;
+                if (s_udp_payload_axis_tlast) begin
+                    state_next = STATE_FINISH_SUM;
+                end else begin
+                    state_next = STATE_SUM_PAYLOAD;
+                end
+            end else begin
+                state_next = STATE_SUM_PAYLOAD;
+            end
+        end
+        STATE_FINISH_SUM: begin
+            // fold the upper half in, then its carry, and complement
+            checksum_part = checksum_reg[15:0] + checksum_reg[31:16];
+            checksum_next = ~(checksum_part[15:0] + checksum_part[16]);
+            hdr_valid_next = 1'b1;
+            state_next = STATE_IDLE;
+        end
+        default: ;
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    s_udp_hdr_ready_reg <= s_udp_hdr_ready_next;
+    hdr_valid_reg <= hdr_valid_next;
+    busy_reg <= state_next != STATE_IDLE;
+
+    frame_ptr_reg <= frame_ptr_next;
+    checksum_reg <= checksum_next;
+
+    if (store_udp_hdr) begin
+        eth_dest_mac_reg <= s_eth_dest_mac;
+        eth_src_mac_reg <= s_eth_src_mac;
+        eth_type_reg <= s_eth_type;
+        ip_version_reg <= s_ip_version;
+        ip_ihl_reg <= s_ip_ihl;
+        ip_dscp_reg <= s_ip_dscp;
+        ip_ecn_reg <= s_ip_ecn;
+        ip_identification_reg <= s_ip_identification;
+        ip_flags_reg <= s_ip_flags;
+        ip_fragment_offset_reg <= s_ip_fragment_offset;
+        ip_ttl_reg <= s_ip_ttl;
+        ip_header_checksum_reg <= s_ip_header_checksum;
+        ip_source_ip_reg <= s_ip_source_ip;
+        ip_dest_ip_reg <= s_ip_dest_ip;
+        udp_source_port_reg <= s_udp_source_port;
+        udp_dest_port_reg <= s_udp_dest_port;
+    end
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        s_udp_hdr_ready_reg <= 1'b0;
+        hdr_valid_reg <= 1'b0;
+        busy_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant A record is read while the output registers hold one nobody took
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The UDP checksum of a datagram covers its payload, but goes out in its header, before the
+// payload. So the payload waits in a FIFO while it is summed, and the header, with the finished
+// checksum and length, goes into a small FIFO of its own; only then can the datagram leave.
+module udp_checksum_gen #(
+    parameter PAYLOAD_FIFO_DEPTH = 2048,
+    parameter HEADER_FIFO_DEPTH = 8
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    // a UDP datagram without its length and checksum
+    input  wire        s_udp_hdr_valid,
+    output wire        s_udp_hdr_ready,
+    input  wire [47:0] s_eth_dest_mac,
+    input  wire [47:0] s_eth_src_mac,
+    input  wire [15:0] s_eth_type,
+    input  wire [3:0]  s_ip_version,
+    input  wire [3:0]  s_ip_ihl,
+    input  wire [5:0]  s_ip_dscp,
+    input  wire [1:0]  s_ip_ecn,
+    input  wire [15:0] s_ip_identification,
+    input  wire [2:0]  s_ip_flags,
+    input  wire [12:0] s_ip_fragment_offset,
+    input  wire [7:0]  s_ip_ttl,
+    input  wire [15:0] s_ip_header_checksum,
+    input  wire [31:0] s_ip_source_ip,
+    input  wire [31:0] s_ip_dest_ip,
+    input  wire [15:0] s_udp_source_port,
+    input  wire [15:0] s_udp_dest_port,
+    input  wire [7:0]  s_udp_payload_axis_tdata,
+    input  wire        s_udp_payload_axis_tvalid,
+    output wire        s_udp_payload_axis_tready,
+    input  wire        s_udp_payload_axis_tlast,
+    input  wire        s_udp_payload_axis_tuser,
+
+    // the same datagram with its length and checksum filled in
+    output wire        m_udp_hdr_valid,
+    input  wire        m_udp_hdr_ready,
+    output wire [47:0] m_eth_dest_mac,
+    output wire [47:0] m_eth_src_mac,
+    output wire [15:0] m_eth_type,
+    output wire [3:0]  m_ip_version,
+    output wire [3:0]  m_ip_ihl,
+    output wire [5:0]  m_ip_dscp,
+    output wire [1:0]  m_ip_ecn,
+    output wire [15:0] m_ip_length,
+    output wire [15:0] m_ip_identification,
+    output wire [2:0]  m_ip_flags,
+    output wire [12:0] m_ip_fragment_offset,
+    output wire [7:0]  m_ip_ttl,
+    output wire [7:0]  m_ip_protocol,
+    output wire [15:0] m_ip_header_checksum,
+    output wire [31:0] m_ip_source_ip,
+    output wire [31:0] m_ip_dest_ip,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum,
+    output wire [7:0]  m_udp_payload_axis_tdata,
+    output wire        m_udp_payload_axis_tvalid,
+    input  wire        m_udp_payload_axis_tready,
+    output wire        m_udp_payload_axis_tlast,
+    output wire        m_udp_payload_axis_tuser,
+
+    output wire        busy
+);
+
+localparam HEADER_FIFO_ADDR_WIDTH = $clog2(HEADER_FIFO_DEPTH);
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_SUM_HEADER_1 = 3'd1,
+    STATE_SUM_HEADER_2 = 3'd2,
+    STATE_SUM_HEADER_3 = 3'd3,
+    STATE_SUM_PAYLOAD = 3'd4,
+    STATE_FINISH_SUM = 3'd5;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg store_udp_hdr;
+reg shift_payload_in;
+reg [16:0] checksum_part;
+
+reg [15:0] frame_ptr_reg = 16'd0, frame_ptr_next;
+reg [31:0] checksum_reg = 32'd0, checksum_next;
+
+// the input header, kept while the payload is summed
+reg [47:0] eth_dest_mac_reg = 48'd0;
+reg [47:0] eth_src_mac_reg = 48'd0;
+reg [15:0] eth_type_reg = 16'd0;
+reg [3:0]  ip_version_reg = 4'd0;
+reg [3:0]  ip_ihl_reg = 4'd0;
+reg [5:0]  ip_dscp_reg = 6'd0;
+reg [1:0]  ip_ecn_reg = 2'd0;
+reg [15:0] ip_identification_reg = 16'd0;
+reg [2:0]  ip_flags_reg = 3'd0;
+reg [12:0] ip_fragment_offset_reg = 13'd0;
+reg [7:0]  ip_ttl_reg = 8'd0;
+reg [15:0] ip_header_checksum_reg = 16'd0;
+reg [31:0] ip_source_ip_reg = 32'd0;
+reg [31:0] ip_dest_ip_reg = 32'd0;
+reg [15:0] udp_source_port_reg = 16'd0;
+reg [15:0] udp_dest_port_reg = 16'd0;
+
+reg hdr_valid_reg = 1'b0, hdr_valid_next;
+
+reg s_udp_hdr_ready_reg = 1'b0, s_udp_hdr_ready_next;
+
+reg busy_reg = 1'b0;
+
+assign s_udp_hdr_ready = s_udp_hdr_ready_reg;
+assign busy = busy_reg;
+
+// the payload FIFO: it takes the payload only while it is summed
+wire s_udp_payload_fifo_tready;
+
+axis_fifo #(
+    .DEPTH(PAYLOAD_FIFO_DEPTH)
+) payload_fifo (
+    .clk(clk),
+    .rst(rst),
+    .s_axis_tdata(s_udp_payload_axis_tdata),
+    .s_axis_tvalid(s_udp_payload_axis_tvalid && shift_payload_in),
+    .s_axis_tready(s_udp_payload_fifo_tready),
+    .s_axis_tlast(s_udp_payload_axis_tlast),
+    .s_axis_tuser(s_udp_payload_axis_tuser),
+    .m_axis_tdata(m_udp_payload_axis_tdata),
+    .m_axis_tvalid(m_udp_payload_axis_tvalid),
+    .m_axis_tready(m_udp_payload_axis_tready),
+    .m_axis_tlast(m_udp_payload_axis_tlast),
+    .m_axis_tuser(m_udp_payload_axis_tuser)
+);
+
+assign s_udp_payload_axis_tready = s_udp_payload_fifo_tready && shift_payload_in;
+
+// the header FIFO: one record per summed datagram, its length and checksum included
+localparam HDR_WIDTH = 48 + 48 + 16 + 4 + 4 + 6 + 2 + 16 + 3 + 13 + 8 + 16 + 32 + 32 + 16 + 16 + 16 + 16;
+
+reg [HEADER_FIFO_ADDR_WIDTH:0] header_fifo_wr_ptr_reg = {HEADER_FIFO_ADDR_WIDTH+1{1'b0}}, header_fifo_wr_ptr_next;
+reg [HEADER_FIFO_ADDR_WIDTH:0] header_fifo_rd_ptr_reg = {HEADER_FIFO_ADDR_WIDTH+1{1'b0}}, header_fifo_rd_ptr_next;
+reg [HDR_WIDTH-1:0] header_mem [(2**HEADER_FIFO_ADDR_WIDTH)-1:0];
+
+reg [47:0] m_eth_dest_mac_reg = 48'd0;
+reg [47:0] m_eth_src_mac_reg = 48'd0;
+reg [15:0] m_eth_type_reg = 16'd0;
+reg [3:0]  m_ip_version_reg = 4'd0;
+reg [3:0]  m_ip_ihl_reg = 4'd0;
+reg [5:0]  m_ip_dscp_reg = 6'd0;
+reg [1:0]  m_ip_ecn_reg = 2'd0;
+reg [15:0] m_ip_identification_reg = 16'd0;
+reg [2:0]  m_ip_flags_reg = 3'd0;
+reg [12:0] m_ip_fragment_offset_reg = 13'd0;
+reg [7:0]  m_ip_ttl_reg = 8'd0;
+reg [15:0] m_ip_header_checksum_reg = 16'd0;
+reg [31:0] m_ip_source_ip_reg = 32'd0;
+reg [31:0] m_ip_dest_ip_reg = 32'd0;
+reg [15:0] m_udp_source_port_reg = 16'd0;
+reg [15:0] m_udp_dest_port_reg = 16'd0;
+reg [15:0] m_udp_length_reg = 16'd0;
+reg [15:0] m_udp_checksum_reg = 16'd0;
+
+reg m_udp_hdr_valid_reg = 1'b0, m_udp_hdr_valid_next;
+
+// full when the pointers differ in the top bit only, empty when they are equal
+wire header_fifo_full = (header_fifo_wr_ptr_reg[HEADER_FIFO_ADDR_WIDTH] != header_fifo_rd_ptr_reg[HEADER_FIFO_ADDR_WIDTH]) &&
+                        (header_fifo_wr_ptr_reg[HEADER_FIFO_ADDR_WIDTH-1:0] == header_fifo_rd_ptr_reg[HEADER_FIFO_ADDR_WIDTH-1:0]);
+wire header_fifo_empty = header_fifo_wr_ptr_reg == header_fifo_rd_ptr_reg;
+wire header_fifo_ready = !header_fifo_full;
+
+reg header_fifo_write;
+reg header_fifo_read;
+
+assign m_udp_hdr_valid = m_udp_hdr_valid_reg;
+assign m_eth_dest_mac = m_eth_dest_mac_reg;
+assign m_eth_src_mac = m_eth_src_mac_reg;
+assign m_eth_type = m_eth_type_reg;
+assign m_ip_version = m_ip_version_reg;
+assign m_ip_ihl = m_ip_ihl_reg;
+assign m_ip_dscp = m_ip_dscp_reg;
+assign m_ip_ecn = m_ip_ecn_reg;
+assign m_ip_length = m_udp_length_reg + 16'd20;
+assign m_ip_identification = m_ip_identification_reg;
+assign m_ip_flags = m_ip_flags_reg;
+assign m_ip_fragment_offset = m_ip_fragment_offset_reg;
+assign m_ip_ttl = m_ip_ttl_reg;
+assign m_ip_protocol = 8'h11;
+assign m_ip_header_checksum = m_ip_header_checksum_reg;
+assign m_ip_source_ip = m_ip_source_ip_reg;
+assign m_ip_dest_ip = m_ip_dest_ip_reg;
+assign m_udp_source_port = m_udp_source_port_reg;
+assign m_udp_dest_port = m_udp_dest_port_reg;
+assign m_udp_length = m_udp_length_reg;
+assign m_udp_checksum = m_udp_checksum_reg;
+
+// write a record when a sum is finished
+always @* begin
+    header_fifo_write = 1'b0;
+    header_fifo_wr_ptr_next = header_fifo_wr_ptr_reg;
+    if (hdr_valid_reg && !header_fifo_full) begin
+        header_fifo_write = 1'b1;
+        header_fifo_wr_ptr_next = header_fifo_wr_ptr_reg + 1;
+    end
+end
+
+always @(posedge clk) begin
+    header_fifo_wr_ptr_reg <= header_fifo_wr_ptr_next;
+    if (header_fifo_write) begin
+        header_mem[header_fifo_wr_ptr_reg[HEADER_FIFO_ADDR_WIDTH-1:0]] <= {
+            eth_dest_mac_reg, eth_src_mac_reg, eth_type_reg, ip_version_reg, ip_ihl_reg, ip_dscp_reg, ip_ecn_reg,
+            ip_identification_reg, ip_flags_reg, ip_fragment_offset_reg, ip_ttl_reg, ip_header_checksum_reg,
+            ip_source_ip_reg, ip_dest_ip_reg, udp_source_port_reg, udp_dest_port_reg, frame_ptr_reg,
+            checksum_reg[15:0]};
+    end
+    if (rst) begin
+        header_fifo_wr_ptr_reg <= {HEADER_FIFO_ADDR_WIDTH+1{1'b0}};
+    end
+end
+
+// read a record into the output registers when they are free or being taken
+always @* begin
+    header_fifo_read = 1'b0;
+    header_fifo_rd_ptr_next = header_fifo_rd_ptr_reg;
+    m_udp_hdr_valid_next = m_udp_hdr_valid_reg;
+    begin
+        if (!header_fifo_empty) begin
+            header_fifo_read = 1'b1;
+            m_udp_hdr_valid_next = 1'b1;
+            header_fifo_rd_ptr_next = header_fifo_rd_ptr_reg + 1;
+        end else begin
+            m_udp_hdr_valid_next = 1'b0;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    header_fifo_rd_ptr_reg <= header_fifo_rd_ptr_next;
+    m_udp_hdr_valid_reg <= m_udp_hdr_valid_next;
+    if (header_fifo_read) begin
+        {m_eth_dest_mac_reg, m_eth_src_mac_reg, m_eth_type_reg, m_ip_version_reg, m_ip_ihl_reg, m_ip_dscp_reg,
+         m_ip_ecn_reg, m_ip_identification_reg, m_ip_flags_reg, m_ip_fragment_offset_reg, m_ip_ttl_reg,
+         m_ip_header_checksum_reg, m_ip_source_ip_reg, m_ip_dest_ip_reg, m_udp_source_port_reg,
+         m_udp_dest_port_reg, m_udp_length_reg, m_udp_checksum_reg} <=
+            header_mem[header_fifo_rd_ptr_reg[HEADER_FIFO_ADDR_WIDTH-1:0]];
+    end
+    if (rst) begin
+        header_fifo_rd_ptr_reg <= {HEADER_FIFO_ADDR_WIDTH+1{1'b0}};
+        m_udp_hdr_valid_reg <= 1'b0;
+    end
+end
+
+// the sum: pseudo header, UDP header and payload, in a 32-bit accumulator folded at the end
+always @* begin
+    state_next = STATE_IDLE;
+
+    s_udp_hdr_ready_next = 1'b0;
+
+    store_udp_hdr = 1'b0;
+    shift_payload_in = 1'b0;
+    checksum_part = 17'd0;
+
+    frame_ptr_next = frame_ptr_reg;
+    checksum_next = checksum_reg;
+
+    hdr_valid_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            // a new datagram, when there is room for its record; not while the last record is
+            // being written, because header_fifo_full does not count it yet
+            s_udp_hdr_ready_next = header_fifo_ready && !hdr_valid_reg;
+            if (s_udp_hdr_ready && s_udp_hdr_valid) begin
+                store_udp_hdr = 1'b1;
+                frame_ptr_next = 16'd0;
+                // the protocol (0011) and the 8 header bytes, counted once in each length field
+                checksum_next = 32'h0011 + 32'h0010;
+                s_udp_hdr_ready_next = 1'b0;
+                state_next = STATE_SUM_HEADER_1;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_SUM_HEADER_1: begin
+            checksum_next = checksum_reg + ip_source_ip_reg[31:16] + ip_source_ip_reg[15:0];
+            state_next = STATE_SUM_HEADER_2;
+        end
+        STATE_SUM_HEADER_2: begin
+            checksum_next = checksum_reg + ip_dest_ip_reg[31:16] + ip_dest_ip_reg[15:0];
+            state_next = STATE_SUM_HEADER_3;
+        end
+        STATE_SUM_HEADER_3: begin
+            checksum_next = checksum_reg + udp_source_port_reg + udp_dest_port_reg;
+            frame_ptr_next = 16'd8;
+            state_next = STATE_SUM_PAYLOAD;
+        end
+        STATE_SUM_PAYLOAD: begin
+            // every byte in its half, plus 2: one for each of the two length fields
+            shift_payload_in = 1'b1;
+            if (s_udp_payload_axis_tready && s_udp_payload_axis_tvalid) begin
+                if (frame_ptr_reg[0]) begin
+                    checksum_next = checksum_reg + {8'h00, s_udp_payload_axis_tdata} + 2;
+                end else begin
+                    checksum_next = checksum_reg + {s_udp_payload_axis_tdata, 8'h00} + 2;
+                end
+                frame_ptr_next = frame_ptr_reg + 16'd1;
+                if (s_udp_payload_axis_tlast) begin
+                    state_next = STATE_FINISH_SUM;
+                end else begin
+                    state_next = STATE_SUM_PAYLOAD;
+                end
+            end else begin
+                state_next = STATE_SUM_PAYLOAD;
+            end
+        end
+        STATE_FINISH_SUM: begin
+            // fold the upper half in, then its carry, and complement
+            checksum_part = checksum_reg[15:0] + checksum_reg[31:16];
+            checksum_next = ~(checksum_part[15:0] + checksum_part[16]);
+            hdr_valid_next = 1'b1;
+            state_next = STATE_IDLE;
+        end
+        default: ;
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    s_udp_hdr_ready_reg <= s_udp_hdr_ready_next;
+    hdr_valid_reg <= hdr_valid_next;
+    busy_reg <= state_next != STATE_IDLE;
+
+    frame_ptr_reg <= frame_ptr_next;
+    checksum_reg <= checksum_next;
+
+    if (store_udp_hdr) begin
+        eth_dest_mac_reg <= s_eth_dest_mac;
+        eth_src_mac_reg <= s_eth_src_mac;
+        eth_type_reg <= s_eth_type;
+        ip_version_reg <= s_ip_version;
+        ip_ihl_reg <= s_ip_ihl;
+        ip_dscp_reg <= s_ip_dscp;
+        ip_ecn_reg <= s_ip_ecn;
+        ip_identification_reg <= s_ip_identification;
+        ip_flags_reg <= s_ip_flags;
+        ip_fragment_offset_reg <= s_ip_fragment_offset;
+        ip_ttl_reg <= s_ip_ttl;
+        ip_header_checksum_reg <= s_ip_header_checksum;
+        ip_source_ip_reg <= s_ip_source_ip;
+        ip_dest_ip_reg <= s_ip_dest_ip;
+        udp_source_port_reg <= s_udp_source_port;
+        udp_dest_port_reg <= s_udp_dest_port;
+    end
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        s_udp_hdr_ready_reg <= 1'b0;
+        hdr_valid_reg <= 1'b0;
+        busy_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant A new header is taken while the last record is being written
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The UDP checksum of a datagram covers its payload, but goes out in its header, before the
+// payload. So the payload waits in a FIFO while it is summed, and the header, with the finished
+// checksum and length, goes into a small FIFO of its own; only then can the datagram leave.
+module udp_checksum_gen #(
+    parameter PAYLOAD_FIFO_DEPTH = 2048,
+    parameter HEADER_FIFO_DEPTH = 8
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    // a UDP datagram without its length and checksum
+    input  wire        s_udp_hdr_valid,
+    output wire        s_udp_hdr_ready,
+    input  wire [47:0] s_eth_dest_mac,
+    input  wire [47:0] s_eth_src_mac,
+    input  wire [15:0] s_eth_type,
+    input  wire [3:0]  s_ip_version,
+    input  wire [3:0]  s_ip_ihl,
+    input  wire [5:0]  s_ip_dscp,
+    input  wire [1:0]  s_ip_ecn,
+    input  wire [15:0] s_ip_identification,
+    input  wire [2:0]  s_ip_flags,
+    input  wire [12:0] s_ip_fragment_offset,
+    input  wire [7:0]  s_ip_ttl,
+    input  wire [15:0] s_ip_header_checksum,
+    input  wire [31:0] s_ip_source_ip,
+    input  wire [31:0] s_ip_dest_ip,
+    input  wire [15:0] s_udp_source_port,
+    input  wire [15:0] s_udp_dest_port,
+    input  wire [7:0]  s_udp_payload_axis_tdata,
+    input  wire        s_udp_payload_axis_tvalid,
+    output wire        s_udp_payload_axis_tready,
+    input  wire        s_udp_payload_axis_tlast,
+    input  wire        s_udp_payload_axis_tuser,
+
+    // the same datagram with its length and checksum filled in
+    output wire        m_udp_hdr_valid,
+    input  wire        m_udp_hdr_ready,
+    output wire [47:0] m_eth_dest_mac,
+    output wire [47:0] m_eth_src_mac,
+    output wire [15:0] m_eth_type,
+    output wire [3:0]  m_ip_version,
+    output wire [3:0]  m_ip_ihl,
+    output wire [5:0]  m_ip_dscp,
+    output wire [1:0]  m_ip_ecn,
+    output wire [15:0] m_ip_length,
+    output wire [15:0] m_ip_identification,
+    output wire [2:0]  m_ip_flags,
+    output wire [12:0] m_ip_fragment_offset,
+    output wire [7:0]  m_ip_ttl,
+    output wire [7:0]  m_ip_protocol,
+    output wire [15:0] m_ip_header_checksum,
+    output wire [31:0] m_ip_source_ip,
+    output wire [31:0] m_ip_dest_ip,
+    output wire [15:0] m_udp_source_port,
+    output wire [15:0] m_udp_dest_port,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum,
+    output wire [7:0]  m_udp_payload_axis_tdata,
+    output wire        m_udp_payload_axis_tvalid,
+    input  wire        m_udp_payload_axis_tready,
+    output wire        m_udp_payload_axis_tlast,
+    output wire        m_udp_payload_axis_tuser,
+
+    output wire        busy
+);
+
+localparam HEADER_FIFO_ADDR_WIDTH = $clog2(HEADER_FIFO_DEPTH);
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_SUM_HEADER_1 = 3'd1,
+    STATE_SUM_HEADER_2 = 3'd2,
+    STATE_SUM_HEADER_3 = 3'd3,
+    STATE_SUM_PAYLOAD = 3'd4,
+    STATE_FINISH_SUM = 3'd5;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg store_udp_hdr;
+reg shift_payload_in;
+reg [16:0] checksum_part;
+
+reg [15:0] frame_ptr_reg = 16'd0, frame_ptr_next;
+reg [31:0] checksum_reg = 32'd0, checksum_next;
+
+// the input header, kept while the payload is summed
+reg [47:0] eth_dest_mac_reg = 48'd0;
+reg [47:0] eth_src_mac_reg = 48'd0;
+reg [15:0] eth_type_reg = 16'd0;
+reg [3:0]  ip_version_reg = 4'd0;
+reg [3:0]  ip_ihl_reg = 4'd0;
+reg [5:0]  ip_dscp_reg = 6'd0;
+reg [1:0]  ip_ecn_reg = 2'd0;
+reg [15:0] ip_identification_reg = 16'd0;
+reg [2:0]  ip_flags_reg = 3'd0;
+reg [12:0] ip_fragment_offset_reg = 13'd0;
+reg [7:0]  ip_ttl_reg = 8'd0;
+reg [15:0] ip_header_checksum_reg = 16'd0;
+reg [31:0] ip_source_ip_reg = 32'd0;
+reg [31:0] ip_dest_ip_reg = 32'd0;
+reg [15:0] udp_source_port_reg = 16'd0;
+reg [15:0] udp_dest_port_reg = 16'd0;
+
+reg hdr_valid_reg = 1'b0, hdr_valid_next;
+
+reg s_udp_hdr_ready_reg = 1'b0, s_udp_hdr_ready_next;
+
+reg busy_reg = 1'b0;
+
+assign s_udp_hdr_ready = s_udp_hdr_ready_reg;
+assign busy = busy_reg;
+
+// the payload FIFO: it takes the payload only while it is summed
+wire s_udp_payload_fifo_tready;
+
+axis_fifo #(
+    .DEPTH(PAYLOAD_FIFO_DEPTH)
+) payload_fifo (
+    .clk(clk),
+    .rst(rst),
+    .s_axis_tdata(s_udp_payload_axis_tdata),
+    .s_axis_tvalid(s_udp_payload_axis_tvalid && shift_payload_in),
+    .s_axis_tready(s_udp_payload_fifo_tready),
+    .s_axis_tlast(s_udp_payload_axis_tlast),
+    .s_axis_tuser(s_udp_payload_axis_tuser),
+    .m_axis_tdata(m_udp_payload_axis_tdata),
+    .m_axis_tvalid(m_udp_payload_axis_tvalid),
+    .m_axis_tready(m_udp_payload_axis_tready),
+    .m_axis_tlast(m_udp_payload_axis_tlast),
+    .m_axis_tuser(m_udp_payload_axis_tuser)
+);
+
+assign s_udp_payload_axis_tready = s_udp_payload_fifo_tready && shift_payload_in;
+
+// the header FIFO: one record per summed datagram, its length and checksum included
+localparam HDR_WIDTH = 48 + 48 + 16 + 4 + 4 + 6 + 2 + 16 + 3 + 13 + 8 + 16 + 32 + 32 + 16 + 16 + 16 + 16;
+
+reg [HEADER_FIFO_ADDR_WIDTH:0] header_fifo_wr_ptr_reg = {HEADER_FIFO_ADDR_WIDTH+1{1'b0}}, header_fifo_wr_ptr_next;
+reg [HEADER_FIFO_ADDR_WIDTH:0] header_fifo_rd_ptr_reg = {HEADER_FIFO_ADDR_WIDTH+1{1'b0}}, header_fifo_rd_ptr_next;
+reg [HDR_WIDTH-1:0] header_mem [(2**HEADER_FIFO_ADDR_WIDTH)-1:0];
+
+reg [47:0] m_eth_dest_mac_reg = 48'd0;
+reg [47:0] m_eth_src_mac_reg = 48'd0;
+reg [15:0] m_eth_type_reg = 16'd0;
+reg [3:0]  m_ip_version_reg = 4'd0;
+reg [3:0]  m_ip_ihl_reg = 4'd0;
+reg [5:0]  m_ip_dscp_reg = 6'd0;
+reg [1:0]  m_ip_ecn_reg = 2'd0;
+reg [15:0] m_ip_identification_reg = 16'd0;
+reg [2:0]  m_ip_flags_reg = 3'd0;
+reg [12:0] m_ip_fragment_offset_reg = 13'd0;
+reg [7:0]  m_ip_ttl_reg = 8'd0;
+reg [15:0] m_ip_header_checksum_reg = 16'd0;
+reg [31:0] m_ip_source_ip_reg = 32'd0;
+reg [31:0] m_ip_dest_ip_reg = 32'd0;
+reg [15:0] m_udp_source_port_reg = 16'd0;
+reg [15:0] m_udp_dest_port_reg = 16'd0;
+reg [15:0] m_udp_length_reg = 16'd0;
+reg [15:0] m_udp_checksum_reg = 16'd0;
+
+reg m_udp_hdr_valid_reg = 1'b0, m_udp_hdr_valid_next;
+
+// full when the pointers differ in the top bit only, empty when they are equal
+wire header_fifo_full = (header_fifo_wr_ptr_reg[HEADER_FIFO_ADDR_WIDTH] != header_fifo_rd_ptr_reg[HEADER_FIFO_ADDR_WIDTH]) &&
+                        (header_fifo_wr_ptr_reg[HEADER_FIFO_ADDR_WIDTH-1:0] == header_fifo_rd_ptr_reg[HEADER_FIFO_ADDR_WIDTH-1:0]);
+wire header_fifo_empty = header_fifo_wr_ptr_reg == header_fifo_rd_ptr_reg;
+wire header_fifo_ready = !header_fifo_full;
+
+reg header_fifo_write;
+reg header_fifo_read;
+
+assign m_udp_hdr_valid = m_udp_hdr_valid_reg;
+assign m_eth_dest_mac = m_eth_dest_mac_reg;
+assign m_eth_src_mac = m_eth_src_mac_reg;
+assign m_eth_type = m_eth_type_reg;
+assign m_ip_version = m_ip_version_reg;
+assign m_ip_ihl = m_ip_ihl_reg;
+assign m_ip_dscp = m_ip_dscp_reg;
+assign m_ip_ecn = m_ip_ecn_reg;
+assign m_ip_length = m_udp_length_reg + 16'd20;
+assign m_ip_identification = m_ip_identification_reg;
+assign m_ip_flags = m_ip_flags_reg;
+assign m_ip_fragment_offset = m_ip_fragment_offset_reg;
+assign m_ip_ttl = m_ip_ttl_reg;
+assign m_ip_protocol = 8'h11;
+assign m_ip_header_checksum = m_ip_header_checksum_reg;
+assign m_ip_source_ip = m_ip_source_ip_reg;
+assign m_ip_dest_ip = m_ip_dest_ip_reg;
+assign m_udp_source_port = m_udp_source_port_reg;
+assign m_udp_dest_port = m_udp_dest_port_reg;
+assign m_udp_length = m_udp_length_reg;
+assign m_udp_checksum = m_udp_checksum_reg;
+
+// write a record when a sum is finished
+always @* begin
+    header_fifo_write = 1'b0;
+    header_fifo_wr_ptr_next = header_fifo_wr_ptr_reg;
+    if (hdr_valid_reg && !header_fifo_full) begin
+        header_fifo_write = 1'b1;
+        header_fifo_wr_ptr_next = header_fifo_wr_ptr_reg + 1;
+    end
+end
+
+always @(posedge clk) begin
+    header_fifo_wr_ptr_reg <= header_fifo_wr_ptr_next;
+    if (header_fifo_write) begin
+        header_mem[header_fifo_wr_ptr_reg[HEADER_FIFO_ADDR_WIDTH-1:0]] <= {
+            eth_dest_mac_reg, eth_src_mac_reg, eth_type_reg, ip_version_reg, ip_ihl_reg, ip_dscp_reg, ip_ecn_reg,
+            ip_identification_reg, ip_flags_reg, ip_fragment_offset_reg, ip_ttl_reg, ip_header_checksum_reg,
+            ip_source_ip_reg, ip_dest_ip_reg, udp_source_port_reg, udp_dest_port_reg, frame_ptr_reg,
+            checksum_reg[15:0]};
+    end
+    if (rst) begin
+        header_fifo_wr_ptr_reg <= {HEADER_FIFO_ADDR_WIDTH+1{1'b0}};
+    end
+end
+
+// read a record into the output registers when they are free or being taken
+always @* begin
+    header_fifo_read = 1'b0;
+    header_fifo_rd_ptr_next = header_fifo_rd_ptr_reg;
+    m_udp_hdr_valid_next = m_udp_hdr_valid_reg;
+    if (m_udp_hdr_ready || !m_udp_hdr_valid) begin
+        if (!header_fifo_empty) begin
+            header_fifo_read = 1'b1;
+            m_udp_hdr_valid_next = 1'b1;
+            header_fifo_rd_ptr_next = header_fifo_rd_ptr_reg + 1;
+        end else begin
+            m_udp_hdr_valid_next = 1'b0;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    header_fifo_rd_ptr_reg <= header_fifo_rd_ptr_next;
+    m_udp_hdr_valid_reg <= m_udp_hdr_valid_next;
+    if (header_fifo_read) begin
+        {m_eth_dest_mac_reg, m_eth_src_mac_reg, m_eth_type_reg, m_ip_version_reg, m_ip_ihl_reg, m_ip_dscp_reg,
+         m_ip_ecn_reg, m_ip_identification_reg, m_ip_flags_reg, m_ip_fragment_offset_reg, m_ip_ttl_reg,
+         m_ip_header_checksum_reg, m_ip_source_ip_reg, m_ip_dest_ip_reg, m_udp_source_port_reg,
+         m_udp_dest_port_reg, m_udp_length_reg, m_udp_checksum_reg} <=
+            header_mem[header_fifo_rd_ptr_reg[HEADER_FIFO_ADDR_WIDTH-1:0]];
+    end
+    if (rst) begin
+        header_fifo_rd_ptr_reg <= {HEADER_FIFO_ADDR_WIDTH+1{1'b0}};
+        m_udp_hdr_valid_reg <= 1'b0;
+    end
+end
+
+// the sum: pseudo header, UDP header and payload, in a 32-bit accumulator folded at the end
+always @* begin
+    state_next = STATE_IDLE;
+
+    s_udp_hdr_ready_next = 1'b0;
+
+    store_udp_hdr = 1'b0;
+    shift_payload_in = 1'b0;
+    checksum_part = 17'd0;
+
+    frame_ptr_next = frame_ptr_reg;
+    checksum_next = checksum_reg;
+
+    hdr_valid_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            // a new datagram, when there is room for its record; not while the last record is
+            // being written, because header_fifo_full does not count it yet
+            s_udp_hdr_ready_next = header_fifo_ready;
+            if (s_udp_hdr_ready && s_udp_hdr_valid) begin
+                store_udp_hdr = 1'b1;
+                frame_ptr_next = 16'd0;
+                // the protocol (0011) and the 8 header bytes, counted once in each length field
+                checksum_next = 32'h0011 + 32'h0010;
+                s_udp_hdr_ready_next = 1'b0;
+                state_next = STATE_SUM_HEADER_1;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_SUM_HEADER_1: begin
+            checksum_next = checksum_reg + ip_source_ip_reg[31:16] + ip_source_ip_reg[15:0];
+            state_next = STATE_SUM_HEADER_2;
+        end
+        STATE_SUM_HEADER_2: begin
+            checksum_next = checksum_reg + ip_dest_ip_reg[31:16] + ip_dest_ip_reg[15:0];
+            state_next = STATE_SUM_HEADER_3;
+        end
+        STATE_SUM_HEADER_3: begin
+            checksum_next = checksum_reg + udp_source_port_reg + udp_dest_port_reg;
+            frame_ptr_next = 16'd8;
+            state_next = STATE_SUM_PAYLOAD;
+        end
+        STATE_SUM_PAYLOAD: begin
+            // every byte in its half, plus 2: one for each of the two length fields
+            shift_payload_in = 1'b1;
+            if (s_udp_payload_axis_tready && s_udp_payload_axis_tvalid) begin
+                if (frame_ptr_reg[0]) begin
+                    checksum_next = checksum_reg + {8'h00, s_udp_payload_axis_tdata} + 2;
+                end else begin
+                    checksum_next = checksum_reg + {s_udp_payload_axis_tdata, 8'h00} + 2;
+                end
+                frame_ptr_next = frame_ptr_reg + 16'd1;
+                if (s_udp_payload_axis_tlast) begin
+                    state_next = STATE_FINISH_SUM;
+                end else begin
+                    state_next = STATE_SUM_PAYLOAD;
+                end
+            end else begin
+                state_next = STATE_SUM_PAYLOAD;
+            end
+        end
+        STATE_FINISH_SUM: begin
+            // fold the upper half in, then its carry, and complement
+            checksum_part = checksum_reg[15:0] + checksum_reg[31:16];
+            checksum_next = ~(checksum_part[15:0] + checksum_part[16]);
+            hdr_valid_next = 1'b1;
+            state_next = STATE_IDLE;
+        end
+        default: ;
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    s_udp_hdr_ready_reg <= s_udp_hdr_ready_next;
+    hdr_valid_reg <= hdr_valid_next;
+    busy_reg <= state_next != STATE_IDLE;
+
+    frame_ptr_reg <= frame_ptr_next;
+    checksum_reg <= checksum_next;
+
+    if (store_udp_hdr) begin
+        eth_dest_mac_reg <= s_eth_dest_mac;
+        eth_src_mac_reg <= s_eth_src_mac;
+        eth_type_reg <= s_eth_type;
+        ip_version_reg <= s_ip_version;
+        ip_ihl_reg <= s_ip_ihl;
+        ip_dscp_reg <= s_ip_dscp;
+        ip_ecn_reg <= s_ip_ecn;
+        ip_identification_reg <= s_ip_identification;
+        ip_flags_reg <= s_ip_flags;
+        ip_fragment_offset_reg <= s_ip_fragment_offset;
+        ip_ttl_reg <= s_ip_ttl;
+        ip_header_checksum_reg <= s_ip_header_checksum;
+        ip_source_ip_reg <= s_ip_source_ip;
+        ip_dest_ip_reg <= s_ip_dest_ip;
+        udp_source_port_reg <= s_udp_source_port;
+        udp_dest_port_reg <= s_udp_dest_port;
+    end
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        s_udp_hdr_ready_reg <= 1'b0;
+        hdr_valid_reg <= 1'b0;
+        busy_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+The `axis_fifo` instance is like the one inside `axis_fifo`'s own problem, with the input valid written as `s_udp_payload_axis_tvalid && shift_payload_in`.
+
+@@ hint
+The two blocks replace the stubs in the starter, each an `always @*` with its defaults first. The write needs one `if`; the read needs an `if` with an `if ... else` inside.
+
+For the testbench: with `HEADER_FIFO_DEPTH(2)` the generator holds three records before it stops, so it takes four datagrams to see it stop, and to see whether it stops in time.
+
+@@ hint
+```verilog
+always @* begin
+    header_fifo_write = 1'b0;
+    header_fifo_wr_ptr_next = header_fifo_wr_ptr_reg;
+    if (hdr_valid_reg && !header_fifo_full) begin
+        header_fifo_write = 1'b1;
+        header_fifo_wr_ptr_next = header_fifo_wr_ptr_reg + 1;
+    end
+end
+```

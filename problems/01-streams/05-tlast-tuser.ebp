@@ -1,0 +1,772 @@
+@@ meta
+title: Frames: tlast, tuser and the length of a frame
+top: axis_frame_len
+clock: clk
+source: lib/axis/rtl/axis_frame_len.v measures frames on its monitor_axis_* inputs the same way; the bad-frame flag follows rtl/axis_gmii_rx.v, which raises m_axis_tuser with tlast on a frame that failed its checks.
+
+@@ lesson
+## A stream of frames
+
+A stream of bytes becomes a stream of frames with one extra wire, `tlast`, which is high with the last byte of each frame. verilog-ethernet adds a second one, `tuser`, and gives it a fixed meaning on the last byte: **this frame is bad**. The MAC receiver raises it with `tlast` when a frame's checksum is wrong or the PHY reported an error, and every block downstream either drops such a frame or passes the flag on.
+
+A lot of the core needs to know how long a frame was. The MAC refuses frames shorter than 64 bytes; IP compares its length field with the bytes that actually arrived. This problem's module measures that: it watches a stream and, after each frame, reports its length and whether it was flagged bad.
+
+## Counting the bytes of one frame
+
+Every handshake adds one to the length of the frame in progress. When the handshake carries `tlast`, the frame is complete, and the module raises `frame_len_valid` for one cycle:
+
+```verilog
+always @* begin
+    frame_len_next = frame_len_reg;
+    frame_len_valid_next = 1'b0;
+    if (frame_len_valid_reg) frame_len_next = 0;      // the last frame was reported: start again
+    if (monitor_axis_tvalid && monitor_axis_tready) begin
+        frame_len_next = frame_len_next + 1;            // this byte counts
+        if (monitor_axis_tlast) frame_len_valid_next = 1'b1;
+    end
+end
+```
+
+Look at the two `if` statements and their order. In the cycle where the last frame is being reported, the counter must start again from 0. But a byte of the *next* frame can arrive in that very cycle. Because the restart comes first and the add second, and the add builds on `frame_len_next` rather than on `frame_len_reg`, that byte still counts: the new frame starts at 1.
+
+Here a 3-byte frame is followed straight away by the next one:
+
+```wave
+clk        ppppppp
+valid      0111111
+tlast      0001000
+len        =.===== 0 1 2 3 1 2
+len_valid  0000100
+```
+
+The last byte of the first frame moves in cycle 3. In cycle 4 `len_valid` is high and `len` shows 3, the finished frame; the first byte of the next frame moves in that same cycle, so `len` is 1 in cycle 5, not 0.
+
+## The bad-frame flag
+
+`tuser` matters only on the last byte. A source may leave other values on it in the middle of a frame; verilog-ethernet's convention is that only the value with `tlast` decides. So the module copies it once, on the `tlast` handshake:
+
+```verilog
+if (monitor_axis_tvalid && monitor_axis_tready && monitor_axis_tlast)
+    frame_bad_next = monitor_axis_tuser;      // only the last byte's tuser
+```
+
+`frame_bad` is high only together with `frame_len_valid`.
+
+> **Rule:** `tuser` as a bad-frame flag is read on the handshake that carries `tlast`, never earlier.
+
+## Where it stops working
+
+Swap the two `if` statements, or add to `frame_len_reg` instead of to `frame_len_next`, and the result looks the same:
+
+```verilog
+if (monitor_axis_tvalid && monitor_axis_tready) frame_len_next = frame_len_reg + 1;
+if (frame_len_valid_reg) frame_len_next = 0;      // now this wins
+```
+
+It is right for every frame that has a gap in front of it, which is every frame in a gentle testbench. On a busy link frames arrive back to back, the byte that coincides with the report is thrown away, and every second frame comes out one byte short.
+
+## Why not reset the counter on tlast?
+
+You could clear the counter on the `tlast` handshake and keep the finished length in a separate register. That costs a second register. Showing the finished length in `frame_len` for exactly the one cycle where `frame_len_valid` is high, and counting on from there, needs only the counter itself, which is how the real module does it.
+
+## Testing frames
+
+The driver knows the length and the flag of every frame it sends, so keep them in a list and compare each report with the front of it:
+
+```verilog
+// on each report, pop the next expected frame
+if (frame_len_valid) begin
+    if (frame_len !== exp_len[rd] || frame_bad !== exp_bad[rd]) errors = errors + 1;
+    rd = rd + 1;
+end
+```
+
+Then aim at the corners: frames of one byte, frames back to back with no gap, `tuser` high in the middle of a good frame, and backpressure, including on the last byte. A small task that writes the expected values into the list and then sends the bytes makes each corner one line:
+
+```verilog
+frame(4, 0);    // four bytes, good
+frame(3, 0);    // straight after it: its first byte arrives during the report
+frame(1, 1);    // one byte, flagged bad
+```
+
+Because the task writes the expectation down before it sends anything, the testbench never works out a length from what the design did.
+
+**The plan for your testbench.** From the shell: the clock, `rst`, the input stream, the instance, the list of expected frames, the `frame` task and the check on each report. A ready value given per byte lets a story hold back the byte it chooses. Then: a one-byte frame, three frames back to back, a good frame with `tuser` high in the middle followed by a bad one, and a frame whose middle and last bytes both wait. At the end, check that every frame in the list was reported.
+
+## Summary
+
+- `tlast` ends a frame; `tuser` with `tlast` marks it bad.
+- Count every handshake; report on the cycle after the `tlast` handshake.
+- Restart first, then add, so that a byte arriving during the report is not lost.
+- Read `tuser` only on the last byte.
+- Test back-to-back frames, one-byte frames and `tuser` in the middle of a good frame.
+
+:::quiz
+A frame of one byte arrives in the cycle right after another frame ended. What does the module report for it?
+:::answer
+Length 1, one cycle after its byte moved. Its byte arrived while the previous frame was being reported, so the counter went from the restart value 0 straight to 1, and that byte also carried `tlast`.
+:::
+
+@@ task
+Build `axis_frame_len`: the measuring part of verilog-ethernet's module, for an 8-bit stream, plus a bad-frame flag.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `LEN_WIDTH` | 16 | width of `frame_len`, 1 or more; longer frames wrap |
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk`, `rst` | input | 1 | clock, synchronous reset |
+| `monitor_axis_tvalid`, `monitor_axis_tready`, `monitor_axis_tlast`, `monitor_axis_tuser` | input | 1 each | the stream being watched |
+| `frame_len` | output | `LEN_WIDTH` | length of the frame just finished, while `frame_len_valid` is high |
+| `frame_len_valid` | output | 1 | high for one cycle after each frame |
+| `frame_bad` | output | 1 | high with `frame_len_valid` when that frame was flagged bad |
+
+1. Every handshake (`tvalid` and `tready` high on a rising edge) adds one to the length of the frame in progress.
+2. After the handshake that carries `tlast`, `frame_len_valid` is high for one cycle, and `frame_len` shows the finished frame's length, its last byte included.
+3. In the cycle where `frame_len_valid` is high the count starts again from 0; a handshake in that same cycle counts as the first byte of the next frame.
+4. `frame_bad` is high together with `frame_len_valid` if `tuser` was high on the `tlast` handshake, and low at every other time. `tuser` on other bytes does not matter.
+5. `rst` clears the count and both flags.
+
+Why this module: the MAC's checks for short and long frames, and the latency lab's frame statistics, are built on it.
+
+## The testbench
+
+Module `tb`. Keep a list of the frames sent. Send frames back to back as well as with gaps, frames of one byte, and good frames with `tuser` high in the middle. The planted bugs are:
+
+- a module whose length leaves out the last byte
+- a module that marks a frame bad if `tuser` was high on any of its bytes
+- a module that loses the byte arriving in the cycle a length is reported
+- a module that counts every cycle with `tvalid` high, ready or not
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_frame_len #(
+    parameter LEN_WIDTH = 16
+) (
+    input  wire                 clk,
+    input  wire                 rst,
+    input  wire                 monitor_axis_tvalid,
+    input  wire                 monitor_axis_tready,
+    input  wire                 monitor_axis_tlast,
+    input  wire                 monitor_axis_tuser,
+    output wire [LEN_WIDTH-1:0] frame_len,
+    output wire                 frame_len_valid,
+    output wire                 frame_bad
+);
+
+// Your code here: frame_len_reg, frame_len_valid_reg and frame_bad_reg with their _next
+// values, an always @* block (restart first, then add), and a clocked block.
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_frame_len #(
+    parameter LEN_WIDTH = 16
+) (
+    input  wire                 clk,
+    input  wire                 rst,
+    input  wire                 monitor_axis_tvalid,
+    input  wire                 monitor_axis_tready,
+    input  wire                 monitor_axis_tlast,
+    input  wire                 monitor_axis_tuser,
+    output wire [LEN_WIDTH-1:0] frame_len,
+    output wire                 frame_len_valid,
+    output wire                 frame_bad
+);
+
+reg [LEN_WIDTH-1:0] frame_len_reg = 0,          frame_len_next;
+reg                 frame_len_valid_reg = 1'b0, frame_len_valid_next;
+reg                 frame_bad_reg = 1'b0,       frame_bad_next;
+
+assign frame_len = frame_len_reg;
+assign frame_len_valid = frame_len_valid_reg;
+assign frame_bad = frame_bad_reg;
+
+always @* begin
+    frame_len_next = frame_len_reg;
+    frame_len_valid_next = 1'b0;
+    frame_bad_next = 1'b0;
+
+    // the last frame has been reported: start counting again
+    if (frame_len_valid_reg) begin
+        frame_len_next = 0;
+    end
+
+    // every handshake counts, including one in the cycle of a report
+    if (monitor_axis_tvalid && monitor_axis_tready) begin
+        frame_len_next = frame_len_next + 1;
+        if (monitor_axis_tlast) begin
+            frame_len_valid_next = 1'b1;
+            frame_bad_next = monitor_axis_tuser;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    frame_len_reg <= frame_len_next;
+    frame_len_valid_reg <= frame_len_valid_next;
+    frame_bad_reg <= frame_bad_next;
+
+    if (rst) begin
+        frame_len_reg <= 0;
+        frame_len_valid_reg <= 1'b0;
+        frame_bad_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk   = 1'b0;
+reg         rst   = 1'b0;
+reg         valid = 1'b0;
+reg         ready = 1'b1;
+reg         last  = 1'b0;
+reg         user  = 1'b0;
+wire [15:0] frame_len;
+wire        frame_len_valid;
+wire        frame_bad;
+
+integer errors = 0;
+
+axis_frame_len #(.LEN_WIDTH(16)) dut (
+    .clk(clk), .rst(rst),
+    .monitor_axis_tvalid(valid), .monitor_axis_tready(ready),
+    .monitor_axis_tlast(last), .monitor_axis_tuser(user),
+    .frame_len(frame_len), .frame_len_valid(frame_len_valid), .frame_bad(frame_bad)
+);
+
+always #4 clk = ~clk;
+
+// the frames sent, in order: length and bad flag
+reg [15:0] exp_len [0:15];
+reg        exp_bad [0:15];
+integer wr = 0, rd = 0;
+
+always @(negedge clk) begin
+    if (frame_len_valid) begin
+        if (frame_len !== exp_len[rd] || frame_bad !== exp_bad[rd]) begin
+            $display("t=%0d ns: frame %0d reported as %0d bytes, bad=%b; sent %0d bytes, bad=%b",
+                     $time, rd, frame_len, frame_bad, exp_len[rd], exp_bad[rd]);
+            errors = errors + 1;
+        end
+        rd = rd + 1;
+    end
+end
+
+// one byte, held until taken; the receiver's ready is given per byte
+task byte_out;
+    input l;
+    input u;
+    input r;
+    begin
+        valid = 1'b1; last = l; user = u; ready = r;
+        @(negedge clk);
+        while (!ready) begin
+            ready = 1'b1;     // waited one cycle; take it now
+            @(negedge clk);
+        end
+    end
+endtask
+
+task frame;
+    input integer length;
+    input         bad;
+    input integer tuser_at;   // a byte in the middle with tuser high, or -1
+    input integer stall_at;   // a byte the receiver makes wait, or -1
+    integer k;
+    begin
+        exp_len[wr] = length; exp_bad[wr] = bad; wr = wr + 1;
+        for (k = 0; k < length; k = k + 1)
+            byte_out(k == length - 1, (k == length - 1) ? bad : (k == tuser_at), k != stall_at);
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    @(negedge clk);
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+
+    // three frames back to back, with no gap: the byte arriving during each report must count
+    frame(4, 0, -1, -1);
+    frame(3, 0, -1, -1);
+    frame(1, 0, -1, -1);
+    // a good frame with tuser high in the middle, then a bad one
+    frame(5, 0, 2, -1);
+    frame(2, 1, -1, -1);
+    // a frame whose middle byte and last byte both wait: waiting cycles do not count
+    frame(4, 0, -1, 1);
+    frame(3, 0, -1, 2);
+    valid = 1'b0; last = 1'b0; user = 1'b0; ready = 1'b1;
+    repeat (3) @(negedge clk);
+
+    if (rd != wr) begin
+        $display("%0d frames reported, %0d sent", rd, wr);
+        errors = errors + 1;
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The order inside the `always @*` block is the heart of it: restart first, then add on top of `frame_len_next`. That way a byte arriving in the reporting cycle starts the new frame at 1 instead of vanishing. `frame_bad` is copied only on the `tlast` handshake and is 0 at every other time, so it can only be high together with `frame_len_valid`.
+
+The model testbench keeps the length and flag of every frame it sends and checks each report against them:
+
+- **Every length** catches the module that leaves out the last byte.
+- **Three frames back to back** catch the module that loses the byte arriving during a report: the second and third come out one short.
+- **A good frame with `tuser` high on its third byte** catches the module that marks a frame bad on any byte.
+- **A middle byte and a last byte that wait a cycle** catch the module that counts `tvalid` without `tready`.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk   = 1'b0;
+reg         rst   = 1'b0;
+reg         valid = 1'b0;
+reg         ready = 1'b0;
+reg         last  = 1'b0;
+reg         user  = 1'b0;
+wire [15:0] len16;
+wire [3:0]  len4;
+wire        v16, v4, bad16, bad4;
+
+// a wide counter and a 4-bit one that wraps on frames longer than 15 bytes
+axis_frame_len #(.LEN_WIDTH(16)) dut16 (
+    .clk(clk), .rst(rst),
+    .monitor_axis_tvalid(valid), .monitor_axis_tready(ready),
+    .monitor_axis_tlast(last), .monitor_axis_tuser(user),
+    .frame_len(len16), .frame_len_valid(v16), .frame_bad(bad16));
+axis_frame_len #(.LEN_WIDTH(4)) dut4 (
+    .clk(clk), .rst(rst),
+    .monitor_axis_tvalid(valid), .monitor_axis_tready(ready),
+    .monitor_axis_tlast(last), .monitor_axis_tuser(user),
+    .frame_len(len4), .frame_len_valid(v4), .frame_bad(bad4));
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer checks = 0;
+integer n, len, k;
+integer seed = 105;
+integer bp = 0;            // ready low one cycle in bp + 1 (never when 0)
+integer gap_chance = 0;    // a gap before a frame one time in gap_chance + 1 (never when 0)
+
+// model: the list of frames sent (length and flag), and the moment each must be reported:
+// on the cycle after the handshake that carried its last byte
+reg [15:0] exp_len [0:4095];
+reg        exp_bad [0:4095];
+integer wr = 0, rd = 0;
+reg     due = 1'b0;           // a report is due in the cycle that starts with this edge
+integer due_index = 0;
+
+always @(posedge clk) begin
+    if (rst) begin
+        due = 1'b0;
+        rd = wr;
+    end else begin
+        due = valid && ready && last;
+        due_index = rd;
+        if (due) rd = rd + 1;
+    end
+end
+
+always @(negedge clk) begin
+    checks = checks + 1;
+    if (due) begin
+        if (v16 !== 1'b1 || len16 !== exp_len[due_index] || bad16 !== exp_bad[due_index] ||
+            v4 !== 1'b1 || len4 !== exp_len[due_index][3:0] || bad4 !== exp_bad[due_index]) begin
+            if (errors < 6)
+                $display("t=%0d ns: frame %0d: reported %0d/%0d bad=%b/%b valid=%b/%b, sent %0d bytes bad=%b",
+                         $time, due_index, len16, len4, bad16, bad4, v16, v4, exp_len[due_index], exp_bad[due_index]);
+            errors = errors + 1;
+        end
+    end else if (v16 !== 1'b0 || v4 !== 1'b0 || bad16 !== 1'b0 || bad4 !== 1'b0) begin
+        if (errors < 6)
+            $display("t=%0d ns: a report or a bad flag when none was due (valid %b/%b, bad %b/%b)",
+                     $time, v16, v4, bad16, bad4);
+        errors = errors + 1;
+    end
+end
+
+// the driver: one byte, offered until a rising edge has seen ready high
+task byte_out;
+    input l;
+    input u;
+    begin
+        valid = 1'b1; last = l; user = u;
+        ready = (bp == 0) || ($unsigned($random(seed)) % (bp + 1)) != 0;
+        @(negedge clk);
+        while (!ready) begin
+            ready = (bp == 0) || ($unsigned($random(seed)) % (bp + 1)) != 0;
+            @(negedge clk);
+        end
+    end
+endtask
+
+task frame;
+    input integer length;
+    input         bad;
+    integer j;
+    begin
+        exp_len[wr] = length; exp_bad[wr] = bad; wr = wr + 1;
+        for (j = 0; j < length; j = j + 1)
+            byte_out(j == length - 1, (j == length - 1) ? bad : ($unsigned($random(seed)) % 3 == 0));
+    end
+endtask
+
+task gap;
+    input integer cycles;
+    begin
+        valid = 1'b0; last = 1'b0; user = 1'b1;     // tuser without tvalid means nothing
+        ready = 1'b1;
+        repeat (cycles) @(negedge clk);
+        user = 1'b0;
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    rst = 1'b1;
+    repeat (2) @(negedge clk);
+    rst = 1'b0;
+
+    // directed: back to back one-byte frames, then longer ones with no gaps
+    bp = 0;
+    frame(1, 0); frame(1, 1); frame(1, 0);
+    frame(3, 0); frame(2, 1); frame(5, 0);
+    gap(2);
+    // directed: frames that wrap the 4-bit counter
+    frame(16, 0); frame(17, 1); frame(31, 0);
+    gap(1);
+    // directed: waiting bytes, with backpressure on every byte including the last
+    bp = 1;
+    frame(6, 0); frame(1, 1); frame(4, 0);
+    gap(3);
+
+    // random: lengths 1 to 40, gaps or none, backpressure of every strength
+    for (n = 0; n < 400; n = n + 1) begin
+        bp = n % 4;
+        gap_chance = (n / 4) % 3;
+        if (gap_chance != 0 && ($unsigned($random(seed)) % (gap_chance + 1)) == 0)
+            gap($unsigned($random(seed)) % 4 + 1);
+        len = $unsigned($random(seed)) % 40 + 1;
+        frame(len, ($unsigned($random(seed)) % 4) == 0);
+    end
+    gap(3);
+
+    // a reset in the middle of a frame drops it; counting starts again
+    bp = 0;
+    valid = 1'b1; last = 1'b0; user = 1'b0; ready = 1'b1;
+    repeat (3) @(negedge clk);
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+    frame(7, 1);
+    gap(3);
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches in %0d checks", errors, checks);
+    $finish;
+end
+
+endmodule
+
+@@ mutant The length leaves out the last byte
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_frame_len #(
+    parameter LEN_WIDTH = 16
+) (
+    input  wire                 clk,
+    input  wire                 rst,
+    input  wire                 monitor_axis_tvalid,
+    input  wire                 monitor_axis_tready,
+    input  wire                 monitor_axis_tlast,
+    input  wire                 monitor_axis_tuser,
+    output wire [LEN_WIDTH-1:0] frame_len,
+    output wire                 frame_len_valid,
+    output wire                 frame_bad
+);
+
+reg [LEN_WIDTH-1:0] frame_len_reg = 0,          frame_len_next;
+reg                 frame_len_valid_reg = 1'b0, frame_len_valid_next;
+reg                 frame_bad_reg = 1'b0,       frame_bad_next;
+
+assign frame_len = frame_len_reg;
+assign frame_len_valid = frame_len_valid_reg;
+assign frame_bad = frame_bad_reg;
+
+always @* begin
+    frame_len_next = frame_len_reg;
+    frame_len_valid_next = 1'b0;
+    frame_bad_next = 1'b0;
+
+    if (frame_len_valid_reg) begin
+        frame_len_next = 0;
+    end
+
+    if (monitor_axis_tvalid && monitor_axis_tready) begin
+        if (monitor_axis_tlast) begin
+            frame_len_valid_next = 1'b1;
+            frame_bad_next = monitor_axis_tuser;
+        end else begin
+            frame_len_next = frame_len_next + 1;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    frame_len_reg <= frame_len_next;
+    frame_len_valid_reg <= frame_len_valid_next;
+    frame_bad_reg <= frame_bad_next;
+
+    if (rst) begin
+        frame_len_reg <= 0;
+        frame_len_valid_reg <= 1'b0;
+        frame_bad_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant A frame is marked bad if tuser was high on any of its bytes, not only the last
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_frame_len #(
+    parameter LEN_WIDTH = 16
+) (
+    input  wire                 clk,
+    input  wire                 rst,
+    input  wire                 monitor_axis_tvalid,
+    input  wire                 monitor_axis_tready,
+    input  wire                 monitor_axis_tlast,
+    input  wire                 monitor_axis_tuser,
+    output wire [LEN_WIDTH-1:0] frame_len,
+    output wire                 frame_len_valid,
+    output wire                 frame_bad
+);
+
+reg [LEN_WIDTH-1:0] frame_len_reg = 0,          frame_len_next;
+reg                 frame_len_valid_reg = 1'b0, frame_len_valid_next;
+reg                 frame_bad_reg = 1'b0,       frame_bad_next;
+reg                 seen_user_reg = 1'b0,       seen_user_next;
+
+assign frame_len = frame_len_reg;
+assign frame_len_valid = frame_len_valid_reg;
+assign frame_bad = frame_bad_reg;
+
+always @* begin
+    frame_len_next = frame_len_reg;
+    frame_len_valid_next = 1'b0;
+    frame_bad_next = 1'b0;
+    seen_user_next = seen_user_reg;
+
+    if (frame_len_valid_reg) begin
+        frame_len_next = 0;
+    end
+
+    if (monitor_axis_tvalid && monitor_axis_tready) begin
+        frame_len_next = frame_len_next + 1;
+        if (monitor_axis_tlast) begin
+            frame_len_valid_next = 1'b1;
+            frame_bad_next = seen_user_reg || monitor_axis_tuser;
+            seen_user_next = 1'b0;
+        end else if (monitor_axis_tuser) begin
+            seen_user_next = 1'b1;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    frame_len_reg <= frame_len_next;
+    frame_len_valid_reg <= frame_len_valid_next;
+    frame_bad_reg <= frame_bad_next;
+    seen_user_reg <= seen_user_next;
+
+    if (rst) begin
+        frame_len_reg <= 0;
+        frame_len_valid_reg <= 1'b0;
+        frame_bad_reg <= 1'b0;
+        seen_user_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The byte that arrives in the cycle a length is reported is lost: the restart comes after the add
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_frame_len #(
+    parameter LEN_WIDTH = 16
+) (
+    input  wire                 clk,
+    input  wire                 rst,
+    input  wire                 monitor_axis_tvalid,
+    input  wire                 monitor_axis_tready,
+    input  wire                 monitor_axis_tlast,
+    input  wire                 monitor_axis_tuser,
+    output wire [LEN_WIDTH-1:0] frame_len,
+    output wire                 frame_len_valid,
+    output wire                 frame_bad
+);
+
+reg [LEN_WIDTH-1:0] frame_len_reg = 0,          frame_len_next;
+reg                 frame_len_valid_reg = 1'b0, frame_len_valid_next;
+reg                 frame_bad_reg = 1'b0,       frame_bad_next;
+
+assign frame_len = frame_len_reg;
+assign frame_len_valid = frame_len_valid_reg;
+assign frame_bad = frame_bad_reg;
+
+always @* begin
+    frame_len_next = frame_len_reg;
+    frame_len_valid_next = 1'b0;
+    frame_bad_next = 1'b0;
+
+    if (monitor_axis_tvalid && monitor_axis_tready) begin
+        frame_len_next = frame_len_reg + 1;
+        if (monitor_axis_tlast) begin
+            frame_len_valid_next = 1'b1;
+            frame_bad_next = monitor_axis_tuser;
+        end
+    end
+
+    if (frame_len_valid_reg) begin
+        frame_len_next = 0;
+    end
+end
+
+always @(posedge clk) begin
+    frame_len_reg <= frame_len_next;
+    frame_len_valid_reg <= frame_len_valid_next;
+    frame_bad_reg <= frame_bad_next;
+
+    if (rst) begin
+        frame_len_reg <= 0;
+        frame_len_valid_reg <= 1'b0;
+        frame_bad_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Counts every cycle with tvalid high, whether or not tready is
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_frame_len #(
+    parameter LEN_WIDTH = 16
+) (
+    input  wire                 clk,
+    input  wire                 rst,
+    input  wire                 monitor_axis_tvalid,
+    input  wire                 monitor_axis_tready,
+    input  wire                 monitor_axis_tlast,
+    input  wire                 monitor_axis_tuser,
+    output wire [LEN_WIDTH-1:0] frame_len,
+    output wire                 frame_len_valid,
+    output wire                 frame_bad
+);
+
+reg [LEN_WIDTH-1:0] frame_len_reg = 0,          frame_len_next;
+reg                 frame_len_valid_reg = 1'b0, frame_len_valid_next;
+reg                 frame_bad_reg = 1'b0,       frame_bad_next;
+
+assign frame_len = frame_len_reg;
+assign frame_len_valid = frame_len_valid_reg;
+assign frame_bad = frame_bad_reg;
+
+always @* begin
+    frame_len_next = frame_len_reg;
+    frame_len_valid_next = 1'b0;
+    frame_bad_next = 1'b0;
+
+    if (frame_len_valid_reg) begin
+        frame_len_next = 0;
+    end
+
+    if (monitor_axis_tvalid) begin
+        frame_len_next = frame_len_next + 1;
+    end
+    if (monitor_axis_tvalid && monitor_axis_tready && monitor_axis_tlast) begin
+        frame_len_valid_next = 1'b1;
+        frame_bad_next = monitor_axis_tuser;
+    end
+end
+
+always @(posedge clk) begin
+    frame_len_reg <= frame_len_next;
+    frame_len_valid_reg <= frame_len_valid_next;
+    frame_bad_reg <= frame_bad_next;
+
+    if (rst) begin
+        frame_len_reg <= 0;
+        frame_len_valid_reg <= 1'b0;
+        frame_bad_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+Three registers: the count, the one-cycle report flag, and the bad flag. In the combinational block, decide the restart before the add.
+
+@@ hint
+Default `frame_len_next` to `frame_len_reg` and both flags to 0. If `frame_len_valid_reg` is high, set `frame_len_next = 0`. Then, on a handshake, add one to `frame_len_next`, and if `tlast` is high, set the report flag and copy `tuser` into the bad flag. For the testbench: keep a list of the lengths and flags you send; send three frames back to back with no gap, a good frame with `tuser` high on a middle byte, and make a byte wait with `tready` low.
+
+@@ hint
+```verilog
+if (frame_len_valid_reg) frame_len_next = 0;
+if (monitor_axis_tvalid && monitor_axis_tready) begin
+    frame_len_next = frame_len_next + 1;
+    if (monitor_axis_tlast) begin frame_len_valid_next = 1'b1; frame_bad_next = monitor_axis_tuser; end
+end
+```

@@ -1,0 +1,1058 @@
+@@ meta
+title: An asynchronous FIFO: one pointer per clock
+top: fifo_async
+clock: wr_clk rd_clk
+uses: 08-sync-signal, 09-gray-counter
+time_limit: 2ms
+source: lib/axis/rtl/axis_async_fifo.v counts wr_ptr_gray_reg on the write clock and rd_ptr_gray_reg on the read clock, passes each through two synchronizer registers clocked by the other side, and tests full as wr_ptr_gray_reg == (rd_ptr_gray_sync2_reg ^ {2'b11, {ADDR_WIDTH-1{1'b0}}}).
+
+@@ lesson
+## Two clocks that tick at almost the same rate
+
+The receive half of the MAC is driven by the PHY: bytes arrive on the clock the PHY recovers from the cable, 125 MHz give or take 100 parts per million. Your logic runs on a 125 MHz clock of its own, made on the board. They are never the same clock. One period is 8.000 ns, the other perhaps 8.001 ns, and over a few thousand cycles their edges slide right past each other. Every byte has to cross from one to the other, and the crossing is an **asynchronous FIFO**: a FIFO whose write side and read side each run on their own clock.
+
+You have built every part already. The memory needs one change from `ram_sdp`: each port gets its own clock.
+
+```verilog
+always @(posedge wr_clk) begin
+    if (write) mem[wr_ptr[ADDR_WIDTH-1:0]] <= wr_data;
+end
+
+always @(posedge rd_clk) begin
+    if (read) rd_data_reg <= mem[rd_ptr[ADDR_WIDTH-1:0]];
+end
+```
+
+A block RAM's two ports are independent, so this is exactly what the hardware offers.
+
+## One pointer per side
+
+Each side owns its pointer and counts it on its own clock. That is the `gray_counter` from the last problem, one bit wider than the address as in the synchronous FIFO, counting the writes that actually happen:
+
+```verilog
+gray_counter #(.WIDTH(ADDR_WIDTH + 1)) wr_ptr_inst (
+    .clk(wr_clk), .rst(wr_rst), .inc(write),
+    .count_bin(wr_ptr), .count_gray(wr_ptr_gray)
+);
+```
+
+The binary count addresses the memory. The Gray count is what the other side gets to see, through a `sync_signal` clocked by the *other* side's clock:
+
+```verilog
+sync_signal #(.WIDTH(ADDR_WIDTH + 1), .N(2)) wr_ptr_sync_inst (
+    .clk(rd_clk), .in(wr_ptr_gray), .out(wr_ptr_gray_sync)
+);
+```
+
+The read side mirrors this: a `gray_counter` on `rd_clk` counting reads, and a `sync_signal` on `wr_clk` that carries `rd_ptr_gray` across.
+
+## Full and empty, each on its own side
+
+The read side decides `empty`, from its own pointer and its copy of the write pointer. Two Gray values are equal exactly when their binary values are, so `empty` is simply the two Gray pointers being equal.
+
+The write side decides `full`. In binary, full meant: top bits different, the rest equal. What does that look like in Gray? Work it for 3-bit pointers, a FIFO of 4 words, with the write pointer 4 ahead:
+
+| Read (binary) | Write (binary) | Read (Gray) | Write (Gray) |
+|---|---|---|---|
+| 000 | 100 | 000 | 110 |
+| 001 | 101 | 001 | 111 |
+| 010 | 110 | 011 | 101 |
+| 011 | 111 | 010 | 100 |
+
+Every row differs in the top *two* bits. Each Gray bit is the XOR of two neighbouring binary bits, so flipping the top binary bit flips the top Gray bit and the one below it, and nothing else:
+
+```verilog
+localparam [ADDR_WIDTH:0] FULL_MASK = 3 << (ADDR_WIDTH - 1);   // the top two bits
+
+assign full  = (wr_ptr_gray == (rd_ptr_gray_sync ^ FULL_MASK));
+assign empty = (rd_ptr_gray == wr_ptr_gray_sync);
+```
+
+Keep the binary rule by mistake, flipping only the top bit, and `full` waits for a pair of pointers that never occurs while the FIFO holds 4 words. The fifth write lands on the oldest word.
+
+## Late is safe
+
+Each side's copy of the other pointer is two or three of its own cycles old. Here the write side takes one word, and the read side, on a clock half as fast, hears about it two of its own edges later:
+
+```wave
+wr_clk   pppppppp
+write    01000000
+wr_gray  =.=..... 0 1
+rd_clk   01010101
+wr_sync  =....=.. 0 1
+empty    11111000
+```
+
+A copy that is late can only be behind, never ahead. An old read pointer makes the write side think the FIFO is fuller than it is, so `full` stays high a little too long. An old write pointer makes the read side think it is emptier, so `empty` stays high a little too long.
+
+> **Key insight:** each side of an asynchronous FIFO errs on the safe side by construction. It may wait when it did not need to, but it never writes over a word or reads one that is not there.
+
+## What your simulation cannot show
+
+Swap the Gray pointers for the binary ones, synchronized the same way, and run your testbench. It passes. Simulation has no metastability: the four bits of a binary step change at the same instant, and every synchronizer delivers a clean value. The broken crossing fails only in hardware, rarely, and differently each time.
+
+> **Warning:** no testbench catches a wrong clock crossing. Keep the rules by reading your code: a pointer crosses only as a Gray count straight from a register, and every crossing goes through a synchronizer clocked by the receiving side.
+
+## Why not pass a flag for each word?
+
+A flag per word would have to cross and come back for every word, several cycles of each clock, and the MAC delivers a byte every 8 ns. With pointers, both sides run at full speed, and the synchronizers only add a few cycles of delay.
+
+> **In the real code:** `axis_async_fifo.v` builds the same two pointers and the same tests, with the stages written out by hand as `wr_ptr_gray_sync1_reg` and `wr_ptr_gray_sync2_reg`, each marked `(* SHREG_EXTRACT = "NO" *)`. Its memory, like yours, is marked `(* ramstyle = "no_rw_check" *)`. It also passes each reset across, so that either reset clears the FIFO.
+
+## Testing across two clocks
+
+Give each clock its own generator, with periods that are not multiples of each other, and drive each side on its clock's falling edge. Keep the scoreboard by count: the write side records each word it hands over at a `wr_clk` edge, and the read side looks up its word at an `rd_clk` edge.
+
+```verilog
+always @(posedge wr_clk)
+    if (wr_en && !full) begin sent[n_wr] = wr_data; n_wr = n_wr + 1; end
+
+always @(posedge rd_clk)
+    if (rd_en && !empty) begin expected = sent[n_rd]; n_rd = n_rd + 1; end
+```
+
+A `realtime` variable holds a time with a fraction, and a clock written with it follows a new value from its next half period:
+
+```verilog
+realtime rd_half = 3.5;                  // ns
+always #(rd_half) rd_clk = ~rd_clk;      // later: rd_half = 15.0;
+```
+
+**The plan for your testbench.** From the shell: both clocks, both resets, a FIFO four words deep, the two `always` blocks above, and a task that waits for every word to come out, giving up after a time-out:
+
+```verilog
+task wait_drained;
+    begin
+        t = 0;
+        while (n_rd < n_wr && t < 60) begin
+            @(negedge wr_clk);
+            t = t + 1;
+        end
+        if (n_rd < n_wr) begin
+            $display("t=%0d ns: %0d words never came out", $time, n_wr - n_rd);
+            errors = errors + 1;
+        end
+    end
+endtask
+```
+
+A FIFO that holds a word back fails no data check; only the time-out notices. Then the task's four stories in order: fill with the reader stopped, read back with a fast read clock, a slow read clock with both sides busy, and single words round the pointers twice.
+
+## Summary
+
+- An asynchronous FIFO's memory has a write port on one clock and a read port on the other.
+- Each side counts its pointer with a `gray_counter` and synchronizes the other side's Gray pointer.
+- Empty: the Gray pointers are equal. Full: they differ in the top two bits only.
+- The synchronized copies are late, which can only make the FIFO wait, never lose a word.
+- Simulation cannot catch a wrong crossing, so keep the crossing rules by hand.
+
+:::quiz
+A FIFO 8 words deep has 4-bit pointers. The read pointer is binary `0011`, Gray `0010`. Which Gray write pointer means full?
+:::answer
+`1110`. The write pointer is 8 ahead, binary `1011`, and its Gray code is `1011 ^ 0101 = 1110`. Or flip the top two bits of `0010`.
+:::
+
+:::quiz
+The read clock is three times faster than the write clock. Can `empty` go low before a word has really been written?
+:::answer
+No. The read side's copy of the write pointer can only lag behind the real one, so `empty` can fall late, never early.
+:::
+
+@@ task
+Build `fifo_async`, a FIFO whose write side runs on `wr_clk` and whose read side runs on `rd_clk`. `gray_counter` and `sync_signal` are compiled with your design.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `DATA_WIDTH` | 8 | bits per word, 1 or more |
+| `ADDR_WIDTH` | 4 | the FIFO holds `2**ADDR_WIDTH` words; 1 or more |
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `wr_clk`, `wr_rst` | input | 1 | write side: clock, synchronous reset |
+| `wr_en`, `wr_data` | input | 1, `DATA_WIDTH` | write a word on this `wr_clk` edge |
+| `full` | output | 1 | no room for another word |
+| `rd_clk`, `rd_rst` | input | 1 | read side: clock, synchronous reset |
+| `rd_en` | input | 1 | read a word on this `rd_clk` edge |
+| `rd_data` | output | `DATA_WIDTH` | the word read |
+| `empty` | output | 1 | nothing to read |
+
+1. Each side counts its pointer with a `gray_counter` of `ADDR_WIDTH + 1` bits on its own clock: the write side counts the writes that happen, the read side the reads.
+2. Each side brings the other side's Gray pointer across with a `sync_signal` (`N` = 2) on its own clock.
+3. `empty` is high when the read side's Gray pointer equals the synchronized write pointer. `full` is high when the write side's Gray pointer equals the synchronized read pointer with its top two bits inverted.
+4. On a `wr_clk` edge with `wr_en` high and `full` low, `wr_data` is stored at the write address. With `full` high nothing is written, the memory included. Declare the memory with `(* ramstyle = "no_rw_check" *)` above it, as the real file does.
+5. On an `rd_clk` edge with `rd_en` high and `empty` low, the word at the read address appears on `rd_data` after that edge and stays until the next read.
+6. `wr_rst` and `rd_rst` reset their own side. They are raised together and held for at least three cycles of the slower clock; `full` and `empty` mean something only after that.
+
+Why this module: every byte the MAC receives crosses from the PHY's clock to yours through this FIFO, wrapped in stream ports in the next problem.
+
+## The testbench
+
+Module `tb`. Use two clocks of different periods and drive each side on its own clock's falling edge. Fill the FIFO, write while it is full, run with the read clock both faster and slower than the write clock, and send single words all the way round the pointers twice, each with a time-out. The planted bugs are:
+
+- a FIFO whose `full` inverts only the top bit of the synchronized read pointer, the binary rule
+- a FIFO that writes its memory on every `wr_en`, even while full
+- a FIFO whose read port runs on `wr_clk`
+- a FIFO whose `empty` ignores the top bit of the Gray pointers
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module fifo_async #(
+    parameter DATA_WIDTH = 8,
+    parameter ADDR_WIDTH = 4
+) (
+    input  wire                  wr_clk,
+    input  wire                  wr_rst,
+    input  wire                  wr_en,
+    input  wire [DATA_WIDTH-1:0] wr_data,
+    output wire                  full,
+
+    input  wire                  rd_clk,
+    input  wire                  rd_rst,
+    input  wire                  rd_en,
+    output wire [DATA_WIDTH-1:0] rd_data,
+    output wire                  empty
+);
+
+// Your code here: full and empty, two gray_counter and two sync_signal instances,
+// and a memory with a write port on wr_clk and a read port on rd_clk.
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module fifo_async #(
+    parameter DATA_WIDTH = 8,
+    parameter ADDR_WIDTH = 4
+) (
+    input  wire                  wr_clk,
+    input  wire                  wr_rst,
+    input  wire                  wr_en,
+    input  wire [DATA_WIDTH-1:0] wr_data,
+    output wire                  full,
+
+    input  wire                  rd_clk,
+    input  wire                  rd_rst,
+    input  wire                  rd_en,
+    output wire [DATA_WIDTH-1:0] rd_data,
+    output wire                  empty
+);
+
+// full: the top two bits of the Gray pointers differ and the rest agree
+localparam [ADDR_WIDTH:0] FULL_MASK = 3 << (ADDR_WIDTH - 1);
+
+wire [ADDR_WIDTH:0] wr_ptr, wr_ptr_gray, wr_ptr_gray_sync;
+wire [ADDR_WIDTH:0] rd_ptr, rd_ptr_gray, rd_ptr_gray_sync;
+
+assign full  = (wr_ptr_gray == (rd_ptr_gray_sync ^ FULL_MASK));
+assign empty = (rd_ptr_gray == wr_ptr_gray_sync);
+
+// the only writes and reads that happen
+wire write = wr_en && !full;
+wire read  = rd_en && !empty;
+
+// write side: its own pointer, and the read pointer brought across
+gray_counter #(.WIDTH(ADDR_WIDTH + 1)) wr_ptr_inst (
+    .clk(wr_clk), .rst(wr_rst), .inc(write),
+    .count_bin(wr_ptr), .count_gray(wr_ptr_gray)
+);
+
+sync_signal #(.WIDTH(ADDR_WIDTH + 1), .N(2)) rd_ptr_sync_inst (
+    .clk(wr_clk), .in(rd_ptr_gray), .out(rd_ptr_gray_sync)
+);
+
+// read side: the same, the other way round
+gray_counter #(.WIDTH(ADDR_WIDTH + 1)) rd_ptr_inst (
+    .clk(rd_clk), .rst(rd_rst), .inc(read),
+    .count_bin(rd_ptr), .count_gray(rd_ptr_gray)
+);
+
+sync_signal #(.WIDTH(ADDR_WIDTH + 1), .N(2)) wr_ptr_sync_inst (
+    .clk(rd_clk), .in(wr_ptr_gray), .out(wr_ptr_gray_sync)
+);
+
+// the memory: write port on wr_clk, read port on rd_clk
+(* ramstyle = "no_rw_check" *)
+reg [DATA_WIDTH-1:0] mem [(2**ADDR_WIDTH)-1:0];
+reg [DATA_WIDTH-1:0] rd_data_reg = 0;
+
+assign rd_data = rd_data_reg;
+
+always @(posedge wr_clk) begin
+    if (write) begin
+        mem[wr_ptr[ADDR_WIDTH-1:0]] <= wr_data;
+    end
+end
+
+always @(posedge rd_clk) begin
+    if (read) begin
+        rd_data_reg <= mem[rd_ptr[ADDR_WIDTH-1:0]];
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        wr_clk = 1'b0;
+reg        rd_clk = 1'b0;
+reg        wr_rst = 1'b1;
+reg        rd_rst = 1'b1;
+reg        wr_en = 1'b0;
+reg  [7:0] wr_data = 8'd0;
+reg        rd_en = 1'b0;
+wire       full, empty;
+wire [7:0] rd_data;
+
+integer errors = 0;
+integer i, t;
+
+// four words deep, so that laps come quickly
+fifo_async #(.DATA_WIDTH(8), .ADDR_WIDTH(2)) dut (
+    .wr_clk(wr_clk), .wr_rst(wr_rst), .wr_en(wr_en), .wr_data(wr_data), .full(full),
+    .rd_clk(rd_clk), .rd_rst(rd_rst), .rd_en(rd_en), .rd_data(rd_data), .empty(empty)
+);
+
+// unrelated clocks; the read clock changes speed between stories
+realtime rd_half = 3.5;
+always #5 wr_clk = ~wr_clk;
+always #(rd_half) rd_clk = ~rd_clk;
+
+// scoreboard by count: words taken at wr_clk edges, words due at rd_clk edges
+reg  [7:0] sent [0:255];
+integer    n_wr = 0;
+integer    n_rd = 0;
+reg        have_word = 1'b0;
+reg  [7:0] expected = 8'd0;
+
+always @(posedge wr_clk) begin
+    if (!wr_rst && wr_en && !full) begin
+        sent[n_wr % 256] = wr_data;
+        n_wr = n_wr + 1;
+    end
+end
+
+always @(posedge rd_clk) begin
+    if (!rd_rst && rd_en && !empty) begin
+        expected = sent[n_rd % 256];
+        n_rd = n_rd + 1;
+        have_word = 1'b1;
+    end
+end
+
+// rd_data shows the last word read until the next read
+always @(negedge rd_clk) begin
+    if (have_word && rd_data !== expected) begin
+        if (errors < 6) $display("t=%0d ns: rd_data = %h, expected %h", $time, rd_data, expected);
+        errors = errors + 1;
+    end
+end
+
+// wait (on wr_clk) until every word taken has come out, or give up
+task wait_drained;
+    begin
+        t = 0;
+        while (n_rd < n_wr && t < 60) begin
+            @(negedge wr_clk);
+            t = t + 1;
+        end
+        if (n_rd < n_wr) begin
+            $display("t=%0d ns: %0d words went in but only %0d came out", $time, n_wr, n_rd);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (4) @(negedge wr_clk);
+    wr_rst = 1'b0;
+    @(negedge rd_clk);
+    rd_rst = 1'b0;
+
+    // Story 1: fill with the reader stopped. Exactly four words go in and full rises
+    // (with the binary rule, full never rises and a fifth word goes in).
+    for (i = 0; i < 6; i = i + 1) begin
+        @(negedge wr_clk);
+        wr_en = 1'b1;
+        wr_data = 8'hA0 + i;
+    end
+    @(negedge wr_clk);
+    wr_en = 1'b0;
+    if (n_wr !== 4 || full !== 1'b1) begin
+        $display("t=%0d ns: filling took %0d words with full = %b, expected 4 and 1", $time, n_wr, full);
+        errors = errors + 1;
+    end
+
+    // Story 2: the last two writes came while full. Read everything back with a fast read
+    // clock: A0 to A3 must be intact (a FIFO that writes its memory while full lost A0).
+    @(negedge rd_clk);
+    rd_en = 1'b1;
+    wait_drained;
+
+    // Story 3: a read clock three times slower, both sides busy, 40 words. A read port left
+    // on wr_clk returns words at the wrong moments.
+    rd_half = 15.0;
+    for (i = 0; i < 40; i = i + 1) begin
+        @(negedge wr_clk);
+        wr_en = 1'b1;
+        wr_data = 8'h10 + 3 * i;
+    end
+    @(negedge wr_clk);
+    wr_en = 1'b0;
+    wait_drained;
+
+    // Story 4: single words, all the way round the 3-bit pointers twice. Each must come out
+    // on its own (a FIFO whose empty ignores the top bit holds one back at the wrap).
+    for (i = 0; i < 10; i = i + 1) begin
+        @(negedge wr_clk);
+        wr_en = 1'b1;
+        wr_data = 8'h50 + i;
+        @(negedge wr_clk);
+        wr_en = 1'b0;
+        wait_drained;
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+Five pieces, each one you have built before. Two `gray_counter`s keep the pointers, each on its own clock and counting only the writes or reads that happen. Two `sync_signal`s carry each Gray pointer into the other clock domain. Two comparisons on the Gray values give `empty` (equal) and `full` (top two bits inverted, the rest equal). The memory is `ram_sdp` with its read port moved to `rd_clk`.
+
+Nothing in the design looks at a signal from the other domain except through a synchronizer, and the only values that cross are Gray pointers straight out of the counters' registers. Simulation cannot check that; you can, by reading the instance list.
+
+The model testbench keeps a scoreboard by count, written at `wr_clk` edges and read at `rd_clk` edges:
+
+- **Story 1, fill with the reader stopped,** checks that exactly four words go in. The binary full rule lets a fifth in.
+- **Story 2, read back what is in the FIFO after two writes while full,** catches a memory that is written even when full: A0 has been replaced.
+- **Story 3, a read clock three times slower than the write clock,** catches a read port on `wr_clk`: it loads `rd_data` on the wrong edges, so the word on `rd_data` is not the one just read. (Story 2 already runs with a faster read clock.)
+- **Story 4, single words all the way round twice, each with a time-out,** catches an `empty` that ignores the top bit: at the wrap it reports empty with one word inside, and that word never comes out.
+
+The reference testbench runs a 2-word and a 16-word FIFO under four pairs of clock periods: 8 and 8 ns with the read clock offset, 8 and 24, 24 and 8, and 8.000 against 8.001 ns, where the edges drift past each other over the run.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        wr_clk = 1'b0;
+reg        rd_clk = 1'b0;
+reg        clocks_on = 1'b0;
+reg        rst_req = 1'b1;
+reg        start = 1'b0;
+reg [63:0] mode = "-";
+integer    n_random = 0;
+integer    errors = 0;
+
+// both clocks restart from a known phase for each pair of periods
+realtime wr_half = 4.0, rd_high = 4.0, rd_low = 4.0, rd_delay = 0.0;
+
+always @(posedge clocks_on) begin
+    while (clocks_on) begin
+        #(wr_half) wr_clk = 1'b1;
+        #(wr_half) wr_clk = 1'b0;
+    end
+end
+
+always @(posedge clocks_on) begin
+    #(rd_delay);
+    while (clocks_on) begin
+        #(rd_low)  rd_clk = 1'b1;
+        #(rd_high) rd_clk = 1'b0;
+    end
+end
+
+// the smallest FIFO (2 words) and a deeper one with an odd data width
+tb_async_side #(.ADDR_WIDTH(1), .DATA_WIDTH(8), .SEED(110)) h1 (
+    .wr_clk(wr_clk), .rd_clk(rd_clk), .rst_req(rst_req), .start(start), .mode(mode), .n_random(n_random)
+);
+tb_async_side #(.ADDR_WIDTH(4), .DATA_WIDTH(5), .SEED(140)) h4 (
+    .wr_clk(wr_clk), .rd_clk(rd_clk), .rst_req(rst_req), .start(start), .mode(mode), .n_random(n_random)
+);
+
+task run;
+    input [63:0] name;
+    input real   wr_period;
+    input real   rd_hi;
+    input real   rd_lo;
+    input real   delay;
+    input integer cycles;
+    integer t;
+    begin
+        mode = name;
+        n_random = cycles;
+        wr_half = wr_period / 2.0;
+        rd_high = rd_hi;
+        rd_low = rd_lo;
+        rd_delay = delay;
+        rst_req = 1'b1;
+        clocks_on = 1'b1;
+        #200;                       // more than five cycles of the slowest clock
+        rst_req = 1'b0;
+        #200;
+        start = 1'b1;
+        #1;
+        t = 0;
+        while (!(h1.done && h4.done) && t < 20000) begin
+            #10;
+            t = t + 1;
+        end
+        if (!(h1.done && h4.done)) begin
+            $display("t=%0d ns: [%0s ns] the run did not finish", $time, mode);
+            errors = errors + 1;
+        end
+        start = 1'b0;
+        clocks_on = 1'b0;
+        #100;
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    // write period / read period, in ns
+    run("8/8",      8.0,  4.0,  4.0,   2.7, 2000);    // same period, read clock offset
+    run("8/24",     8.0, 12.0, 12.0,   1.3, 3000);    // read clock three times slower
+    run("24/8",    24.0,  4.0,  4.0,   1.3, 1000);    // read clock three times faster
+    run("8/8.001",  8.0,  4.0,  4.001, 6.5, 3200);    // nearly equal: the edges drift through each other
+
+    errors = errors + h1.errors + h4.errors;
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+// One FIFO with its own writer, reader and model, restarted by tb for each pair of clocks.
+module tb_async_side #(
+    parameter ADDR_WIDTH = 4,
+    parameter DATA_WIDTH = 8,
+    parameter SEED = 1
+) (
+    input wire        wr_clk,
+    input wire        rd_clk,
+    input wire        rst_req,
+    input wire        start,
+    input wire [63:0] mode,
+    input wire [31:0] n_random
+);
+
+localparam DEPTH = 2**ADDR_WIDTH;
+
+reg                   wr_rst = 1'b1;
+reg                   rd_rst = 1'b1;
+reg                   wr_en = 1'b0;
+reg  [DATA_WIDTH-1:0] wr_data = 0;
+reg                   rd_en = 1'b0;
+wire                  full, empty;
+wire [DATA_WIDTH-1:0] rd_data;
+
+fifo_async #(.DATA_WIDTH(DATA_WIDTH), .ADDR_WIDTH(ADDR_WIDTH)) dut (
+    .wr_clk(wr_clk), .wr_rst(wr_rst), .wr_en(wr_en), .wr_data(wr_data), .full(full),
+    .rd_clk(rd_clk), .rd_rst(rd_rst), .rd_en(rd_en), .rd_data(rd_data), .empty(empty)
+);
+
+// each side takes the reset request on its own falling edge
+always @(negedge wr_clk) wr_rst <= rst_req;
+always @(negedge rd_clk) rd_rst <= rst_req;
+
+integer errors = 0;
+reg     done = 1'b0;
+
+// model: every word taken since the reset, by number
+reg [DATA_WIDTH-1:0] sent [0:4095];
+integer n_wr = 0;
+integer n_rd = 0;
+
+always @(posedge wr_clk) begin
+    if (wr_rst) begin
+        n_wr = 0;
+    end else if (wr_en && !full) begin
+        if (n_wr - n_rd >= DEPTH) begin
+            if (errors < 6)
+                $display("t=%0d ns: [%0s ns, depth %0d] a write was taken while the FIFO held %0d words",
+                         $time, mode, DEPTH, n_wr - n_rd);
+            errors = errors + 1;
+        end
+        sent[n_wr % 4096] = wr_data;
+        n_wr = n_wr + 1;
+    end
+end
+
+// reader: 0 stopped, 1 always ready, 2 random (slow while the writer fills, fast after)
+reg [1:0] rd_mode = 2'd0;
+reg       fill_phase = 1'b0;
+integer   seed_rd = SEED + 7;
+reg       have_word = 1'b0;
+reg [DATA_WIDTH-1:0] expect_word = 0;
+integer   expect_index = 0;
+
+always @(posedge rd_clk) begin
+    if (rd_rst) begin
+        n_rd = 0;
+        have_word = 1'b0;
+    end else if (rd_en && !empty) begin
+        if (n_rd >= n_wr) begin
+            if (errors < 6)
+                $display("t=%0d ns: [%0s ns, depth %0d] a read was taken with nothing in the FIFO",
+                         $time, mode, DEPTH);
+            errors = errors + 1;
+        end else begin
+            expect_word = sent[n_rd % 4096];
+            expect_index = n_rd;
+            have_word = 1'b1;
+        end
+        n_rd = n_rd + 1;
+    end
+end
+
+// rd_data shows the last word read, from the edge after the read until the next read
+always @(negedge rd_clk) begin
+    if (have_word && rd_data !== expect_word) begin
+        if (errors < 6)
+            $display("t=%0d ns: [%0s ns, depth %0d] rd_data = %h, expected %h (word %0d)",
+                     $time, mode, DEPTH, rd_data, expect_word, expect_index);
+        errors = errors + 1;
+    end
+end
+
+always @(negedge rd_clk) begin
+    if (rd_mode == 2'd0)      rd_en = 1'b0;
+    else if (rd_mode == 2'd1) rd_en = 1'b1;
+    else                      rd_en = ($unsigned($random(seed_rd)) % 100) < (fill_phase ? 40 : 85);
+end
+
+// writer and sequence, on wr_clk
+integer seed = SEED;
+integer i;
+
+task wait_drained;
+    integer t;
+    begin
+        t = 0;
+        while (n_rd < n_wr && t < 400) begin
+            @(negedge wr_clk);
+            t = t + 1;
+        end
+        if (n_rd < n_wr) begin
+            if (errors < 6)
+                $display("t=%0d ns: [%0s ns, depth %0d] %0d words went in but only %0d came out",
+                         $time, mode, DEPTH, n_wr, n_rd);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+// hold wr_en until the word is taken (called just after a falling edge of wr_clk)
+task write_one;
+    input [DATA_WIDTH-1:0] d;
+    integer before, t;
+    begin
+        before = n_wr;
+        t = 0;
+        wr_en = 1'b1;
+        wr_data = d;
+        while (n_wr == before && t < 400) begin
+            @(negedge wr_clk);
+            t = t + 1;
+        end
+        wr_en = 1'b0;
+        if (n_wr == before) begin
+            if (errors < 6)
+                $display("t=%0d ns: [%0s ns, depth %0d] a write was never taken: full stayed high",
+                         $time, mode, DEPTH);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+always @(posedge start) begin
+    done = 1'b0;
+
+    // 1. fill with the reader stopped, then go on writing while full: exactly DEPTH words
+    //    go in, and the extra writes (all different values) must not touch them
+    rd_mode = 2'd0;
+    for (i = 0; i < DEPTH + 4; i = i + 1) begin
+        @(negedge wr_clk);
+        wr_en = 1'b1;
+        wr_data = i;
+    end
+    @(negedge wr_clk);
+    wr_en = 1'b0;
+    if (n_wr !== DEPTH || full !== 1'b1) begin
+        if (errors < 6)
+            $display("t=%0d ns: [%0s ns, depth %0d] with nothing read, the FIFO took %0d words and full = %b",
+                     $time, mode, DEPTH, n_wr, full);
+        errors = errors + 1;
+    end
+    rd_mode = 2'd1;
+    wait_drained;
+
+    // 2. single words with the reader always ready, all the way round twice and more
+    for (i = 0; i < 2 * DEPTH + 2; i = i + 1) begin
+        @(negedge wr_clk);
+        write_one($random(seed));
+        wait_drained;
+    end
+
+    // 3. random traffic: mostly writing for the first half, mostly reading after
+    rd_mode = 2'd2;
+    fill_phase = 1'b1;
+    for (i = 0; i < n_random; i = i + 1) begin
+        @(negedge wr_clk);
+        if (i == n_random / 2) fill_phase = 1'b0;
+        wr_en = ($unsigned($random(seed)) % 100) < (fill_phase ? 80 : 30);
+        wr_data = $random(seed);
+    end
+    @(negedge wr_clk);
+    wr_en = 1'b0;
+
+    // 4. drain: every word out, then empty high and full low
+    rd_mode = 2'd1;
+    wait_drained;
+    repeat (8) @(negedge wr_clk);
+    if (full !== 1'b0 || empty !== 1'b1) begin
+        if (errors < 6)
+            $display("t=%0d ns: [%0s ns, depth %0d] after draining, full = %b and empty = %b",
+                     $time, mode, DEPTH, full, empty);
+        errors = errors + 1;
+    end
+    rd_mode = 2'd0;
+    done = 1'b1;
+end
+
+endmodule
+
+@@ mutant full inverts only the top bit of the synchronized read pointer, the binary rule
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module fifo_async #(
+    parameter DATA_WIDTH = 8,
+    parameter ADDR_WIDTH = 4
+) (
+    input  wire                  wr_clk,
+    input  wire                  wr_rst,
+    input  wire                  wr_en,
+    input  wire [DATA_WIDTH-1:0] wr_data,
+    output wire                  full,
+
+    input  wire                  rd_clk,
+    input  wire                  rd_rst,
+    input  wire                  rd_en,
+    output wire [DATA_WIDTH-1:0] rd_data,
+    output wire                  empty
+);
+
+localparam [ADDR_WIDTH:0] FULL_MASK = 1 << ADDR_WIDTH;
+
+wire [ADDR_WIDTH:0] wr_ptr, wr_ptr_gray, wr_ptr_gray_sync;
+wire [ADDR_WIDTH:0] rd_ptr, rd_ptr_gray, rd_ptr_gray_sync;
+
+assign full  = (wr_ptr_gray == (rd_ptr_gray_sync ^ FULL_MASK));
+assign empty = (rd_ptr_gray == wr_ptr_gray_sync);
+
+wire write = wr_en && !full;
+wire read  = rd_en && !empty;
+
+gray_counter #(.WIDTH(ADDR_WIDTH + 1)) wr_ptr_inst (
+    .clk(wr_clk), .rst(wr_rst), .inc(write),
+    .count_bin(wr_ptr), .count_gray(wr_ptr_gray)
+);
+
+sync_signal #(.WIDTH(ADDR_WIDTH + 1), .N(2)) rd_ptr_sync_inst (
+    .clk(wr_clk), .in(rd_ptr_gray), .out(rd_ptr_gray_sync)
+);
+
+gray_counter #(.WIDTH(ADDR_WIDTH + 1)) rd_ptr_inst (
+    .clk(rd_clk), .rst(rd_rst), .inc(read),
+    .count_bin(rd_ptr), .count_gray(rd_ptr_gray)
+);
+
+sync_signal #(.WIDTH(ADDR_WIDTH + 1), .N(2)) wr_ptr_sync_inst (
+    .clk(rd_clk), .in(wr_ptr_gray), .out(wr_ptr_gray_sync)
+);
+
+(* ramstyle = "no_rw_check" *)
+reg [DATA_WIDTH-1:0] mem [(2**ADDR_WIDTH)-1:0];
+reg [DATA_WIDTH-1:0] rd_data_reg = 0;
+
+assign rd_data = rd_data_reg;
+
+always @(posedge wr_clk) begin
+    if (write) begin
+        mem[wr_ptr[ADDR_WIDTH-1:0]] <= wr_data;
+    end
+end
+
+always @(posedge rd_clk) begin
+    if (read) begin
+        rd_data_reg <= mem[rd_ptr[ADDR_WIDTH-1:0]];
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The memory is written on every wr_en, even while full
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module fifo_async #(
+    parameter DATA_WIDTH = 8,
+    parameter ADDR_WIDTH = 4
+) (
+    input  wire                  wr_clk,
+    input  wire                  wr_rst,
+    input  wire                  wr_en,
+    input  wire [DATA_WIDTH-1:0] wr_data,
+    output wire                  full,
+
+    input  wire                  rd_clk,
+    input  wire                  rd_rst,
+    input  wire                  rd_en,
+    output wire [DATA_WIDTH-1:0] rd_data,
+    output wire                  empty
+);
+
+localparam [ADDR_WIDTH:0] FULL_MASK = 3 << (ADDR_WIDTH - 1);
+
+wire [ADDR_WIDTH:0] wr_ptr, wr_ptr_gray, wr_ptr_gray_sync;
+wire [ADDR_WIDTH:0] rd_ptr, rd_ptr_gray, rd_ptr_gray_sync;
+
+assign full  = (wr_ptr_gray == (rd_ptr_gray_sync ^ FULL_MASK));
+assign empty = (rd_ptr_gray == wr_ptr_gray_sync);
+
+wire write = wr_en && !full;
+wire read  = rd_en && !empty;
+
+gray_counter #(.WIDTH(ADDR_WIDTH + 1)) wr_ptr_inst (
+    .clk(wr_clk), .rst(wr_rst), .inc(write),
+    .count_bin(wr_ptr), .count_gray(wr_ptr_gray)
+);
+
+sync_signal #(.WIDTH(ADDR_WIDTH + 1), .N(2)) rd_ptr_sync_inst (
+    .clk(wr_clk), .in(rd_ptr_gray), .out(rd_ptr_gray_sync)
+);
+
+gray_counter #(.WIDTH(ADDR_WIDTH + 1)) rd_ptr_inst (
+    .clk(rd_clk), .rst(rd_rst), .inc(read),
+    .count_bin(rd_ptr), .count_gray(rd_ptr_gray)
+);
+
+sync_signal #(.WIDTH(ADDR_WIDTH + 1), .N(2)) wr_ptr_sync_inst (
+    .clk(rd_clk), .in(wr_ptr_gray), .out(wr_ptr_gray_sync)
+);
+
+(* ramstyle = "no_rw_check" *)
+reg [DATA_WIDTH-1:0] mem [(2**ADDR_WIDTH)-1:0];
+reg [DATA_WIDTH-1:0] rd_data_reg = 0;
+
+assign rd_data = rd_data_reg;
+
+always @(posedge wr_clk) begin
+    if (wr_en) begin
+        mem[wr_ptr[ADDR_WIDTH-1:0]] <= wr_data;
+    end
+end
+
+always @(posedge rd_clk) begin
+    if (read) begin
+        rd_data_reg <= mem[rd_ptr[ADDR_WIDTH-1:0]];
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The read port runs on wr_clk
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module fifo_async #(
+    parameter DATA_WIDTH = 8,
+    parameter ADDR_WIDTH = 4
+) (
+    input  wire                  wr_clk,
+    input  wire                  wr_rst,
+    input  wire                  wr_en,
+    input  wire [DATA_WIDTH-1:0] wr_data,
+    output wire                  full,
+
+    input  wire                  rd_clk,
+    input  wire                  rd_rst,
+    input  wire                  rd_en,
+    output wire [DATA_WIDTH-1:0] rd_data,
+    output wire                  empty
+);
+
+localparam [ADDR_WIDTH:0] FULL_MASK = 3 << (ADDR_WIDTH - 1);
+
+wire [ADDR_WIDTH:0] wr_ptr, wr_ptr_gray, wr_ptr_gray_sync;
+wire [ADDR_WIDTH:0] rd_ptr, rd_ptr_gray, rd_ptr_gray_sync;
+
+assign full  = (wr_ptr_gray == (rd_ptr_gray_sync ^ FULL_MASK));
+assign empty = (rd_ptr_gray == wr_ptr_gray_sync);
+
+wire write = wr_en && !full;
+wire read  = rd_en && !empty;
+
+gray_counter #(.WIDTH(ADDR_WIDTH + 1)) wr_ptr_inst (
+    .clk(wr_clk), .rst(wr_rst), .inc(write),
+    .count_bin(wr_ptr), .count_gray(wr_ptr_gray)
+);
+
+sync_signal #(.WIDTH(ADDR_WIDTH + 1), .N(2)) rd_ptr_sync_inst (
+    .clk(wr_clk), .in(rd_ptr_gray), .out(rd_ptr_gray_sync)
+);
+
+gray_counter #(.WIDTH(ADDR_WIDTH + 1)) rd_ptr_inst (
+    .clk(rd_clk), .rst(rd_rst), .inc(read),
+    .count_bin(rd_ptr), .count_gray(rd_ptr_gray)
+);
+
+sync_signal #(.WIDTH(ADDR_WIDTH + 1), .N(2)) wr_ptr_sync_inst (
+    .clk(rd_clk), .in(wr_ptr_gray), .out(wr_ptr_gray_sync)
+);
+
+(* ramstyle = "no_rw_check" *)
+reg [DATA_WIDTH-1:0] mem [(2**ADDR_WIDTH)-1:0];
+reg [DATA_WIDTH-1:0] rd_data_reg = 0;
+
+assign rd_data = rd_data_reg;
+
+always @(posedge wr_clk) begin
+    if (write) begin
+        mem[wr_ptr[ADDR_WIDTH-1:0]] <= wr_data;
+    end
+end
+
+always @(posedge wr_clk) begin
+    if (read) begin
+        rd_data_reg <= mem[rd_ptr[ADDR_WIDTH-1:0]];
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant empty ignores the top bit of the Gray pointers
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module fifo_async #(
+    parameter DATA_WIDTH = 8,
+    parameter ADDR_WIDTH = 4
+) (
+    input  wire                  wr_clk,
+    input  wire                  wr_rst,
+    input  wire                  wr_en,
+    input  wire [DATA_WIDTH-1:0] wr_data,
+    output wire                  full,
+
+    input  wire                  rd_clk,
+    input  wire                  rd_rst,
+    input  wire                  rd_en,
+    output wire [DATA_WIDTH-1:0] rd_data,
+    output wire                  empty
+);
+
+localparam [ADDR_WIDTH:0] FULL_MASK = 3 << (ADDR_WIDTH - 1);
+
+wire [ADDR_WIDTH:0] wr_ptr, wr_ptr_gray, wr_ptr_gray_sync;
+wire [ADDR_WIDTH:0] rd_ptr, rd_ptr_gray, rd_ptr_gray_sync;
+
+assign full  = (wr_ptr_gray == (rd_ptr_gray_sync ^ FULL_MASK));
+assign empty = (rd_ptr_gray[ADDR_WIDTH-1:0] == wr_ptr_gray_sync[ADDR_WIDTH-1:0]);
+
+wire write = wr_en && !full;
+wire read  = rd_en && !empty;
+
+gray_counter #(.WIDTH(ADDR_WIDTH + 1)) wr_ptr_inst (
+    .clk(wr_clk), .rst(wr_rst), .inc(write),
+    .count_bin(wr_ptr), .count_gray(wr_ptr_gray)
+);
+
+sync_signal #(.WIDTH(ADDR_WIDTH + 1), .N(2)) rd_ptr_sync_inst (
+    .clk(wr_clk), .in(rd_ptr_gray), .out(rd_ptr_gray_sync)
+);
+
+gray_counter #(.WIDTH(ADDR_WIDTH + 1)) rd_ptr_inst (
+    .clk(rd_clk), .rst(rd_rst), .inc(read),
+    .count_bin(rd_ptr), .count_gray(rd_ptr_gray)
+);
+
+sync_signal #(.WIDTH(ADDR_WIDTH + 1), .N(2)) wr_ptr_sync_inst (
+    .clk(rd_clk), .in(wr_ptr_gray), .out(wr_ptr_gray_sync)
+);
+
+(* ramstyle = "no_rw_check" *)
+reg [DATA_WIDTH-1:0] mem [(2**ADDR_WIDTH)-1:0];
+reg [DATA_WIDTH-1:0] rd_data_reg = 0;
+
+assign rd_data = rd_data_reg;
+
+always @(posedge wr_clk) begin
+    if (write) begin
+        mem[wr_ptr[ADDR_WIDTH-1:0]] <= wr_data;
+    end
+end
+
+always @(posedge rd_clk) begin
+    if (read) begin
+        rd_data_reg <= mem[rd_ptr[ADDR_WIDTH-1:0]];
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+Five pieces: a memory with a port on each clock, two `gray_counter`s, two `sync_signal`s, and two comparisons.
+
+@@ hint
+`write = wr_en && !full` and `read = rd_en && !empty`. Each counter's `inc` is its own side's `write` or `read`. Each `sync_signal` takes the other side's `count_gray` and runs on this side's clock. For the testbench: keep a scoreboard by count, filled at `wr_clk` edges and checked at `rd_clk` edges; change the read clock's half period between stories (a `realtime` variable in `always #(rd_half)` works); send single words and wait for each with a time-out.
+
+@@ hint
+```verilog
+gray_counter #(.WIDTH(ADDR_WIDTH + 1)) rd_ptr_inst (
+    .clk(rd_clk), .rst(rd_rst), .inc(read),
+    .count_bin(rd_ptr), .count_gray(rd_ptr_gray)
+);
+
+sync_signal #(.WIDTH(ADDR_WIDTH + 1), .N(2)) rd_ptr_sync_inst (
+    .clk(wr_clk), .in(rd_ptr_gray), .out(rd_ptr_gray_sync)
+);
+```

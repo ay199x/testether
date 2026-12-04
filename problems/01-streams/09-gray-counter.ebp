@@ -1,0 +1,637 @@
+@@ meta
+title: Gray counters: one bit at a time
+top: gray_counter
+clock: clk
+source: lib/axis/rtl/axis_async_fifo.v counts its pointers in binary and registers their Gray code beside them, made from the next binary value: wr_ptr_temp = wr_ptr_reg + 1; wr_ptr_gray_reg <= bin2gray(wr_ptr_temp), with bin2gray(b) = b ^ (b >> 1).
+
+@@ lesson
+## A pointer that has to cross a clock
+
+The FIFOs so far live on one clock. The MAC's receive side does not: bytes arrive on the PHY's clock, and the rest of the core reads them on its own. An **asynchronous FIFO** sits between the two, and its writer and reader each need to know the other's pointer, to tell whether there is room or something to read. So each pointer must cross from one clock domain into the other.
+
+Crossing means the `sync_signal` module from the synchronizer lesson, one chain of flip-flops per bit:
+
+```verilog
+// the write pointer, passed into the read side's clock domain
+sync_signal #(.WIDTH(4), .N(2)) sync_wr_ptr (
+    .clk(rd_clk), .in(wr_ptr_gray), .out(wr_ptr_gray_sync)
+);
+```
+
+That lesson also told you what goes wrong with a binary value. A binary counter stepping from `0111` to `1000` changes four bits at once. Each bit's synchronizer may settle on a different side of the edge, so the other side can read `1111`, `0000`, or any mix: values the counter never held.
+
+## A code that changes one bit per step
+
+The way out is to count in a code where each step changes exactly one bit: **Gray code**. Then a synchronizer can only ever deliver the old value or the new one, never a mix. You met the conversion in the functions lesson: shift right by one and XOR. Here it is worked for three bits:
+
+| Binary | Gray |
+|---|---|
+| 000 | 000 |
+| 001 | 001 |
+| 010 | 011 |
+| 011 | 010 |
+| 100 | 110 |
+| 101 | 111 |
+| 110 | 101 |
+| 111 | 100 |
+
+Read down the right-hand column: every step flips one bit, and so does the step from `100` back to `000` at the wrap. The code is a circle, which is exactly what a pointer needs.
+
+## Count in binary, register the Gray
+
+Adding one in Gray code is awkward, so the counter still counts in binary, and the Gray value is made from it:
+
+```verilog
+always @* begin
+    bin_next = bin_reg;
+    if (inc) bin_next = bin_reg + 1;
+    gray_next = bin_next ^ (bin_next >> 1);   // the Gray code of the NEXT value
+end
+
+always @(posedge clk) begin
+    bin_reg  <= bin_next;
+    gray_reg <= gray_next;
+    // reset at the end: both to 0
+end
+```
+
+Two details carry the whole idea. The Gray value has its **own register**, and that register is loaded from the Gray code of `bin_next`, so both registers change on the same edge and always agree.
+
+Why not save a register and take the Gray value straight from the binary one?
+
+```verilog
+assign count_gray = bin_reg ^ (bin_reg >> 1);   // right value, wrong place to take it from
+```
+
+Because then the Gray value comes out of logic, not out of a flip-flop. When `bin_reg` steps from `0111` to `1000`, its four bits do not change at exactly the same instant, and for a fraction of a nanosecond the XOR gates can show values with several bits changed. Within one clock domain nobody looks during that moment; a synchronizer in another domain might sample right then. A signal that crosses clocks must come straight from a flip-flop.
+
+> **Rule:** a value that crosses clock domains comes directly from a register, with no logic between that register and the synchronizer.
+
+Here the counter counts three steps, waits, and counts once more:
+
+```wave
+clk   ppppppp
+inc   0111010
+bin   =.===.= 0 1 2 3 4
+gray  =.===.= 0 1 3 2 6
+```
+
+Each change of `gray` flips one bit, and it changes on the same edges as `bin`.
+
+## Where it stops working
+
+The one-bit promise only holds around a circle whose length is a power of two. Make a 3-bit counter wrap early, after 6 steps instead of 8:
+
+```verilog
+if (bin_reg == 5) bin_next = 0;   // a lap of 6 instead of 8
+else              bin_next = bin_reg + 1;
+```
+
+Now look at the wrap: the Gray code of 5 is `111`, of 0 is `000`. Three bits change at once, and the promise is broken exactly once per lap, which is easy to miss in a short test. A FIFO's depth is a power of two for this reason.
+
+## Why not synchronize the binary pointer and live with it?
+
+Because "live with it" means the reader can see a pointer value that never existed, decide that a FIFO holding three words holds eleven, and read eight words of rubbish. Gray code costs one register and a few XOR gates per pointer. Every asynchronous FIFO you will meet, verilog-ethernet's included, pays it.
+
+## Testing a Gray counter
+
+Check two things on every cycle, not just at the end. First, the Gray value is the Gray code of the binary value, worked out in the testbench another way, bit by bit:
+
+```verilog
+for (k = 0; k < WIDTH - 1; k = k + 1)
+    expected[k] = bin[k] ^ bin[k+1];     // each Gray bit compares two binary neighbours
+expected[WIDTH-1] = bin[WIDTH-1];
+```
+
+Second, the property itself: whenever the counter steps, the old and new Gray values differ in exactly one bit. XOR the two values to get the bits that changed; a number with exactly one bit set is not zero, and clearing its lowest set bit leaves zero:
+
+```verilog
+changed = prev_gray ^ count_gray;
+if (changed == 0 || (changed & (changed - 1)) != 0)
+    $display("not exactly one bit changed");
+```
+
+Run through at least two full laps, so that the wrap is tested, and use two widths, with idle cycles mixed into the counting so that a Gray register that lags behind the binary one shows up.
+
+**The plan for your testbench.** From the shell: the clock, `rst`, `inc`, two counters 3 and 5 bits wide, and a check after every falling edge that compares each Gray output with your own conversion and tests the one-bit property whenever a counter stepped. Count with idle cycles mixed in, then without pauses for two laps of the 5-bit counter. Finally check that 64 steps bring the 3-bit counter back to 0.
+
+## Summary
+
+- A binary pointer changes several bits at once; a synchronizer can deliver a mix.
+- Gray code changes one bit per step, including at the wrap of a power-of-two count.
+- Count in binary, and load a separate Gray register from the Gray code of the next binary value.
+- A signal that crosses clocks comes straight from a flip-flop, never from logic.
+- Test the conversion and the one-bit property on every cycle, across full laps.
+
+:::quiz
+What is the 4-bit Gray code of binary `1011`?
+:::answer
+`1110`: `1011 ^ 0101 = 1110`.
+:::
+
+:::quiz
+Why does `gray_reg` load the Gray code of `bin_next` rather than of `bin_reg`?
+:::answer
+So that both registers change on the same edge. With `bin_reg`, the Gray register would always hold the value of the cycle before, one count behind the binary counter.
+:::
+
+@@ task
+Build `gray_counter`, a counter that keeps its value in binary and in Gray code, both in registers.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `WIDTH` | 4 | counter width, 2 or more |
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk`, `rst` | input | 1 | clock, synchronous reset |
+| `inc` | input | 1 | count up on this edge |
+| `count_bin` | output | `WIDTH` | the count in binary |
+| `count_gray` | output | `WIDTH` | the same count in Gray code |
+
+1. On each rising edge with `inc` high, `count_bin` goes up by one, wrapping from all ones to 0.
+2. `count_gray` comes from its own register, loaded on every edge with the Gray code of the next binary value, so that after every edge it is the Gray code of `count_bin`.
+3. Whenever the count changes, `count_gray` changes in exactly one bit, also at the wrap.
+4. `rst` clears both.
+
+Why this module: the asynchronous FIFOs in the next two problems keep both of their pointers this way.
+
+## The testbench
+
+Module `tb`. Check `count_gray` against your own conversion on every cycle, mix idle cycles into the counting, run through at least two full laps, and test two widths. The planted bugs are:
+
+- a counter whose Gray conversion shifts the wrong way
+- a counter whose Gray register is loaded from the current binary value, so it is one count behind
+- a counter that wraps one step early
+- a counter whose conversion is written out for four bits only
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module gray_counter #(
+    parameter WIDTH = 4
+) (
+    input  wire             clk,
+    input  wire             rst,
+    input  wire             inc,
+    output wire [WIDTH-1:0] count_bin,
+    output wire [WIDTH-1:0] count_gray
+);
+
+// Your code here: bin_reg and gray_reg with their _next values, an always @* block,
+// and a clocked block with the reset at the end.
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module gray_counter #(
+    parameter WIDTH = 4
+) (
+    input  wire             clk,
+    input  wire             rst,
+    input  wire             inc,
+    output wire [WIDTH-1:0] count_bin,
+    output wire [WIDTH-1:0] count_gray
+);
+
+reg [WIDTH-1:0] bin_reg = 0,  bin_next;
+reg [WIDTH-1:0] gray_reg = 0, gray_next;
+
+assign count_bin = bin_reg;
+assign count_gray = gray_reg;
+
+always @* begin
+    bin_next = bin_reg;
+    if (inc) begin
+        bin_next = bin_reg + 1;
+    end
+    // the Gray code of the next value, so both registers change on the same edge
+    gray_next = bin_next ^ (bin_next >> 1);
+end
+
+always @(posedge clk) begin
+    bin_reg <= bin_next;
+    gray_reg <= gray_next;
+
+    if (rst) begin
+        bin_reg <= 0;
+        gray_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk = 1'b0;
+reg        rst = 1'b0;
+reg        inc = 1'b0;
+wire [2:0] bin3, gray3;
+wire [4:0] bin5, gray5;
+
+integer errors = 0;
+integer i;
+reg [4:0] prev5;
+
+// three bits (a full lap is short) and five bits (more than four)
+gray_counter #(.WIDTH(3)) dut3 (.clk(clk), .rst(rst), .inc(inc), .count_bin(bin3), .count_gray(gray3));
+gray_counter #(.WIDTH(5)) dut5 (.clk(clk), .rst(rst), .inc(inc), .count_bin(bin5), .count_gray(gray5));
+
+always #4 clk = ~clk;
+
+// the Gray code worked out bit by bit: each bit compares two binary neighbours
+function [4:0] gray_of;
+    input [4:0] b;
+    input integer w;
+    integer k;
+    begin
+        gray_of = 5'd0;
+        for (k = 0; k < w - 1; k = k + 1) gray_of[k] = b[k] ^ b[k+1];
+        gray_of[w-1] = b[w-1];
+    end
+endfunction
+
+// after every edge: Gray matches binary, which catches a lagging Gray register and a
+// conversion that shifts the wrong way or only knows four bits
+always @(negedge clk) begin
+    if (gray3 !== gray_of(bin3, 3) || gray5 !== gray_of(bin5, 5)) begin
+        $display("t=%0d ns: bin %b / %b gave gray %b / %b", $time, bin3, bin5, gray3, gray5);
+        errors = errors + 1;
+    end
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    @(negedge clk);
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+
+    // count without pauses for two laps of the 5-bit counter (many laps of the 3-bit one),
+    // checking the one-bit property at every step, the wraps included
+    inc = 1'b1;
+    for (i = 0; i < 64; i = i + 1) begin
+        prev5 = gray5;
+        @(negedge clk);
+        if ((prev5 ^ gray5) == 0 || ((prev5 ^ gray5) & ((prev5 ^ gray5) - 1)) != 0) begin
+            $display("t=%0d ns: gray went from %b to %b: not exactly one bit", $time, prev5, gray5);
+            errors = errors + 1;
+        end
+    end
+    // the 3-bit counter must wrap after 8 steps: 64 steps bring it back to 0
+    if (bin3 !== 3'd0 || bin5 !== 5'd0) begin
+        $display("t=%0d ns: after 64 steps bin = %0d / %0d, expected 0 / 0", $time, bin3, bin5);
+        errors = errors + 1;
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+Count in binary, and load a separate register with the Gray code of the next binary value. Using `bin_next` rather than `bin_reg` is what keeps the two registers in step: they change on the same edge. Keeping the Gray value in its own register is what makes it safe to synchronize into another clock domain.
+
+The model testbench runs a 3-bit and a 5-bit counter without pauses and checks after every edge:
+
+- **Gray against a bit-by-bit conversion, every cycle,** catches the conversion that shifts the wrong way, the conversion written for four bits (the 5-bit counter), and the Gray register that lags one count behind (with no pauses, it never catches up).
+- **The one-bit property at every step for 64 steps,** two laps of the 5-bit counter, catches the counter that wraps early: its wrap changes several bits.
+- **Both counters back at 0 after 64 steps** confirms the lap length.
+
+The bit trick `(x & (x - 1)) == 0` is true when `x` has at most one bit set; together with `x != 0` it says "exactly one".
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk = 1'b0;
+reg        rst = 1'b0;
+reg        inc = 1'b0;
+wire [1:0] bin2, gray2;
+wire [3:0] bin4, gray4;
+wire [5:0] bin6, gray6;
+
+// the smallest width, the default, and a wider one
+gray_counter #(.WIDTH(2)) dut2 (.clk(clk), .rst(rst), .inc(inc), .count_bin(bin2), .count_gray(gray2));
+gray_counter #(.WIDTH(4)) dut4 (.clk(clk), .rst(rst), .inc(inc), .count_bin(bin4), .count_gray(gray4));
+gray_counter #(.WIDTH(6)) dut6 (.clk(clk), .rst(rst), .inc(inc), .count_bin(bin6), .count_gray(gray6));
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer checks = 0;
+integer i;
+integer seed = 109;
+
+// model: an integer count of the increments since reset; the binary value is that count
+// modulo 2^WIDTH, and the Gray code is worked out bit by bit
+integer count = 0;
+reg [5:0] prev2, prev4, prev6;
+reg stepped = 1'b0;     // this edge was a count step (taken at the edge, not read back later)
+
+function [5:0] gray_of;
+    input [5:0] b;
+    input integer w;
+    integer k;
+    begin
+        gray_of = 6'd0;
+        for (k = 0; k < w - 1; k = k + 1) gray_of[k] = b[k] ^ b[k+1];
+        gray_of[w-1] = b[w-1];
+    end
+endfunction
+
+function one_bit;
+    input [5:0] a;
+    input [5:0] b;
+    reg   [5:0] x;
+    begin
+        x = a ^ b;
+        one_bit = (x != 0) && ((x & (x - 1)) == 0);
+    end
+endfunction
+
+always @(posedge clk) begin
+    prev2 = gray2; prev4 = gray4; prev6 = gray6;
+    stepped = !rst && inc;
+    if (rst) count = 0;
+    else if (inc) count = count + 1;
+end
+
+always @(negedge clk) begin
+    checks = checks + 1;
+    if (bin2 !== count % 4 || bin4 !== count % 16 || bin6 !== count % 64 ||
+        gray2 !== gray_of(count % 4, 2) || gray4 !== gray_of(count % 16, 4) || gray6 !== gray_of(count % 64, 6)) begin
+        if (errors < 6)
+            $display("t=%0d ns: after %0d increments: bin %b %b %b gray %b %b %b",
+                     $time, count, bin2, bin4, bin6, gray2, gray4, gray6);
+        errors = errors + 1;
+    end
+    // the one-bit property after every count step (a reset is not a step)
+    if (stepped) begin
+        if (!one_bit(prev2, gray2) || !one_bit(prev4, gray4) || !one_bit(prev6, gray6)) begin
+            if (errors < 6)
+                $display("t=%0d ns: a step changed more than one Gray bit: %b>%b %b>%b %b>%b",
+                         $time, prev2, gray2, prev4, gray4, prev6, gray6);
+            errors = errors + 1;
+        end
+    end
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    rst = 1'b1;
+    repeat (2) @(negedge clk);
+    rst = 1'b0;
+
+    // directed: one step, then a pause, a few times
+    for (i = 0; i < 6; i = i + 1) begin
+        inc = 1'b1;
+        @(negedge clk);
+        inc = 1'b0;
+        repeat (2) @(negedge clk);
+    end
+
+    // directed: three full laps of the 6-bit counter without a pause
+    inc = 1'b1;
+    repeat (192) @(negedge clk);
+    inc = 1'b0;
+    repeat (2) @(negedge clk);
+
+    // random: inc on and off, for several more laps
+    for (i = 0; i < 3000; i = i + 1) begin
+        inc = ($unsigned($random(seed)) % 3) != 0;
+        @(negedge clk);
+    end
+    inc = 1'b0;
+
+    // a reset in the middle of a lap
+    repeat (2) @(negedge clk);
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+    inc = 1'b1;
+    repeat (10) @(negedge clk);
+    inc = 1'b0;
+    @(negedge clk);
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches in %0d checks", errors, checks);
+    $finish;
+end
+
+endmodule
+
+@@ mutant The Gray conversion shifts the wrong way: bin ^ (bin << 1)
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module gray_counter #(
+    parameter WIDTH = 4
+) (
+    input  wire             clk,
+    input  wire             rst,
+    input  wire             inc,
+    output wire [WIDTH-1:0] count_bin,
+    output wire [WIDTH-1:0] count_gray
+);
+
+reg [WIDTH-1:0] bin_reg = 0,  bin_next;
+reg [WIDTH-1:0] gray_reg = 0, gray_next;
+
+assign count_bin = bin_reg;
+assign count_gray = gray_reg;
+
+always @* begin
+    bin_next = bin_reg;
+    if (inc) begin
+        bin_next = bin_reg + 1;
+    end
+    gray_next = bin_next ^ (bin_next << 1);
+end
+
+always @(posedge clk) begin
+    bin_reg <= bin_next;
+    gray_reg <= gray_next;
+
+    if (rst) begin
+        bin_reg <= 0;
+        gray_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The Gray register is loaded from the current binary value, so it is one count behind
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module gray_counter #(
+    parameter WIDTH = 4
+) (
+    input  wire             clk,
+    input  wire             rst,
+    input  wire             inc,
+    output wire [WIDTH-1:0] count_bin,
+    output wire [WIDTH-1:0] count_gray
+);
+
+reg [WIDTH-1:0] bin_reg = 0,  bin_next;
+reg [WIDTH-1:0] gray_reg = 0, gray_next;
+
+assign count_bin = bin_reg;
+assign count_gray = gray_reg;
+
+always @* begin
+    bin_next = bin_reg;
+    if (inc) begin
+        bin_next = bin_reg + 1;
+    end
+    gray_next = bin_reg ^ (bin_reg >> 1);
+end
+
+always @(posedge clk) begin
+    bin_reg <= bin_next;
+    gray_reg <= gray_next;
+
+    if (rst) begin
+        bin_reg <= 0;
+        gray_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Wraps one step early: after all ones minus one it goes back to 0
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module gray_counter #(
+    parameter WIDTH = 4
+) (
+    input  wire             clk,
+    input  wire             rst,
+    input  wire             inc,
+    output wire [WIDTH-1:0] count_bin,
+    output wire [WIDTH-1:0] count_gray
+);
+
+reg [WIDTH-1:0] bin_reg = 0,  bin_next;
+reg [WIDTH-1:0] gray_reg = 0, gray_next;
+
+assign count_bin = bin_reg;
+assign count_gray = gray_reg;
+
+always @* begin
+    bin_next = bin_reg;
+    if (inc) begin
+        if (bin_reg == {WIDTH{1'b1}} - 1) begin
+            bin_next = 0;
+        end else begin
+            bin_next = bin_reg + 1;
+        end
+    end
+    gray_next = bin_next ^ (bin_next >> 1);
+end
+
+always @(posedge clk) begin
+    bin_reg <= bin_next;
+    gray_reg <= gray_next;
+
+    if (rst) begin
+        bin_reg <= 0;
+        gray_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The Gray conversion is written out for four bits only, whatever WIDTH says
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module gray_counter #(
+    parameter WIDTH = 4
+) (
+    input  wire             clk,
+    input  wire             rst,
+    input  wire             inc,
+    output wire [WIDTH-1:0] count_bin,
+    output wire [WIDTH-1:0] count_gray
+);
+
+reg [WIDTH-1:0] bin_reg = 0,  bin_next;
+reg [WIDTH-1:0] gray_reg = 0, gray_next;
+
+assign count_bin = bin_reg;
+assign count_gray = gray_reg;
+
+always @* begin
+    bin_next = bin_reg;
+    if (inc) begin
+        bin_next = bin_reg + 1;
+    end
+    gray_next = bin_next;
+    gray_next[0] = bin_next[0] ^ bin_next[1];
+    gray_next[1] = bin_next[1] ^ bin_next[2 % WIDTH];
+    gray_next[2 % WIDTH] = bin_next[2 % WIDTH] ^ bin_next[3 % WIDTH];
+end
+
+always @(posedge clk) begin
+    bin_reg <= bin_next;
+    gray_reg <= gray_next;
+
+    if (rst) begin
+        bin_reg <= 0;
+        gray_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+Two registers that change on the same edge: the binary count, and its Gray code.
+
+@@ hint
+In the `always @*` block: `bin_next` is `bin_reg`, plus one when `inc` is high; `gray_next = bin_next ^ (bin_next >> 1)`. The clocked block loads both, with the reset at the end. For the testbench: count without pauses and compare the Gray value with your own conversion on every cycle; check that each step changes exactly one Gray bit; run two full laps; use two widths, one of them not 4.
+
+@@ hint
+```verilog
+bin_next = inc ? bin_reg + 1 : bin_reg;
+gray_next = bin_next ^ (bin_next >> 1);
+```

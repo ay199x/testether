@@ -1,0 +1,581 @@
+@@ meta
+title: Parameters: one module, many sizes
+top: counter
+clock: clk
+source: rtl/axis_gmii_tx.v takes DATA_WIDTH, ENABLE_PADDING and MIN_FRAME_LENGTH as parameters and sizes its frame-length counter with $clog2 of MIN_FRAME_LENGTH.
+
+@@ lesson
+## The problem: the same counter, three times
+
+Ethernet makes you count things. A frame starts with 8 fixed bytes. Between two frames the wire must stay idle for 12 bytes. A frame may not be shorter than 60 bytes before its checksum. That is three counters already.
+
+Here is the one that counts the 12 idle bytes, 0 to 11:
+
+```verilog
+module gap_counter (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire       en,
+    output reg  [3:0] count,
+    output wire       wrap
+);
+```
+
+The ports are those of the last problem's register without `d`, with `count` in place of `q` and one more output, `wrap`. The body:
+
+```verilog
+assign wrap = en && (count == 4'd11);
+
+always @(posedge clk) begin
+    if (rst)
+        count <= 4'd0;
+    else if (en) begin
+        if (count == 4'd11)
+            count <= 4'd0;
+        else
+            count <= count + 4'd1;
+    end
+end
+
+endmodule
+```
+
+Now you need the 8-byte one and the 60-byte one. You could copy the file twice and edit the numbers. Look at what you would have to edit: the limit `11` appears twice and the width `4` appears five times. Miss one and you get a counter that is almost right. And when you later find a bug in the logic, you get to fix it in three files.
+
+## A parameter is a named constant with a default
+
+Verilog lets a module leave a number open:
+
+```verilog
+module counter #(
+    parameter MAX = 9
+) (
+    input  wire       clk,
+    ...
+);
+
+assign wrap = en && (count == MAX);
+```
+
+The `#( ... )` before the port list holds the parameters. Inside the module you use `MAX` like any number. It is not a signal. Its value is fixed when the circuit is built and can never change while the circuit runs.
+
+## Choosing the value from outside
+
+Whoever instantiates the module picks the value:
+
+```verilog
+counter #(.MAX(11)) gap_count      ( ... );
+counter #(.MAX(7))  preamble_count ( ... );
+counter             ten_count      ( ... );   // MAX keeps its default, 9
+```
+
+That is three different circuits from one file. Each instance has its own `MAX`, and fixing a bug in `counter` fixes all three.
+
+## The width has to follow
+
+There is still a `[3:0]` in the port list. Four bits hold 0 to 15, which is fine for 11 and useless for 59. The width depends on `MAX`.
+
+You could add a second parameter and make the user pass both. Then one day somebody passes `MAX = 59` with `WIDTH = 4`, and the counter silently wraps at 16. A value that can be worked out should be worked out:
+
+```verilog
+module counter #(
+    parameter MAX   = 9,
+    parameter WIDTH = $clog2(MAX + 1)
+) (
+    input  wire             clk,
+    input  wire             rst,
+    input  wire             en,
+    output reg  [WIDTH-1:0] count,
+    output wire             wrap
+);
+```
+
+`$clog2(n)` answers "how many bits do I need to tell `n` different values apart?". `$clog2(10)` is 4, `$clog2(12)` is 4, `$clog2(60)` is 6 and `$clog2(2)` is 1. A counter that runs from 0 to `MAX` has `MAX + 1` different values, which is why the `+ 1` is there.
+
+> **Warning:** `$clog2(MAX)` without the `+ 1` looks fine until `MAX` is a power of two. Counting 0 to 8 takes four bits, but `$clog2(8)` is 3.
+
+The whole thing is evaluated while the circuit is built. No hardware computes a logarithm.
+
+## localparam: a constant nobody outside may change
+
+Sometimes you want a named constant inside the module that is not the user's business:
+
+```verilog
+localparam [WIDTH-1:0] TOP = MAX;
+```
+
+A `localparam` works like a parameter but cannot be set from outside. Use it for values derived from the real parameters and, later, for the names of states in a state machine.
+
+> **For advanced readers:** why is `WIDTH` a `parameter` and not a `localparam`, if nobody should override it? Because Verilog-2001 does not allow a `localparam` inside the `#( ... )` list, and the port list needs the value. Forencich's modules use the same trick: `parameter KEEP_WIDTH = (DATA_WIDTH/8)` is a default that you are expected to leave alone.
+
+## Testing a module that is really many modules
+
+A parameterized module is a whole family of circuits. If your testbench only builds the default, you have tested one member of the family. The `$clog2(MAX)` mistake above passes every test with `MAX = 9`.
+
+So build more than one, with sizes chosen to be awkward, and drive them from the same inputs:
+
+```verilog
+wire [3:0] count_a;   // MAX = 9
+wire [1:0] count_b;   // MAX = 2
+
+counter            dut_a ( .clk(clk), .rst(rst), .en(en), .count(count_a), .wrap(wrap_a) );
+counter #(.MAX(2)) dut_b ( .clk(clk), .rst(rst), .en(en), .count(count_b), .wrap(wrap_b) );
+```
+
+To know what the counters should show, keep a model. In a testbench a model is ordinary software: an `integer` and an `if`.
+
+```verilog
+integer exp_a = 0;
+integer i;
+
+for (i = 0; i < 60; i = i + 1) begin
+    en = (i % 5 != 4);      // count four clocks, pause one
+    #1 check;               // compare count_a with exp_a
+    if (en)                 // what the next rising edge does
+        exp_a = (exp_a == 9) ? 0 : exp_a + 1;
+    @(negedge clk);
+end
+```
+
+A `for` loop inside an `initial` block runs its body once per count, like a loop in any programming language: here sixty clocks of checking in a few lines. The next lesson shows the other kind of `for`, the one that builds hardware.
+
+**The plan for your testbench.** From the shell: the clock, `rst` and `en`, the two counters with their outputs, a model for each, and a `check` task that compares both counts and both `wrap` outputs with the models. Hold reset over two rising edges with `en` low, and check. Then run sixty clocks with `en` low on every fifth one, checking just after each falling edge and updating the models. Those are the moments the planted bugs need: a pause while a counter sits at `MAX`, a wrap at the right count, and a reset while `en` is low.
+
+## Summary
+
+- A `parameter` is a constant with a default, fixed when the circuit is built.
+- `#(.MAX(11))` at the instance overrides it for that instance only.
+- Derive widths with `$clog2`, and remember the `+ 1`.
+- A `localparam` is a constant that cannot be overridden.
+- Test a parameterized module at more than one size.
+
+:::quiz
+`MAX` is 16. How wide must `count` be, and what would `$clog2(MAX)` have given you?
+:::answer
+Five bits: 0 to 16 is 17 values and `$clog2(17)` is 5. `$clog2(16)` is 4, and four bits stop at 15, so the counter could never reach 16.
+:::
+
+@@ task
+Build the counter from the lesson, and a testbench that tries it at two sizes.
+
+## The design
+
+Module `counter`:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `MAX` | 9 | the highest value the counter reaches (at least 1) |
+| `WIDTH` | `$clog2(MAX + 1)` | width of `count`, not meant to be overridden |
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk` | input | 1 | clock, rising edge |
+| `rst` | input | 1 | synchronous reset, active high |
+| `en` | input | 1 | count enable |
+| `count` | output | `WIDTH` | current value |
+| `wrap` | output | 1 | high while `en` is high and `count` equals `MAX` |
+
+On each rising edge of `clk`:
+
+1. If `rst` is high, `count` becomes 0, whatever `en` is.
+2. Otherwise, if `en` is high, `count` goes up by one, or back to 0 if it was `MAX`.
+3. Otherwise `count` keeps its value.
+
+`wrap` is not registered. It is high during the clock cycle whose rising edge takes the counter back to 0.
+
+## The testbench
+
+Your part of the design is only eleven lines, so the weight of this problem is on the testbench. Module `tb`. Build at least two counters with different `MAX`. The four planted bugs are:
+
+- a counter that counts one step too far before wrapping
+- a counter that ignores `en`
+- a `wrap` that ignores `en`
+- a reset that only works while `en` is high
+
+@@ starter design
+`timescale 1ns / 1ps
+
+module counter #(
+    parameter MAX   = 9,
+    parameter WIDTH = $clog2(MAX + 1)
+) (
+    input  wire             clk,
+    input  wire             rst,
+    input  wire             en,
+    output reg  [WIDTH-1:0] count,
+    output wire             wrap
+);
+
+// Your code here: one assign for wrap, one always block for count.
+
+endmodule
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`timescale 1ns / 1ps
+
+module counter #(
+    parameter MAX   = 9,
+    parameter WIDTH = $clog2(MAX + 1)
+) (
+    input  wire             clk,
+    input  wire             rst,
+    input  wire             en,
+    output reg  [WIDTH-1:0] count,
+    output wire             wrap
+);
+
+assign wrap = en && (count == MAX);
+
+always @(posedge clk) begin
+    if (rst)
+        count <= 0;
+    else if (en) begin
+        if (count == MAX)
+            count <= 0;
+        else
+            count <= count + 1;
+    end
+end
+
+endmodule
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk = 1'b0;
+reg        rst = 1'b1;
+reg        en  = 1'b0;
+wire [3:0] count_a;     // MAX = 9, the default
+wire       wrap_a;
+wire [1:0] count_b;     // MAX = 2
+wire       wrap_b;
+
+integer errors = 0;
+integer i;
+integer exp_a = 0;      // what each counter should show
+integer exp_b = 0;
+
+counter dut_a (
+    .clk(clk), .rst(rst), .en(en), .count(count_a), .wrap(wrap_a)
+);
+
+counter #(.MAX(2)) dut_b (
+    .clk(clk), .rst(rst), .en(en), .count(count_b), .wrap(wrap_b)
+);
+
+always #4 clk = ~clk;
+
+task check;
+    begin
+        if (count_a !== exp_a[3:0] || wrap_a !== (en && exp_a == 9)) begin
+            $display("t=%0d ns: MAX=9: count = %0d, wrap = %b, expected count %0d (en = %b)",
+                     $time, count_a, wrap_a, exp_a, en);
+            errors = errors + 1;
+        end
+        if (count_b !== exp_b[1:0] || wrap_b !== (en && exp_b == 2)) begin
+            $display("t=%0d ns: MAX=2: count = %0d, wrap = %b, expected count %0d (en = %b)",
+                     $time, count_b, wrap_b, exp_b, en);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    // two clocks of reset with en low: both counters must reach 0
+    @(negedge clk);
+    @(negedge clk);
+    #1 check;
+    rst = 1'b0;
+
+    for (i = 0; i < 60; i = i + 1) begin
+        en = (i % 5 != 4);          // four counting clocks, then one paused clock
+        #1 check;                   // count and wrap during this cycle
+        if (en) begin               // what the next rising edge will do
+            exp_a = (exp_a == 9) ? 0 : exp_a + 1;
+            exp_b = (exp_b == 2) ? 0 : exp_b + 1;
+        end
+        @(negedge clk);
+    end
+    #1 check;
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The design is the register from the first problem with one more `if` inside, plus a single `assign` for `wrap`. Nothing in the body mentions a width: `count <= 0` and `count + 1` adapt to whatever `WIDTH` turns out to be.
+
+Three things in the model testbench are deliberate:
+
+- **Reset happens with `en` low.** A reset that only works while the counter is enabled leaves `count` at `x`, and `!==` catches it on the first check.
+- **The second counter has `MAX = 2`.** It wraps every three clocks, so sixty clocks exercise the wrap twenty times. The default counter would wrap only a handful of times.
+- **Every fifth clock is a pause.** With `MAX = 2`, the pause at loop step 9 lands exactly when the counter sits at 2. That is the only moment a `wrap` that ignores `en` looks different from a correct one.
+
+Each loop step checks `count` and `wrap` first, and only then updates the model for the coming rising edge. Keeping "check now" and "predict the next edge" in that order is the habit to take away.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk = 1'b0;
+reg        rst = 1'b1;
+reg        en  = 1'b0;
+wire [3:0] count_a;     // MAX = 9
+wire       wrap_a;
+wire [0:0] count_b;     // MAX = 1
+wire       wrap_b;
+wire [3:0] count_c;     // MAX = 11
+wire       wrap_c;
+
+integer errors = 0;
+integer i;
+integer exp_a = 0;
+integer exp_b = 0;
+integer exp_c = 0;
+reg     held_a = 1'b0;
+reg     held_b = 1'b0;
+reg     held_c = 1'b0;
+
+counter dut_a (
+    .clk(clk), .rst(rst), .en(en), .count(count_a), .wrap(wrap_a)
+);
+
+counter #(.MAX(1)) dut_b (
+    .clk(clk), .rst(rst), .en(en), .count(count_b), .wrap(wrap_b)
+);
+
+counter #(.MAX(11)) dut_c (
+    .clk(clk), .rst(rst), .en(en), .count(count_c), .wrap(wrap_c)
+);
+
+always #4 clk = ~clk;
+
+task report;
+    input integer max;
+    input integer got;
+    input         got_wrap;
+    input integer want;
+    begin
+        if (errors < 6)
+            $display("t=%0d ns: MAX=%0d: count = %0d, wrap = %b; expected count = %0d, wrap = %b (en = %b)",
+                     $time, max, got, got_wrap, want, (en && want == max), en);
+        errors = errors + 1;
+    end
+endtask
+
+task check;
+    begin
+        if (count_a !== exp_a[3:0] || wrap_a !== (en && exp_a == 9))
+            report(9, count_a, wrap_a, exp_a);
+        if (count_b !== exp_b[0:0] || wrap_b !== (en && exp_b == 1))
+            report(1, count_b, wrap_b, exp_b);
+        if (count_c !== exp_c[3:0] || wrap_c !== (en && exp_c == 11))
+            report(11, count_c, wrap_c, exp_c);
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    // reset with en low
+    @(negedge clk);
+    @(negedge clk);
+    #1 check;
+    rst = 1'b0;
+
+    for (i = 0; i < 400; i = i + 1) begin
+        if (i < 100)
+            en = (i % 5 != 4);
+        else
+            en = $random & 1;
+        // the first time each counter sits at MAX, pause it for one clock
+        if (exp_a == 9 && !held_a) begin
+            en = 1'b0;
+            held_a = 1'b1;
+        end else if (exp_b == 1 && !held_b) begin
+            en = 1'b0;
+            held_b = 1'b1;
+        end else if (exp_c == 11 && !held_c) begin
+            en = 1'b0;
+            held_c = 1'b1;
+        end
+        #1 check;
+        if (en) begin
+            exp_a = (exp_a == 9)  ? 0 : exp_a + 1;
+            exp_b = (exp_b == 1)  ? 0 : exp_b + 1;
+            exp_c = (exp_c == 11) ? 0 : exp_c + 1;
+        end
+        @(negedge clk);
+    end
+
+    // reset in the middle of counting, with en high
+    rst = 1'b1;
+    en  = 1'b1;
+    @(negedge clk);
+    exp_a = 0;
+    exp_b = 0;
+    exp_c = 0;
+    rst = 1'b0;
+    en  = 1'b0;
+    #1 check;
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches", errors);
+    $finish;
+end
+
+endmodule
+
+@@ mutant Counts one step too far: it wraps after MAX + 1 instead of MAX
+`timescale 1ns / 1ps
+
+module counter #(
+    parameter MAX   = 9,
+    parameter WIDTH = $clog2(MAX + 1)
+) (
+    input  wire             clk,
+    input  wire             rst,
+    input  wire             en,
+    output reg  [WIDTH-1:0] count,
+    output wire             wrap
+);
+
+assign wrap = en && (count == MAX + 1);
+
+always @(posedge clk) begin
+    if (rst)
+        count <= 0;
+    else if (en) begin
+        if (count == MAX + 1)
+            count <= 0;
+        else
+            count <= count + 1;
+    end
+end
+
+endmodule
+
+@@ mutant Ignores en: it counts on every clock
+`timescale 1ns / 1ps
+
+module counter #(
+    parameter MAX   = 9,
+    parameter WIDTH = $clog2(MAX + 1)
+) (
+    input  wire             clk,
+    input  wire             rst,
+    input  wire             en,
+    output reg  [WIDTH-1:0] count,
+    output wire             wrap
+);
+
+assign wrap = en && (count == MAX);
+
+always @(posedge clk) begin
+    if (rst)
+        count <= 0;
+    else begin
+        if (count == MAX)
+            count <= 0;
+        else
+            count <= count + 1;
+    end
+end
+
+endmodule
+
+@@ mutant wrap ignores en: it is high whenever count equals MAX
+`timescale 1ns / 1ps
+
+module counter #(
+    parameter MAX   = 9,
+    parameter WIDTH = $clog2(MAX + 1)
+) (
+    input  wire             clk,
+    input  wire             rst,
+    input  wire             en,
+    output reg  [WIDTH-1:0] count,
+    output wire             wrap
+);
+
+assign wrap = (count == MAX);
+
+always @(posedge clk) begin
+    if (rst)
+        count <= 0;
+    else if (en) begin
+        if (count == MAX)
+            count <= 0;
+        else
+            count <= count + 1;
+    end
+end
+
+endmodule
+
+@@ mutant Reset only works while en is high
+`timescale 1ns / 1ps
+
+module counter #(
+    parameter MAX   = 9,
+    parameter WIDTH = $clog2(MAX + 1)
+) (
+    input  wire             clk,
+    input  wire             rst,
+    input  wire             en,
+    output reg  [WIDTH-1:0] count,
+    output wire             wrap
+);
+
+assign wrap = en && (count == MAX);
+
+always @(posedge clk) begin
+    if (en) begin
+        if (rst)
+            count <= 0;
+        else if (count == MAX)
+            count <= 0;
+        else
+            count <= count + 1;
+    end
+end
+
+endmodule
+
+@@ hint
+`wrap` is a single `assign` outside the `always` block: it is true when `en` is high and `count` equals `MAX`. The `always` block is the register from the first problem, with the "load" branch replaced by "count up, or go back to 0".
+
+@@ hint
+Two of the planted bugs only show at one particular moment, so your testbench has to create it. A `wrap` that ignores `en` looks correct unless `en` is low while the counter sits at `MAX`. A small `MAX` makes that easy to hit: with `MAX = 2`, pausing on every fifth clock lands on it within ten clocks. And reset your counters while `en` is low.
+
+@@ hint
+Design:
+
+```verilog
+assign wrap = en && (count == MAX);
+
+always @(posedge clk) begin
+    if (rst)
+        count <= 0;
+    else if (en) begin
+        // count == MAX goes back to 0, anything else goes up by one
+    end
+end
+```
+
+Testbench loop, once per clock: set `en`, wait `#1`, compare `count` and `wrap` with the model, update the model if `en` is high, then `@(negedge clk)`.

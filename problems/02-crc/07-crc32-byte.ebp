@@ -1,0 +1,608 @@
+@@ meta
+title: A byte per clock: unrolling the CRC
+top: crc32_byte
+clock: clk
+source: rtl/axis_gmii_rx.v and rtl/axis_gmii_tx.v update crc_state once per byte through an lfsr instance with DATA_WIDTH 8; rtl/lfsr.v works out, while the design is being built, which state and data bits each output bit XORs together.
+
+@@ lesson
+## A byte every 8 ns
+
+The serial register of the last problem takes one bit per clock. A gigabit MAC receives a byte every 8 ns, so a serial CRC would need a 1 GHz clock. The answer is to do eight steps of the register in one clock: **unroll** the loop.
+
+## Eight steps in a function
+
+Write the step once, in a loop that runs eight times, inside a function. Each pass uses the result of the pass before, exactly as the serial register would on eight consecutive clocks, and takes the byte's bits in cable order, bit 0 first:
+
+```verilog
+function [31:0] crc_step8;
+    input [31:0] s;
+    input [7:0]  d;
+    integer k;
+    begin
+        crc_step8 = s;
+        for (k = 0; k < 8; k = k + 1) begin
+            crc_step8 = {1'b0, crc_step8[31:1]} ^
+                        ((crc_step8[0] ^ d[k]) ? POLY_REV : 32'h0);
+        end
+    end
+endfunction
+```
+
+The register then takes all eight steps on one edge:
+
+```verilog
+state_next = state_reg;
+if (data_valid) state_next = crc_step8(state_reg, data);
+```
+
+Everything else is unchanged from the serial version: start at all ones, reset between frames, and send the register inverted.
+
+## What the tools build
+
+A loop with a fixed count unrolls into logic, and a chain of XORs collapses into one XOR per output bit. Each bit of the new state is the XOR of a few old state bits and a few data bits. Two of the 32 equations:
+
+```verilog
+// s is the old state, d the byte
+state_next[31] = s[1] ^ s[7] ^ d[1] ^ d[7];
+state_next[24] = s[0] ^ s[2] ^ s[4] ^ s[5] ^ s[7] ^ d[0] ^ d[2] ^ d[4] ^ d[5] ^ d[7];
+```
+
+The widest of the 32 has only fourteen inputs, two levels of six-input lookup tables, which fits easily in 8 ns. You do not write these equations; the function describes them and the tools find them. `lfsr.v` goes one step further and works out the equations itself, in a function the tools run while building the design, so that the same module serves any polynomial and any width.
+
+> **Key insight:** look at the equations: data bit j always appears next to state bit j. XORing the byte into the bottom of the register and then shifting eight times with no data gives the same result. That is why software CRCs can use a 256-entry table indexed by `state ^ byte`.
+
+## Where it stops working: the order of the bits
+
+The loop must take bit 0 of the byte first, as the cable does. Run it the other way:
+
+```verilog
+for (k = 7; k >= 0; k = k - 1)      // bit 7 first: not the cable's order
+```
+
+and every byte goes in backwards. The register still produces a confident 32-bit answer, but for `"123456789"` it is `1898913F`, not `CBF43926`. The other classic slip in unrolling is to use the function's input `s` inside the loop instead of the running value `crc_step8`: then each step starts again from the old state, and only the last one counts.
+
+## Wider still
+
+Nothing in the function depends on the number eight. Unroll 64 steps and the register takes eight bytes per clock. That is how a 10 Gb/s MAC keeps up at 156.25 MHz, and it is why `lfsr.v` has a `DATA_WIDTH` parameter. The price is in the equations: the widest output bit then has 52 inputs instead of 14, three levels of lookup tables, and those XOR trees must settle within one clock period. At gigabit speed, eight bits in 8 ns is comfortable. The Synthesize button on this page reports the longest path, so you can see the margin for yourself and compare it with the serial version.
+
+## Why not a lookup table, as in software?
+
+Software uses the table because it has memory and no XOR gates to spare. Hardware has the opposite: a 256-entry table of 32-bit words would need a block RAM and a clock cycle to read it, while the equations above cost a few dozen LUTs and no latency. The FPGA's way and the CPU's way reach the same CRC.
+
+## Testing: two implementations again
+
+You have the serial register from the last problem. Put its step into the testbench as a function, run it eight times per byte in the bit order of the cable, and compare it with the byte-wide design after every byte:
+
+```verilog
+for (k = 0; k < 8; k = k + 1)
+    model = {1'b0, model[31:1]} ^ ((model[0] ^ byte_in[k]) ? 32'hEDB88320 : 32'h0);
+```
+
+Check the published values too: the empty message gives `00000000` and `"123456789"` gives `CBF43926`.
+
+**The plan for your testbench.** From the shell: the clock, `rst`, `data` and `data_valid`, the instance, and the serial step above as a function. A task resets the CRC and sends a message a byte at a time. Check the empty message, `"123456789"` against `CBF43926`, and the single byte `00` against `D202EF8D`; then random messages, compared with the function after every byte.
+
+## Summary
+
+- Unrolling does eight steps of the serial register in one clock: a byte per 8 ns.
+- Write the step once in a loop inside a function; each pass uses the result of the last.
+- The tools turn it into one XOR equation per state bit.
+- Take the byte's bits from bit 0 up, the order of the cable.
+- Compare with the serial version after every byte, and check `CBF43926`.
+
+:::quiz
+Which state and data bits does `state_next[31]` depend on?
+:::answer
+`s[1]`, `s[7]`, `d[1]` and `d[7]`. Data bit j always comes paired with state bit j.
+:::
+
+@@ task
+Build `crc32_byte`, Ethernet's CRC-32 one byte per clock.
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk`, `rst` | input | 1 | clock, synchronous reset |
+| `data` | input | 8 | the next byte of the message |
+| `data_valid` | input | 1 | `data` holds a byte on this edge |
+| `crc` | output | 32 | the CRC of the bytes so far: the register, inverted |
+
+1. The register starts at `32'hFFFFFFFF`, and `rst` sets it there again.
+2. On an edge with `data_valid` high, the register takes eight steps of the serial register of the last problem, one per bit of `data`, bit 0 first.
+3. On an edge with `data_valid` low the register holds.
+4. `crc` is the register inverted. After the bytes of `"123456789"`, `crc` is `32'hCBF43926`.
+
+Why this module: the receive and transmit MACs update the CRC once per byte this way.
+
+## The testbench
+
+Module `tb`. Compare with the serial register's step, written as a function in the testbench, after every byte of random messages; check the empty message and `"123456789"`. The planted bugs are:
+
+- a CRC that takes each byte's bits from bit 7 down
+- a CRC that does only seven steps per byte
+- a CRC whose steps all start from the old state instead of the running value
+- a CRC that outputs the register without inverting it
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module crc32_byte (
+    input  wire        clk,
+    input  wire        rst,
+    input  wire [7:0]  data,
+    input  wire        data_valid,
+    output wire [31:0] crc
+);
+
+localparam [31:0] POLY_REV = 32'hEDB88320;
+
+reg [31:0] state_reg = 32'hFFFFFFFF, state_next;
+
+// Your code here: a function crc_step8 that does eight steps of the serial register, an
+// always @* block that calls it when data_valid is high, a clocked block with the reset at
+// the end, and the inverted register on crc.
+
+assign crc = 32'd0;
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module crc32_byte (
+    input  wire        clk,
+    input  wire        rst,
+    input  wire [7:0]  data,
+    input  wire        data_valid,
+    output wire [31:0] crc
+);
+
+localparam [31:0] POLY_REV = 32'hEDB88320;
+
+reg [31:0] state_reg = 32'hFFFFFFFF, state_next;
+
+assign crc = ~state_reg;
+
+// eight steps of the serial register, bit 0 of the byte first
+function [31:0] crc_step8;
+    input [31:0] s;
+    input [7:0]  d;
+    integer k;
+    begin
+        crc_step8 = s;
+        for (k = 0; k < 8; k = k + 1) begin
+            crc_step8 = {1'b0, crc_step8[31:1]} ^ ((crc_step8[0] ^ d[k]) ? POLY_REV : 32'h0);
+        end
+    end
+endfunction
+
+always @* begin
+    state_next = state_reg;
+    if (data_valid) begin
+        state_next = crc_step8(state_reg, data);
+    end
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+
+    if (rst) begin
+        state_reg <= 32'hFFFFFFFF;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+reg  [7:0]  data = 8'd0;
+reg         data_valid = 1'b0;
+wire [31:0] crc;
+
+integer errors = 0;
+integer b;
+reg [7:0] msg [0:8];
+
+crc32_byte dut (.clk(clk), .rst(rst), .data(data), .data_valid(data_valid), .crc(crc));
+
+always #4 clk = ~clk;
+
+task send;
+    input integer n;
+    begin
+        @(negedge clk);
+        rst = 1'b1;
+        @(negedge clk);
+        rst = 1'b0;
+        for (b = 0; b < n; b = b + 1) begin
+            data = msg[b];
+            data_valid = 1'b1;
+            @(negedge clk);
+        end
+        data_valid = 1'b0;
+    end
+endtask
+
+task expect_crc;
+    input [31:0] want;
+    begin
+        if (crc !== want) begin
+            $display("t=%0d ns: crc is %h, expected %h", $time, crc, want);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    msg[0] = "1"; msg[1] = "2"; msg[2] = "3"; msg[3] = "4"; msg[4] = "5";
+    msg[5] = "6"; msg[6] = "7"; msg[7] = "8"; msg[8] = "9";
+
+    // Story 1: the empty message gives 00000000 (a CRC that forgets to invert gives FFFFFFFF).
+    send(0);
+    expect_crc(32'h00000000);
+
+    // Story 2: the check value. "123456789" gives CBF43926; bits taken from bit 7 down give
+    // 1898913F, seven steps per byte B656223A, and steps from the old state E90177C6.
+    send(9);
+    expect_crc(32'hCBF43926);
+
+    // Story 3: one byte, 00, gives the published D202EF8D.
+    msg[0] = 8'h00;
+    send(1);
+    expect_crc(32'hD202EF8D);
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The serial step from the last problem goes into a function, inside a loop that runs once per bit of the byte, bit 0 first. Each pass works on the function's own running value, `crc_step8`, so the passes chain exactly as eight clocks of the serial register would. The always block calls it once per byte; start value, reset and inverted output are as before.
+
+The loop has a constant count, so the tools unroll it and reduce each output bit to a single XOR of a few state and data bits. The design is pure equations, with no lookup table.
+
+The model testbench uses published answers:
+
+- **Story 1, the empty message,** catches a CRC that outputs the register without inverting it.
+- **Story 2, the check value,** catches the three unrolling mistakes: bits taken from bit 7 down, seven steps per byte, and steps that each start from the old state.
+- **Story 3, the byte `00`,** a second known answer.
+
+The reference testbench compares the design with the serial step, run in the testbench, after every byte of random messages with gaps in `data_valid`.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+reg  [7:0]  data = 8'd0;
+reg         data_valid = 1'b0;
+wire [31:0] crc;
+
+crc32_byte dut (.clk(clk), .rst(rst), .data(data), .data_valid(data_valid), .crc(crc));
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer checks = 0;
+integer seed = 207;
+integer n, b, k, len;
+reg [7:0]  msg [0:99];
+reg [31:0] model;
+reg [31:0] held;
+
+// model: the serial register's step, eight times per byte, bit 0 first
+task model_byte;
+    input [7:0] d;
+    begin
+        for (k = 0; k < 8; k = k + 1) model = {1'b0, model[31:1]} ^ ((model[0] ^ d[k]) ? 32'hEDB88320 : 32'h0);
+    end
+endtask
+
+task check;
+    input [31:0] expected;
+    input [8*24:1] what;
+    begin
+        checks = checks + 1;
+        if (crc !== expected) begin
+            if (errors < 6) $display("t=%0d ns: %0s: crc is %h, expected %h", $time, what, crc, expected);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+// reset, then send count bytes of msg, checking against the model after every byte; with
+// gaps, data_valid drops at random with random data on the bus, and crc must hold
+task send;
+    input integer count;
+    input         with_gaps;
+    begin
+        @(negedge clk);
+        rst = 1'b1;
+        data_valid = 1'b0;
+        @(negedge clk);
+        rst = 1'b0;
+        model = 32'hFFFFFFFF;
+        check(~model, "after reset");
+        for (b = 0; b < count; b = b + 1) begin
+            data = msg[b];
+            data_valid = 1'b1;
+            @(negedge clk);
+            model_byte(msg[b]);
+            check(~model, "after a byte");
+            while (with_gaps && ($unsigned($random(seed)) % 3) == 0) begin
+                held = crc;
+                data_valid = 1'b0;
+                data = $random(seed);
+                @(negedge clk);
+                check(held, "during a gap");
+            end
+        end
+        data_valid = 1'b0;
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (2) @(negedge clk);
+
+    // published values
+    msg[0] = "1"; msg[1] = "2"; msg[2] = "3"; msg[3] = "4"; msg[4] = "5";
+    msg[5] = "6"; msg[6] = "7"; msg[7] = "8"; msg[8] = "9";
+    send(9, 1'b0);
+    check(32'hCBF43926, "the check value");
+    send(0, 1'b0);
+    check(32'h00000000, "the empty message");
+    msg[0] = 8'h00;
+    send(1, 1'b0);
+    check(32'hD202EF8D, "the byte 00");
+
+    // random messages against the serial model, with and without gaps
+    for (n = 0; n < 80; n = n + 1) begin
+        len = $unsigned($random(seed)) % 100;
+        for (b = 0; b < len; b = b + 1) msg[b] = $random(seed);
+        send(len, n % 2);
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches in %0d checks", errors, checks);
+    $finish;
+end
+
+endmodule
+
+@@ mutant Takes each byte's bits from bit 7 down
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module crc32_byte (
+    input  wire        clk,
+    input  wire        rst,
+    input  wire [7:0]  data,
+    input  wire        data_valid,
+    output wire [31:0] crc
+);
+
+localparam [31:0] POLY_REV = 32'hEDB88320;
+
+reg [31:0] state_reg = 32'hFFFFFFFF, state_next;
+
+assign crc = ~state_reg;
+
+function [31:0] crc_step8;
+    input [31:0] s;
+    input [7:0]  d;
+    integer k;
+    begin
+        crc_step8 = s;
+        for (k = 7; k >= 0; k = k - 1) begin
+            crc_step8 = {1'b0, crc_step8[31:1]} ^ ((crc_step8[0] ^ d[k]) ? POLY_REV : 32'h0);
+        end
+    end
+endfunction
+
+always @* begin
+    state_next = state_reg;
+    if (data_valid) begin
+        state_next = crc_step8(state_reg, data);
+    end
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+
+    if (rst) begin
+        state_reg <= 32'hFFFFFFFF;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Does only seven steps per byte
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module crc32_byte (
+    input  wire        clk,
+    input  wire        rst,
+    input  wire [7:0]  data,
+    input  wire        data_valid,
+    output wire [31:0] crc
+);
+
+localparam [31:0] POLY_REV = 32'hEDB88320;
+
+reg [31:0] state_reg = 32'hFFFFFFFF, state_next;
+
+assign crc = ~state_reg;
+
+function [31:0] crc_step8;
+    input [31:0] s;
+    input [7:0]  d;
+    integer k;
+    begin
+        crc_step8 = s;
+        for (k = 0; k < 7; k = k + 1) begin
+            crc_step8 = {1'b0, crc_step8[31:1]} ^ ((crc_step8[0] ^ d[k]) ? POLY_REV : 32'h0);
+        end
+    end
+endfunction
+
+always @* begin
+    state_next = state_reg;
+    if (data_valid) begin
+        state_next = crc_step8(state_reg, data);
+    end
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+
+    if (rst) begin
+        state_reg <= 32'hFFFFFFFF;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Every step starts from the old state instead of the running value
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module crc32_byte (
+    input  wire        clk,
+    input  wire        rst,
+    input  wire [7:0]  data,
+    input  wire        data_valid,
+    output wire [31:0] crc
+);
+
+localparam [31:0] POLY_REV = 32'hEDB88320;
+
+reg [31:0] state_reg = 32'hFFFFFFFF, state_next;
+
+assign crc = ~state_reg;
+
+function [31:0] crc_step8;
+    input [31:0] s;
+    input [7:0]  d;
+    integer k;
+    begin
+        crc_step8 = s;
+        for (k = 0; k < 8; k = k + 1) begin
+            crc_step8 = {1'b0, s[31:1]} ^ ((s[0] ^ d[k]) ? POLY_REV : 32'h0);
+        end
+    end
+endfunction
+
+always @* begin
+    state_next = state_reg;
+    if (data_valid) begin
+        state_next = crc_step8(state_reg, data);
+    end
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+
+    if (rst) begin
+        state_reg <= 32'hFFFFFFFF;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Outputs the register without inverting it
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module crc32_byte (
+    input  wire        clk,
+    input  wire        rst,
+    input  wire [7:0]  data,
+    input  wire        data_valid,
+    output wire [31:0] crc
+);
+
+localparam [31:0] POLY_REV = 32'hEDB88320;
+
+reg [31:0] state_reg = 32'hFFFFFFFF, state_next;
+
+assign crc = state_reg;
+
+function [31:0] crc_step8;
+    input [31:0] s;
+    input [7:0]  d;
+    integer k;
+    begin
+        crc_step8 = s;
+        for (k = 0; k < 8; k = k + 1) begin
+            crc_step8 = {1'b0, crc_step8[31:1]} ^ ((crc_step8[0] ^ d[k]) ? POLY_REV : 32'h0);
+        end
+    end
+endfunction
+
+always @* begin
+    state_next = state_reg;
+    if (data_valid) begin
+        state_next = crc_step8(state_reg, data);
+    end
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+
+    if (rst) begin
+        state_reg <= 32'hFFFFFFFF;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+Put the serial step into a function, in a loop over the eight bits of the byte, and call it once per byte.
+
+@@ hint
+Inside the function, each pass must use the running value (`crc_step8`), not the input `s`, and take `d[k]` with `k` counting up from 0. For the testbench: run the serial step eight times per byte in the testbench, bit 0 first, and compare after every byte; then check `"123456789"` against `CBF43926`.
+
+@@ hint
+```verilog
+crc_step8 = s;
+for (k = 0; k < 8; k = k + 1)
+    crc_step8 = {1'b0, crc_step8[31:1]} ^ ((crc_step8[0] ^ d[k]) ? POLY_REV : 32'h0);
+```

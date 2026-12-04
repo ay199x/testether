@@ -1,0 +1,1108 @@
+@@ meta
+title: Merging streams: whole frames, one at a time
+top: axis_arb_mux
+clock: clk
+uses: 04-skid-buffer, 10-priority-encoder, 12-arbiter-block
+source: lib/axis/rtl/axis_arb_mux.v instantiates arbiter with ARB_BLOCK = 1 and ARB_BLOCK_ACK = 1, acknowledges a port when its byte with tlast is taken, picks the granted input with s_axis_tdata_reg[grant_encoded*DATA_WIDTH +: DATA_WIDTH], and is ready only to the granted input; rtl/ip_complete.v merges ARP and IP frames with a two-input eth_arb_mux.
+
+@@ lesson
+## Two senders, one wire
+
+Later in the course the stack has two things to send: ARP replies (stage 7) and IP packets (stage 8). There is one MAC, so their frames must be merged onto one stream. Bytes cannot be mixed: a frame is a run of bytes from `tlast` to `tlast`, and two frames shuffled together are two broken frames. The merge has to pick a sender, pass its whole frame, and only then pick again. verilog-ethernet's `axis_arb_mux` does exactly that, and `rtl/ip_complete.v` merges ARP and IP with its Ethernet cousin.
+
+## Ask, win, hold
+
+You built the decision already. Each input asks while it has a byte to offer, and the arbiter in its blocking, acknowledge mode grants one input and keeps the grant until that input acknowledges:
+
+```verilog
+arbiter #(
+    .PORTS(S_COUNT), .ARB_TYPE_ROUND_ROBIN(ARB_TYPE_ROUND_ROBIN),
+    .ARB_BLOCK(1), .ARB_BLOCK_ACK(1), .ARB_LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+) arb_inst (
+    .clk(clk), .rst(rst), .request(request), .acknowledge(acknowledge),
+    .grant(grant), .grant_valid(grant_valid), .grant_encoded(grant_encoded)
+);
+```
+
+The acknowledge is the end of the frame: the granted input's byte with `tlast`, taken.
+
+```verilog
+assign acknowledge = grant & s_axis_tvalid & s_axis_tready & s_axis_tlast;
+assign request     = s_axis_tvalid & ~acknowledge;
+```
+
+The second line is the subtle one; it gets its own section below. The grant does not care about gaps: if the granted input drops `tvalid` in the middle of a frame, the grant waits for it.
+
+## Picking one input out of a bus
+
+As in verilog-ethernet, the inputs come packed side by side: with two inputs, `s_axis_tdata` is 16 bits, input 0 in bits 7 to 0 and input 1 in bits 15 to 8. To pick input `n`, you need 8 bits starting at bit `n * 8`, and `n` is a signal. Verilog's **indexed part-select** says exactly that: `[start +: width]` takes `width` bits upwards from `start`, and only the width has to be a constant.
+
+```verilog
+wire [7:0] mux_tdata  = s_axis_tdata[grant_encoded*8 +: 8];   // grant 1: bits 15 to 8
+wire       mux_tvalid = s_axis_tvalid[grant_encoded] && grant_valid;
+wire       mux_tlast  = s_axis_tlast[grant_encoded];
+wire       mux_tuser  = s_axis_tuser[grant_encoded];
+
+assign s_axis_tready = grant & {S_COUNT{mux_tready}};   // ready only to the winner
+```
+
+Only the granted input sees `tready`. Every other input keeps offering its byte and waits its turn, which is the stream rule doing the work.
+
+## A register on the way out
+
+The merged stream goes through your skid buffer before it leaves. Its `s_axis_tready` comes from a register, so no path of logic runs from `m_axis_tready` back through the mux to the inputs, and the mux can be placed anywhere in a design without hurting timing.
+
+```verilog
+axis_skid out_inst (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(mux_tdata), .s_axis_tvalid(mux_tvalid), .s_axis_tready(mux_tready),
+    .s_axis_tlast(mux_tlast), .s_axis_tuser(mux_tuser),
+    .m_axis_tdata(m_axis_tdata), .m_axis_tvalid(m_axis_tvalid), .m_axis_tready(m_axis_tready),
+    .m_axis_tlast(m_axis_tlast), .m_axis_tuser(m_axis_tuser)
+);
+```
+
+## Where it stops working: the frame that just ended
+
+Write `request = s_axis_tvalid` and look at the edge where input 0's last byte is taken. The acknowledge ends the hold, and the arbiter chooses again on that same edge, from the requests it sees. Input 0's `tvalid` is still high, because the last byte is on its way. If nobody else asks right then, input 0 wins again, with nothing left to send. The new hold waits for a `tlast` from input 0 that may never come, and input 1 waits behind it for ever.
+
+Hiding the finishing input's request for that one edge cures it. Here input 0 sends a two-byte frame and input 1 starts asking right after it (`grant` shows 1 for input 0, 2 for input 1, 0 for nobody):
+
+```wave
+clk      pppppppp
+tvalid0  11100000
+tlast0   00100000
+tvalid1  00011110
+grant    ==.==..= 0 1 0 2 0
+m_data   xx==x=== A0 A1 B0 B1 B2
+```
+
+Input 0's first byte waits one cycle for the grant. Its last byte, `A1`, is taken on the edge that ends column 2, and because input 0 does not ask on that edge, nobody holds the grant in column 3. Input 1, asking from column 3, wins on the edge that ends it, and its bytes follow, one register later on the output. Without the mask, input 0 would have won that edge with nothing more to send, and input 1 would have waited for ever. The price is an idle cycle between two frames from the same input, which must ask again. On Ethernet, frames are at least 12 bytes apart anyway.
+
+> **In the real code:** `axis_arb_mux.v` registers every input first and asks with `s_axis_tvalid | (s_axis_tvalid_reg & ~grant)`, so that the finishing input's request is its next byte, not the one leaving. That saves the idle cycle at the cost of a register per input.
+
+## Why not merge byte by byte and sort it out later?
+
+Because nobody downstream could sort it out. The MAC sends what it gets, in order, and the far end sees two broken frames. Holding a grant for a whole frame costs the other input some waiting, and nothing else.
+
+## Testing a merge
+
+Put the input's number into the data: with `tdata = {input, count}`, the checker can tell where every byte came from. Keep one scoreboard per input, and check that a frame, once started, carries on from the same input until its `tlast`:
+
+```verilog
+src = m_axis_tdata[7:6];
+if (in_frame && src != frame_src)
+    $display("a frame from input %0d was cut by a byte from input %0d", frame_src, src);
+in_frame = !m_axis_tlast;
+frame_src = src;
+```
+
+Send from one input alone and then from the other, and wait for both with a time-out. Start frames on both inputs in the same cycle, with gaps inside them. Stall the receiver while both send.
+
+**The plan for your testbench.** From the shell: the clock, `rst`, two input streams, the output with its `tready`, one scoreboard per input filled as bytes are taken, the cut-frame check above, and a wait task with a time-out. Then three stories in the task's order: each input alone, both inputs starting four-byte frames on the same cycle with a pause inside each, and both sending while the receiver takes a byte only every third cycle.
+
+## Summary
+
+- Merging streams means passing whole frames: pick an input, pass its frame, then pick again.
+- The arbiter's acknowledge mode holds the grant until the granted input's byte with `tlast` is taken.
+- `s_axis_tdata[grant_encoded*8 +: 8]` picks the granted input; only it sees `tready`.
+- A finishing input must not ask on the edge its last byte goes, or it can win again with nothing to send.
+- A skid buffer on the output keeps the merge free of long paths.
+
+:::quiz
+With three inputs, which bits does `s_axis_tdata[grant_encoded*8 +: 8]` pick when `grant_encoded` is 2?
+:::answer
+Bits 23 to 16: it starts at bit 16 and takes 8 bits upwards.
+:::
+
+:::quiz
+Input 1 starts a frame while input 0 is in the middle of one and has paused. Does input 1 get the stream?
+:::answer
+No. Input 0 holds the grant until its byte with `tlast` is taken, pause or not; input 1 keeps offering its first byte until then.
+:::
+
+@@ task
+Build `axis_arb_mux`, which merges `S_COUNT` input streams into one, a whole frame at a time. `priority_encoder`, `arbiter` and `axis_skid` are compiled with your design.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `S_COUNT` | 2 | number of inputs, 2 to 4 |
+| `ARB_TYPE_ROUND_ROBIN` | 0 | 0: fixed priority; 1: round robin |
+| `ARB_LSB_HIGH_PRIORITY` | 1 | 1: input 0 has the highest priority; 0: the highest input does |
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk`, `rst` | input | 1 | clock, synchronous reset |
+| `s_axis_tdata` | input | `S_COUNT*8` | input data, input `n` in bits `n*8+7` to `n*8` |
+| `s_axis_tvalid`, `s_axis_tlast`, `s_axis_tuser` | input | `S_COUNT` | one bit per input |
+| `s_axis_tready` | output | `S_COUNT` | one bit per input |
+| `m_axis_tdata`, `m_axis_tvalid`, `m_axis_tlast`, `m_axis_tuser` | output | 8, 1, 1, 1 | merged stream |
+| `m_axis_tready` | input | 1 | the receiver takes the byte |
+
+1. An `arbiter` with `PORTS = S_COUNT`, your two arbitration parameters, `ARB_BLOCK = 1` and `ARB_BLOCK_ACK = 1` chooses the input.
+2. `acknowledge` is high for the granted input when its byte with `tlast` is taken.
+3. `request` is `s_axis_tvalid`, except that an input does not ask on the edge it is acknowledged.
+4. The granted input's data, `tlast` and `tuser` go to an `axis_skid`, with valid only while `grant_valid` is high; the skid buffer's output is `m_axis`.
+5. `s_axis_tready` is high only for the granted input, and only when the skid buffer is ready.
+6. Frames come out whole and in order for each input, with their own `tlast` and `tuser`; no byte is lost or repeated.
+7. `rst` resets the arbiter and the skid buffer.
+
+Why this module: stage 6 builds the Ethernet layer's version of it, which merges ARP replies and IP packets onto one MAC.
+
+## The testbench
+
+Module `tb`. Tag each byte with its input number, keep one scoreboard per input, and check that a started frame continues from the same input. Send from each input alone in turn, start frames on both inputs at once with gaps inside them, and stall the receiver. The planted bugs are:
+
+- a mux that acknowledges every byte taken, not only the last one, so the grant can move in the middle of a frame
+- a mux that is ready to every input, not only the granted one
+- a mux whose finishing input still asks on the edge its last byte goes
+- a mux whose output is valid even when no grant is valid
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_arb_mux #(
+    parameter S_COUNT = 2,
+    parameter ARB_TYPE_ROUND_ROBIN = 0,
+    parameter ARB_LSB_HIGH_PRIORITY = 1
+) (
+    input  wire                 clk,
+    input  wire                 rst,
+
+    input  wire [S_COUNT*8-1:0] s_axis_tdata,
+    input  wire [S_COUNT-1:0]   s_axis_tvalid,
+    output wire [S_COUNT-1:0]   s_axis_tready,
+    input  wire [S_COUNT-1:0]   s_axis_tlast,
+    input  wire [S_COUNT-1:0]   s_axis_tuser,
+
+    output wire [7:0]           m_axis_tdata,
+    output wire                 m_axis_tvalid,
+    input  wire                 m_axis_tready,
+    output wire                 m_axis_tlast,
+    output wire                 m_axis_tuser
+);
+
+localparam CL_S_COUNT = $clog2(S_COUNT);
+
+// Your code here: request and acknowledge, an arbiter instance, the mux into an axis_skid
+// instance, and s_axis_tready for the granted input only.
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_arb_mux #(
+    parameter S_COUNT = 2,
+    parameter ARB_TYPE_ROUND_ROBIN = 0,
+    parameter ARB_LSB_HIGH_PRIORITY = 1
+) (
+    input  wire                 clk,
+    input  wire                 rst,
+
+    input  wire [S_COUNT*8-1:0] s_axis_tdata,
+    input  wire [S_COUNT-1:0]   s_axis_tvalid,
+    output wire [S_COUNT-1:0]   s_axis_tready,
+    input  wire [S_COUNT-1:0]   s_axis_tlast,
+    input  wire [S_COUNT-1:0]   s_axis_tuser,
+
+    output wire [7:0]           m_axis_tdata,
+    output wire                 m_axis_tvalid,
+    input  wire                 m_axis_tready,
+    output wire                 m_axis_tlast,
+    output wire                 m_axis_tuser
+);
+
+localparam CL_S_COUNT = $clog2(S_COUNT);
+
+wire [S_COUNT-1:0]    request;
+wire [S_COUNT-1:0]    acknowledge;
+wire [S_COUNT-1:0]    grant;
+wire                  grant_valid;
+wire [CL_S_COUNT-1:0] grant_encoded;
+
+// the granted input, on its way to the output register
+wire [7:0] mux_tdata  = s_axis_tdata[grant_encoded*8 +: 8];
+wire       mux_tvalid = s_axis_tvalid[grant_encoded] && grant_valid;
+wire       mux_tlast  = s_axis_tlast[grant_encoded];
+wire       mux_tuser  = s_axis_tuser[grant_encoded];
+wire       mux_tready;
+
+// only the granted input may hand over a byte
+assign s_axis_tready = grant & {S_COUNT{mux_tready}};
+
+// the end of a frame releases the grant; the finishing input does not ask on that edge
+assign acknowledge = grant & s_axis_tvalid & s_axis_tready & s_axis_tlast;
+assign request     = s_axis_tvalid & ~acknowledge;
+
+arbiter #(
+    .PORTS(S_COUNT),
+    .ARB_TYPE_ROUND_ROBIN(ARB_TYPE_ROUND_ROBIN),
+    .ARB_BLOCK(1),
+    .ARB_BLOCK_ACK(1),
+    .ARB_LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+)
+arb_inst (
+    .clk(clk),
+    .rst(rst),
+    .request(request),
+    .acknowledge(acknowledge),
+    .grant(grant),
+    .grant_valid(grant_valid),
+    .grant_encoded(grant_encoded)
+);
+
+axis_skid out_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_axis_tdata(mux_tdata),
+    .s_axis_tvalid(mux_tvalid),
+    .s_axis_tready(mux_tready),
+    .s_axis_tlast(mux_tlast),
+    .s_axis_tuser(mux_tuser),
+    .m_axis_tdata(m_axis_tdata),
+    .m_axis_tvalid(m_axis_tvalid),
+    .m_axis_tready(m_axis_tready),
+    .m_axis_tlast(m_axis_tlast),
+    .m_axis_tuser(m_axis_tuser)
+);
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+reg  [15:0] s_axis_tdata = 16'd0;
+reg  [1:0]  s_axis_tvalid = 2'b00;
+wire [1:0]  s_axis_tready;
+reg  [1:0]  s_axis_tlast = 2'b00;
+reg  [1:0]  s_axis_tuser = 2'b00;
+wire [7:0]  m_axis_tdata;
+wire        m_axis_tvalid, m_axis_tlast, m_axis_tuser;
+reg         m_axis_tready = 1'b1;
+
+integer errors = 0;
+integer i, k, t;
+
+axis_arb_mux #(.S_COUNT(2), .ARB_TYPE_ROUND_ROBIN(1)) dut (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_axis_tdata), .s_axis_tvalid(s_axis_tvalid), .s_axis_tready(s_axis_tready),
+    .s_axis_tlast(s_axis_tlast), .s_axis_tuser(s_axis_tuser),
+    .m_axis_tdata(m_axis_tdata), .m_axis_tvalid(m_axis_tvalid), .m_axis_tready(m_axis_tready),
+    .m_axis_tlast(m_axis_tlast), .m_axis_tuser(m_axis_tuser)
+);
+
+always #4 clk = ~clk;
+
+// each input's bytes are {input, count}: one scoreboard per input, filled when a byte is taken
+reg [9:0] sent [0:1][0:63];
+integer   n_sent [0:1];
+integer   n_got [0:1];
+reg       in_frame = 1'b0;
+integer   frame_src = 0;
+integer   src;
+
+initial begin
+    n_sent[0] = 0; n_sent[1] = 0; n_got[0] = 0; n_got[1] = 0;
+end
+
+always @(posedge clk) begin
+    for (k = 0; k < 2; k = k + 1) begin
+        if (!rst && s_axis_tvalid[k] && s_axis_tready[k]) begin
+            sent[k][n_sent[k] % 64] = {s_axis_tuser[k], s_axis_tlast[k], s_axis_tdata[k*8 +: 8]};
+            n_sent[k] = n_sent[k] + 1;
+        end
+    end
+    if (!rst && m_axis_tvalid && m_axis_tready) begin
+        src = m_axis_tdata[7:6];
+        if (src > 1 || n_got[src] >= n_sent[src]) begin
+            if (errors < 6) $display("t=%0d ns: byte %h came out but was never taken from an input", $time, m_axis_tdata);
+            errors = errors + 1;
+        end else begin
+            if (in_frame && src != frame_src) begin
+                if (errors < 6) $display("t=%0d ns: a frame from input %0d was cut by a byte from input %0d", $time, frame_src, src);
+                errors = errors + 1;
+            end
+            if ({m_axis_tuser, m_axis_tlast, m_axis_tdata} !== sent[src][n_got[src] % 64]) begin
+                if (errors < 6) $display("t=%0d ns: input %0d byte %0d came out as %h, expected %h", $time, src, n_got[src],
+                                         {m_axis_tuser, m_axis_tlast, m_axis_tdata}, sent[src][n_got[src] % 64]);
+                errors = errors + 1;
+            end
+            n_got[src] = n_got[src] + 1;
+        end
+        in_frame = !m_axis_tlast;
+        frame_src = src;
+    end
+end
+
+// wait until every byte taken has come out, or give up
+task wait_out;
+    begin
+        t = 0;
+        while ((n_got[0] < n_sent[0] || n_got[1] < n_sent[1]) && t < 40) begin
+            @(negedge clk);
+            t = t + 1;
+        end
+        if (n_got[0] < n_sent[0] || n_got[1] < n_sent[1]) begin
+            $display("t=%0d ns: bytes taken %0d and %0d, out %0d and %0d", $time, n_sent[0], n_sent[1], n_got[0], n_got[1]);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (3) @(negedge clk);
+    rst = 1'b0;
+    repeat (2) @(negedge clk);
+
+    // Story 1: input 0 sends a frame alone, then input 1 does. Both come out, each byte once
+    // (a mux whose finishing input still asks gives input 0 the grant again and input 1 waits
+    // for ever; a mux whose output ignores grant_valid repeats each frame's first byte).
+    for (i = 0; i < 3; i = i + 1) begin
+        s_axis_tvalid[0] = 1'b1;
+        s_axis_tdata[7:0] = {2'd0, 6'd1 + i[5:0]};
+        s_axis_tlast[0] = (i == 2);
+        @(posedge clk);
+        while (!s_axis_tready[0]) @(posedge clk);
+        @(negedge clk);
+    end
+    s_axis_tvalid[0] = 1'b0;
+    repeat (2) @(negedge clk);
+    for (i = 0; i < 3; i = i + 1) begin
+        s_axis_tvalid[1] = 1'b1;
+        s_axis_tdata[15:8] = {2'd1, 6'd1 + i[5:0]};
+        s_axis_tlast[1] = (i == 2);
+        t = 0;
+        @(posedge clk);
+        while (!s_axis_tready[1] && t < 20) begin
+            @(posedge clk);
+            t = t + 1;
+        end
+        @(negedge clk);
+    end
+    s_axis_tvalid[1] = 1'b0;
+    wait_out;
+    if (n_got[0] !== 3 || n_got[1] !== 3) begin
+        $display("t=%0d ns: story 1: %0d and %0d bytes came out, expected 3 and 3", $time, n_got[0], n_got[1]);
+        errors = errors + 1;
+    end
+
+    // Story 2: both inputs start a four-byte frame on the same cycle, each with a pause after
+    // its second byte. One frame comes out whole, then the other (a mux that acknowledges every
+    // byte lets the grant move in the middle of a frame).
+    fork
+        begin : in0
+            integer b0;
+            for (b0 = 0; b0 < 4; b0 = b0 + 1) begin
+                s_axis_tvalid[0] = 1'b1;
+                s_axis_tdata[7:0] = {2'd0, 6'd10 + b0[5:0]};
+                s_axis_tlast[0] = (b0 == 3);
+                @(posedge clk);
+                while (!s_axis_tready[0]) @(posedge clk);
+                @(negedge clk);
+                if (b0 == 1) begin
+                    s_axis_tvalid[0] = 1'b0;
+                    repeat (2) @(negedge clk);
+                end
+            end
+            s_axis_tvalid[0] = 1'b0;
+        end
+        begin : in1
+            integer b1;
+            for (b1 = 0; b1 < 4; b1 = b1 + 1) begin
+                s_axis_tvalid[1] = 1'b1;
+                s_axis_tdata[15:8] = {2'd1, 6'd10 + b1[5:0]};
+                s_axis_tlast[1] = (b1 == 3);
+                @(posedge clk);
+                while (!s_axis_tready[1]) @(posedge clk);
+                @(negedge clk);
+                if (b1 == 1) begin
+                    s_axis_tvalid[1] = 1'b0;
+                    repeat (2) @(negedge clk);
+                end
+            end
+            s_axis_tvalid[1] = 1'b0;
+        end
+    join
+    wait_out;
+
+    // Story 3: both inputs send a frame while the receiver takes a byte only every third
+    // cycle. Every byte of both comes out once, in order (a mux that is ready to every input
+    // takes bytes from the waiting one and drops them).
+    fork
+        begin : stall
+            integer c;
+            for (c = 0; c < 40; c = c + 1) begin
+                m_axis_tready = (c % 3) == 0;
+                @(negedge clk);
+            end
+            m_axis_tready = 1'b1;
+        end
+        begin : in0b
+            integer b2;
+            for (b2 = 0; b2 < 5; b2 = b2 + 1) begin
+                s_axis_tvalid[0] = 1'b1;
+                s_axis_tdata[7:0] = {2'd0, 6'd20 + b2[5:0]};
+                s_axis_tlast[0] = (b2 == 4);
+                s_axis_tuser[0] = (b2 == 4);
+                @(posedge clk);
+                while (!s_axis_tready[0]) @(posedge clk);
+                @(negedge clk);
+            end
+            s_axis_tvalid[0] = 1'b0;
+            s_axis_tuser[0] = 1'b0;
+        end
+        begin : in1b
+            integer b3;
+            for (b3 = 0; b3 < 5; b3 = b3 + 1) begin
+                s_axis_tvalid[1] = 1'b1;
+                s_axis_tdata[15:8] = {2'd1, 6'd20 + b3[5:0]};
+                s_axis_tlast[1] = (b3 == 4);
+                @(posedge clk);
+                while (!s_axis_tready[1]) @(posedge clk);
+                @(negedge clk);
+            end
+            s_axis_tvalid[1] = 1'b0;
+        end
+    join
+    wait_out;
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The arbiter makes the decision, the indexed part-select picks the winner's byte, and the skid buffer registers the result. Two lines carry the frame logic: the acknowledge, which is the granted input's byte with `tlast` being taken, and the request, which hides the finishing input for the one edge where its last byte leaves. Without that mask the arbiter can hand the grant straight back to an input that has nothing more to send, and its blocking mode then waits for a `tlast` that never comes.
+
+`mux_tvalid` includes `grant_valid` because `grant_encoded` is 0 when no grant is valid: without it, input 0's byte would reach the skid buffer before input 0 was allowed to hand it over, and it would be sent twice.
+
+The model testbench tags every byte with its input number in the top two bits and keeps one scoreboard per input:
+
+- **Story 1, input 0 alone and then input 1 alone,** catches the finishing input that still asks: input 0 wins its own idle grant and input 1 never gets through. It also catches an output that ignores `grant_valid`: the first byte of each frame comes out twice.
+- **Story 2, two frames starting on the same cycle, each with a pause,** catches a mux that acknowledges every byte: the grant moves to the other input during the pause, and a frame is cut.
+- **Story 3, both inputs sending into a stalling receiver,** catches a mux that is ready to every input: the input that is not granted hands over bytes that go nowhere. (Story 1 already loses the first byte of each frame, which is offered before its grant.)
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg clk = 1'b0;
+reg rst = 1'b1;
+reg start = 1'b0;
+integer errors = 0;
+integer t;
+
+always #4 clk = ~clk;
+
+// two round-robin inputs (the smallest mux), and three inputs with fixed priority
+tb_mux_side #(.S_COUNT(2), .RR(1), .LSB(1), .SEED(410)) h2 (.clk(clk), .rst(rst), .start(start));
+tb_mux_side #(.S_COUNT(3), .RR(0), .LSB(1), .SEED(430)) h3 (.clk(clk), .rst(rst), .start(start));
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (4) @(negedge clk);
+    rst = 1'b0;
+    repeat (2) @(negedge clk);
+    start = 1'b1;
+    t = 0;
+    while (!(h2.done && h3.done) && t < 50000) begin
+        @(negedge clk);
+        t = t + 1;
+    end
+    if (!(h2.done && h3.done)) begin
+        $display("t=%0d ns: the run did not finish", $time);
+        errors = errors + 1;
+    end
+    errors = errors + h2.errors + h3.errors;
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+// One mux with S_COUNT senders, a receiver and a model. Every byte is {input, count}.
+module tb_mux_side #(
+    parameter S_COUNT = 2,
+    parameter RR = 1,
+    parameter LSB = 1,
+    parameter SEED = 1
+) (
+    input wire clk,
+    input wire rst,
+    input wire start
+);
+
+reg  [S_COUNT*8-1:0] s_axis_tdata = 0;
+reg  [S_COUNT-1:0]   s_axis_tvalid = 0;
+wire [S_COUNT-1:0]   s_axis_tready;
+reg  [S_COUNT-1:0]   s_axis_tlast = 0;
+reg  [S_COUNT-1:0]   s_axis_tuser = 0;
+wire [7:0]           m_axis_tdata;
+wire                 m_axis_tvalid, m_axis_tlast, m_axis_tuser;
+reg                  m_axis_tready = 1'b1;
+
+axis_arb_mux #(.S_COUNT(S_COUNT), .ARB_TYPE_ROUND_ROBIN(RR), .ARB_LSB_HIGH_PRIORITY(LSB)) dut (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_axis_tdata), .s_axis_tvalid(s_axis_tvalid), .s_axis_tready(s_axis_tready),
+    .s_axis_tlast(s_axis_tlast), .s_axis_tuser(s_axis_tuser),
+    .m_axis_tdata(m_axis_tdata), .m_axis_tvalid(m_axis_tvalid), .m_axis_tready(m_axis_tready),
+    .m_axis_tlast(m_axis_tlast), .m_axis_tuser(m_axis_tuser)
+);
+
+integer errors = 0;
+reg     done = 1'b0;
+
+// model: one scoreboard per input, filled when an input hands over a byte
+reg [9:0] sent [0:S_COUNT*1024-1];
+integer   n_sent [0:S_COUNT-1];
+integer   n_got [0:S_COUNT-1];
+integer   k, src, frame_src = 0;
+reg       in_frame = 1'b0;
+reg       held = 1'b0;
+reg [9:0] held_word = 10'd0;
+
+initial begin
+    for (k = 0; k < S_COUNT; k = k + 1) begin
+        n_sent[k] = 0;
+        n_got[k] = 0;
+    end
+end
+
+always @(posedge clk) begin
+    for (k = 0; k < S_COUNT; k = k + 1) begin
+        if (!rst && s_axis_tvalid[k] && s_axis_tready[k]) begin
+            sent[k*1024 + n_sent[k] % 1024] = {s_axis_tuser[k], s_axis_tlast[k], s_axis_tdata[k*8 +: 8]};
+            n_sent[k] = n_sent[k] + 1;
+        end
+    end
+    if (!rst) begin
+        // a byte offered and not taken must stay, unchanged
+        if (held && (m_axis_tvalid !== 1'b1 || {m_axis_tuser, m_axis_tlast, m_axis_tdata} !== held_word)) begin
+            if (errors < 6)
+                $display("t=%0d ns: [%0d inputs] m_axis changed before the receiver took it", $time, S_COUNT);
+            errors = errors + 1;
+        end
+        if (m_axis_tvalid && m_axis_tready) begin
+            src = m_axis_tdata[7:6];
+            if (src >= S_COUNT || n_got[src] >= n_sent[src]) begin
+                if (errors < 6)
+                    $display("t=%0d ns: [%0d inputs] byte %h came out but was never taken from an input",
+                             $time, S_COUNT, m_axis_tdata);
+                errors = errors + 1;
+            end else begin
+                if (in_frame && src != frame_src) begin
+                    if (errors < 6)
+                        $display("t=%0d ns: [%0d inputs] a frame from input %0d was cut by a byte from input %0d",
+                                 $time, S_COUNT, frame_src, src);
+                    errors = errors + 1;
+                end
+                if ({m_axis_tuser, m_axis_tlast, m_axis_tdata} !== sent[src*1024 + n_got[src] % 1024]) begin
+                    if (errors < 6)
+                        $display("t=%0d ns: [%0d inputs] input %0d byte %0d came out as %h (user, last, data), expected %h",
+                                 $time, S_COUNT, src, n_got[src], {m_axis_tuser, m_axis_tlast, m_axis_tdata},
+                                 sent[src*1024 + n_got[src] % 1024]);
+                    errors = errors + 1;
+                end
+                n_got[src] = n_got[src] + 1;
+            end
+            in_frame = !m_axis_tlast;
+            frame_src = src;
+        end
+        held = m_axis_tvalid && !m_axis_tready;
+        held_word = {m_axis_tuser, m_axis_tlast, m_axis_tdata};
+    end
+end
+
+// senders: each input sends frames_to_send frames of random length (1 to 12), with a gap
+// before each byte with chance gap_pct, and holds every byte until it is taken
+integer frames_to_send [0:S_COUNT-1];
+integer gap_pct = 0;
+integer ready_pct = 100;
+integer seed_rx = SEED + 99;
+
+genvar g;
+generate
+    for (g = 0; g < S_COUNT; g = g + 1) begin : snd
+        integer seed_s = SEED * 7 + g;
+        integer left = 0;      // bytes left in the frame being sent
+        integer count = 0;     // bytes sent by this input, for the tag
+        reg     taken = 1'b0;
+
+        initial frames_to_send[g] = 0;
+
+        always @(posedge clk) begin
+            taken = s_axis_tvalid[g] && s_axis_tready[g];
+        end
+
+        always @(negedge clk) begin
+            if (rst) begin
+                s_axis_tvalid[g] = 1'b0;
+            end else if (!s_axis_tvalid[g] || taken) begin
+                s_axis_tvalid[g] = 1'b0;
+                if (left == 0 && frames_to_send[g] > 0) begin
+                    left = 1 + ($unsigned($random(seed_s)) % 12);
+                    frames_to_send[g] = frames_to_send[g] - 1;
+                end
+                if (left > 0 && ($unsigned($random(seed_s)) % 100) >= gap_pct) begin
+                    s_axis_tvalid[g] = 1'b1;
+                    s_axis_tdata[g*8 +: 8] = {g[1:0], count[5:0]};
+                    s_axis_tlast[g] = (left == 1);
+                    s_axis_tuser[g] = (left == 1) && (($unsigned($random(seed_s)) % 4) == 0);
+                    count = count + 1;
+                    left = left - 1;
+                end
+            end
+        end
+    end
+endgenerate
+
+always @(negedge clk) begin
+    m_axis_tready = ($unsigned($random(seed_rx)) % 100) < ready_pct;
+end
+
+integer i, j, w, total, last_total;
+
+// wait until every byte has been sent and has come out; give up after 200 cycles in which
+// nothing moved
+task wait_all_out;
+    begin
+        w = 0;
+        total = 1;
+        last_total = -1;
+        while (total != 0 && w < 200) begin
+            @(negedge clk);
+            total = 0;
+            for (j = 0; j < S_COUNT; j = j + 1) begin
+                total = total + frames_to_send[j] + snd_left(j) + (n_sent[j] - n_got[j]);
+            end
+            if (total != last_total) begin
+                last_total = total;
+                w = 0;
+            end else begin
+                w = w + 1;
+            end
+        end
+        if (total != 0) begin
+            if (errors < 6)
+                $display("t=%0d ns: [%0d inputs] nothing moved for 200 cycles with %0d bytes still to come out",
+                         $time, S_COUNT, total);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+// bytes an input still has to offer, its byte on the wire included
+function integer snd_left;
+    input integer n;
+    begin
+        case (n)
+            0: snd_left = snd[0].left + s_axis_tvalid[0];
+            1: snd_left = snd[1 % S_COUNT].left + s_axis_tvalid[1 % S_COUNT];
+            2: snd_left = snd[2 % S_COUNT].left + s_axis_tvalid[2 % S_COUNT];
+            default: snd_left = snd[3 % S_COUNT].left + s_axis_tvalid[3 % S_COUNT];
+        endcase
+    end
+endfunction
+
+always @(posedge start) begin
+    done = 1'b0;
+
+    // 1. each input alone in turn, one frame each, with the receiver always ready: every
+    //    frame must come out, so an input that finished cannot keep the grant
+    ready_pct = 100;
+    gap_pct = 0;
+    for (i = 0; i < S_COUNT; i = i + 1) begin
+        frames_to_send[i] = 1;
+        wait_all_out;
+        repeat (3) @(negedge clk);
+    end
+
+    // 2. every input sends two frames at once, with gaps inside the frames: no frame may be cut
+    gap_pct = 30;
+    for (i = 0; i < S_COUNT; i = i + 1) frames_to_send[i] = 2;
+    wait_all_out;
+
+    // 3. every input sends while the receiver stalls often
+    gap_pct = 10;
+    ready_pct = 30;
+    for (i = 0; i < S_COUNT; i = i + 1) frames_to_send[i] = 3;
+    wait_all_out;
+
+    // 4. random: each input sends 40 frames, gaps and backpressure at random
+    gap_pct = 20;
+    ready_pct = 70;
+    for (i = 0; i < S_COUNT; i = i + 1) frames_to_send[i] = 40;
+    wait_all_out;
+
+    ready_pct = 100;
+    repeat (6) @(negedge clk);
+    if (m_axis_tvalid !== 1'b0) begin
+        if (errors < 6) $display("t=%0d ns: [%0d inputs] m_axis_tvalid is high with nothing sent", $time, S_COUNT);
+        errors = errors + 1;
+    end
+    done = 1'b1;
+end
+
+endmodule
+
+@@ mutant Acknowledges every byte taken, not only the last one of a frame
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_arb_mux #(
+    parameter S_COUNT = 2,
+    parameter ARB_TYPE_ROUND_ROBIN = 0,
+    parameter ARB_LSB_HIGH_PRIORITY = 1
+) (
+    input  wire                 clk,
+    input  wire                 rst,
+
+    input  wire [S_COUNT*8-1:0] s_axis_tdata,
+    input  wire [S_COUNT-1:0]   s_axis_tvalid,
+    output wire [S_COUNT-1:0]   s_axis_tready,
+    input  wire [S_COUNT-1:0]   s_axis_tlast,
+    input  wire [S_COUNT-1:0]   s_axis_tuser,
+
+    output wire [7:0]           m_axis_tdata,
+    output wire                 m_axis_tvalid,
+    input  wire                 m_axis_tready,
+    output wire                 m_axis_tlast,
+    output wire                 m_axis_tuser
+);
+
+localparam CL_S_COUNT = $clog2(S_COUNT);
+
+wire [S_COUNT-1:0]    request;
+wire [S_COUNT-1:0]    acknowledge;
+wire [S_COUNT-1:0]    grant;
+wire                  grant_valid;
+wire [CL_S_COUNT-1:0] grant_encoded;
+
+wire [7:0] mux_tdata  = s_axis_tdata[grant_encoded*8 +: 8];
+wire       mux_tvalid = s_axis_tvalid[grant_encoded] && grant_valid;
+wire       mux_tlast  = s_axis_tlast[grant_encoded];
+wire       mux_tuser  = s_axis_tuser[grant_encoded];
+wire       mux_tready;
+
+assign s_axis_tready = grant & {S_COUNT{mux_tready}};
+
+assign acknowledge = grant & s_axis_tvalid & s_axis_tready;
+assign request     = s_axis_tvalid & ~acknowledge;
+
+arbiter #(
+    .PORTS(S_COUNT),
+    .ARB_TYPE_ROUND_ROBIN(ARB_TYPE_ROUND_ROBIN),
+    .ARB_BLOCK(1),
+    .ARB_BLOCK_ACK(1),
+    .ARB_LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+)
+arb_inst (
+    .clk(clk),
+    .rst(rst),
+    .request(request),
+    .acknowledge(acknowledge),
+    .grant(grant),
+    .grant_valid(grant_valid),
+    .grant_encoded(grant_encoded)
+);
+
+axis_skid out_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_axis_tdata(mux_tdata),
+    .s_axis_tvalid(mux_tvalid),
+    .s_axis_tready(mux_tready),
+    .s_axis_tlast(mux_tlast),
+    .s_axis_tuser(mux_tuser),
+    .m_axis_tdata(m_axis_tdata),
+    .m_axis_tvalid(m_axis_tvalid),
+    .m_axis_tready(m_axis_tready),
+    .m_axis_tlast(m_axis_tlast),
+    .m_axis_tuser(m_axis_tuser)
+);
+
+endmodule
+
+`resetall
+
+@@ mutant Ready to every input, not only the granted one
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_arb_mux #(
+    parameter S_COUNT = 2,
+    parameter ARB_TYPE_ROUND_ROBIN = 0,
+    parameter ARB_LSB_HIGH_PRIORITY = 1
+) (
+    input  wire                 clk,
+    input  wire                 rst,
+
+    input  wire [S_COUNT*8-1:0] s_axis_tdata,
+    input  wire [S_COUNT-1:0]   s_axis_tvalid,
+    output wire [S_COUNT-1:0]   s_axis_tready,
+    input  wire [S_COUNT-1:0]   s_axis_tlast,
+    input  wire [S_COUNT-1:0]   s_axis_tuser,
+
+    output wire [7:0]           m_axis_tdata,
+    output wire                 m_axis_tvalid,
+    input  wire                 m_axis_tready,
+    output wire                 m_axis_tlast,
+    output wire                 m_axis_tuser
+);
+
+localparam CL_S_COUNT = $clog2(S_COUNT);
+
+wire [S_COUNT-1:0]    request;
+wire [S_COUNT-1:0]    acknowledge;
+wire [S_COUNT-1:0]    grant;
+wire                  grant_valid;
+wire [CL_S_COUNT-1:0] grant_encoded;
+
+wire [7:0] mux_tdata  = s_axis_tdata[grant_encoded*8 +: 8];
+wire       mux_tvalid = s_axis_tvalid[grant_encoded] && grant_valid;
+wire       mux_tlast  = s_axis_tlast[grant_encoded];
+wire       mux_tuser  = s_axis_tuser[grant_encoded];
+wire       mux_tready;
+
+assign s_axis_tready = {S_COUNT{mux_tready}};
+
+assign acknowledge = grant & s_axis_tvalid & s_axis_tready & s_axis_tlast;
+assign request     = s_axis_tvalid & ~acknowledge;
+
+arbiter #(
+    .PORTS(S_COUNT),
+    .ARB_TYPE_ROUND_ROBIN(ARB_TYPE_ROUND_ROBIN),
+    .ARB_BLOCK(1),
+    .ARB_BLOCK_ACK(1),
+    .ARB_LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+)
+arb_inst (
+    .clk(clk),
+    .rst(rst),
+    .request(request),
+    .acknowledge(acknowledge),
+    .grant(grant),
+    .grant_valid(grant_valid),
+    .grant_encoded(grant_encoded)
+);
+
+axis_skid out_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_axis_tdata(mux_tdata),
+    .s_axis_tvalid(mux_tvalid),
+    .s_axis_tready(mux_tready),
+    .s_axis_tlast(mux_tlast),
+    .s_axis_tuser(mux_tuser),
+    .m_axis_tdata(m_axis_tdata),
+    .m_axis_tvalid(m_axis_tvalid),
+    .m_axis_tready(m_axis_tready),
+    .m_axis_tlast(m_axis_tlast),
+    .m_axis_tuser(m_axis_tuser)
+);
+
+endmodule
+
+`resetall
+
+@@ mutant The finishing input still asks on the edge its last byte goes
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_arb_mux #(
+    parameter S_COUNT = 2,
+    parameter ARB_TYPE_ROUND_ROBIN = 0,
+    parameter ARB_LSB_HIGH_PRIORITY = 1
+) (
+    input  wire                 clk,
+    input  wire                 rst,
+
+    input  wire [S_COUNT*8-1:0] s_axis_tdata,
+    input  wire [S_COUNT-1:0]   s_axis_tvalid,
+    output wire [S_COUNT-1:0]   s_axis_tready,
+    input  wire [S_COUNT-1:0]   s_axis_tlast,
+    input  wire [S_COUNT-1:0]   s_axis_tuser,
+
+    output wire [7:0]           m_axis_tdata,
+    output wire                 m_axis_tvalid,
+    input  wire                 m_axis_tready,
+    output wire                 m_axis_tlast,
+    output wire                 m_axis_tuser
+);
+
+localparam CL_S_COUNT = $clog2(S_COUNT);
+
+wire [S_COUNT-1:0]    request;
+wire [S_COUNT-1:0]    acknowledge;
+wire [S_COUNT-1:0]    grant;
+wire                  grant_valid;
+wire [CL_S_COUNT-1:0] grant_encoded;
+
+wire [7:0] mux_tdata  = s_axis_tdata[grant_encoded*8 +: 8];
+wire       mux_tvalid = s_axis_tvalid[grant_encoded] && grant_valid;
+wire       mux_tlast  = s_axis_tlast[grant_encoded];
+wire       mux_tuser  = s_axis_tuser[grant_encoded];
+wire       mux_tready;
+
+assign s_axis_tready = grant & {S_COUNT{mux_tready}};
+
+assign acknowledge = grant & s_axis_tvalid & s_axis_tready & s_axis_tlast;
+assign request     = s_axis_tvalid;
+
+arbiter #(
+    .PORTS(S_COUNT),
+    .ARB_TYPE_ROUND_ROBIN(ARB_TYPE_ROUND_ROBIN),
+    .ARB_BLOCK(1),
+    .ARB_BLOCK_ACK(1),
+    .ARB_LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+)
+arb_inst (
+    .clk(clk),
+    .rst(rst),
+    .request(request),
+    .acknowledge(acknowledge),
+    .grant(grant),
+    .grant_valid(grant_valid),
+    .grant_encoded(grant_encoded)
+);
+
+axis_skid out_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_axis_tdata(mux_tdata),
+    .s_axis_tvalid(mux_tvalid),
+    .s_axis_tready(mux_tready),
+    .s_axis_tlast(mux_tlast),
+    .s_axis_tuser(mux_tuser),
+    .m_axis_tdata(m_axis_tdata),
+    .m_axis_tvalid(m_axis_tvalid),
+    .m_axis_tready(m_axis_tready),
+    .m_axis_tlast(m_axis_tlast),
+    .m_axis_tuser(m_axis_tuser)
+);
+
+endmodule
+
+`resetall
+
+@@ mutant The output is valid even when no grant is valid
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_arb_mux #(
+    parameter S_COUNT = 2,
+    parameter ARB_TYPE_ROUND_ROBIN = 0,
+    parameter ARB_LSB_HIGH_PRIORITY = 1
+) (
+    input  wire                 clk,
+    input  wire                 rst,
+
+    input  wire [S_COUNT*8-1:0] s_axis_tdata,
+    input  wire [S_COUNT-1:0]   s_axis_tvalid,
+    output wire [S_COUNT-1:0]   s_axis_tready,
+    input  wire [S_COUNT-1:0]   s_axis_tlast,
+    input  wire [S_COUNT-1:0]   s_axis_tuser,
+
+    output wire [7:0]           m_axis_tdata,
+    output wire                 m_axis_tvalid,
+    input  wire                 m_axis_tready,
+    output wire                 m_axis_tlast,
+    output wire                 m_axis_tuser
+);
+
+localparam CL_S_COUNT = $clog2(S_COUNT);
+
+wire [S_COUNT-1:0]    request;
+wire [S_COUNT-1:0]    acknowledge;
+wire [S_COUNT-1:0]    grant;
+wire                  grant_valid;
+wire [CL_S_COUNT-1:0] grant_encoded;
+
+wire [7:0] mux_tdata  = s_axis_tdata[grant_encoded*8 +: 8];
+wire       mux_tvalid = s_axis_tvalid[grant_encoded];
+wire       mux_tlast  = s_axis_tlast[grant_encoded];
+wire       mux_tuser  = s_axis_tuser[grant_encoded];
+wire       mux_tready;
+
+assign s_axis_tready = grant & {S_COUNT{mux_tready}};
+
+assign acknowledge = grant & s_axis_tvalid & s_axis_tready & s_axis_tlast;
+assign request     = s_axis_tvalid & ~acknowledge;
+
+arbiter #(
+    .PORTS(S_COUNT),
+    .ARB_TYPE_ROUND_ROBIN(ARB_TYPE_ROUND_ROBIN),
+    .ARB_BLOCK(1),
+    .ARB_BLOCK_ACK(1),
+    .ARB_LSB_HIGH_PRIORITY(ARB_LSB_HIGH_PRIORITY)
+)
+arb_inst (
+    .clk(clk),
+    .rst(rst),
+    .request(request),
+    .acknowledge(acknowledge),
+    .grant(grant),
+    .grant_valid(grant_valid),
+    .grant_encoded(grant_encoded)
+);
+
+axis_skid out_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_axis_tdata(mux_tdata),
+    .s_axis_tvalid(mux_tvalid),
+    .s_axis_tready(mux_tready),
+    .s_axis_tlast(mux_tlast),
+    .s_axis_tuser(mux_tuser),
+    .m_axis_tdata(m_axis_tdata),
+    .m_axis_tvalid(m_axis_tvalid),
+    .m_axis_tready(m_axis_tready),
+    .m_axis_tlast(m_axis_tlast),
+    .m_axis_tuser(m_axis_tuser)
+);
+
+endmodule
+
+`resetall
+
+@@ hint
+Four pieces: `request` and `acknowledge`, the `arbiter`, the mux of the granted input into an `axis_skid`, and `s_axis_tready` for the winner only.
+
+@@ hint
+`acknowledge = grant & s_axis_tvalid & s_axis_tready & s_axis_tlast`; `request = s_axis_tvalid & ~acknowledge`; the mux valid is `s_axis_tvalid[grant_encoded] && grant_valid`. For the testbench: put the input number in the top bits of every byte, keep one scoreboard per input, and check that a started frame continues from the same input; `fork ... join` lets two inputs send at the same time.
+
+@@ hint
+```verilog
+wire [7:0] mux_tdata  = s_axis_tdata[grant_encoded*8 +: 8];
+wire       mux_tvalid = s_axis_tvalid[grant_encoded] && grant_valid;
+assign s_axis_tready  = grant & {S_COUNT{mux_tready}};
+```

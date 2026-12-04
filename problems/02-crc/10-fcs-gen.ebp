@@ -1,0 +1,857 @@
+@@ meta
+title: Appending the FCS
+top: fcs_append
+clock: clk
+uses: 09-lfsr-full
+source: rtl/axis_gmii_tx.v runs crc_state through an lfsr (32 bits, 32'h4c11db7, GALOIS, REVERSE 1, DATA_WIDTH 8) on every byte it sends, then sends ~crc_state[7:0], [15:8], [23:16] and [31:24] in STATE_FCS, and starts crc_state again at 32'hFFFFFFFF.
+
+@@ lesson
+## Four bytes after the frame
+
+The transmitter's last job before the gap is to append the FCS: the CRC-32 of every byte from the destination address to the end of the payload, least significant byte first. Only after those four bytes does the frame end. As a stream block, that means: pass the frame through, keep a CRC of what goes by, and when the input's `tlast` arrives, send four more bytes and move `tlast` to the last of them.
+
+## The CRC beside the stream
+
+The CRC is your `lfsr` with Ethernet's parameters, fed with each input byte, and a register for the running state:
+
+```verilog
+lfsr #(.LFSR_WIDTH(32), .LFSR_POLY(32'h4c11db7), .LFSR_CONFIG("GALOIS"),
+       .LFSR_FEED_FORWARD(0), .REVERSE(1), .DATA_WIDTH(8)) crc_inst (
+    .data_in(s_axis_tdata), .state_in(crc_state_reg), .data_out(), .state_out(crc_next)
+);
+```
+
+`crc_next` is always the CRC as it would be after the byte now on `s_axis_tdata`. The register only takes it when that byte is really transferred, on an input handshake.
+
+## Two states
+
+In `STATE_DATA` the block is a wire with one change: the input's `tlast` does not reach the output, because the frame is not over yet. If it went straight through, the frame would end before its FCS, and the next block would take the four FCS bytes for a frame of their own. In `STATE_FCS` the input waits, and the output sends the four FCS bytes:
+
+```verilog
+assign s_axis_tready = (state_reg == STATE_DATA) && m_axis_tready;
+assign m_axis_tvalid = (state_reg == STATE_DATA) ? s_axis_tvalid : 1'b1;
+assign m_axis_tdata  = (state_reg == STATE_DATA) ? s_axis_tdata : fcs[fcs_index_reg*8 +: 8];
+assign m_axis_tlast  = (state_reg == STATE_FCS) && (fcs_index_reg == 2'd3);
+```
+
+`fcs` is `~crc_state_reg`, which after the last input byte is exactly the FCS. `fcs_index_reg` counts the four bytes, and `fcs[fcs_index_reg*8 +: 8]` picks them low byte first.
+
+## Known answer: the check value, appended
+
+Send the nine bytes of `"123456789"` as a frame. Its CRC is the check value `CBF43926`, so the output is the nine bytes followed by `26 39 F4 CB`, with `tlast` on `CB`. That is the order the cable carries it in, and the order the receiver of the next problem expects.
+
+## After the frame
+
+When the fourth FCS byte is taken, the block goes back to `STATE_DATA`, and the CRC register goes back to `FFFFFFFF`, ready for the next frame. The index needs no reset of its own: it is two bits wide, so counting four bytes brings it back to 0.
+
+```verilog
+end else if (m_axis_tready) begin       // in STATE_FCS: an FCS byte is taken
+    fcs_index_next = fcs_index_reg + 1;
+    if (fcs_index_reg == 2'd3) begin
+        state_next = STATE_DATA;
+        crc_state_next = 32'hFFFFFFFF;
+    end
+end
+```
+
+## Where it stops working: a byte that waits
+
+The CRC must take each byte exactly once. Write the update with `tvalid` alone:
+
+```verilog
+if (s_axis_tvalid) crc_state_next = crc_next;      // tready forgotten
+```
+
+As long as the receiver is always ready, this is the same thing. The first time it stalls, a byte that waits three cycles goes into the CRC three times. The frame on the output is intact and its FCS is wrong, so the far end drops it as corrupted, and the fault looks like a bad cable.
+
+> **Rule:** in a stream block, anything that counts or accumulates bytes acts on the handshake, `tvalid && tready`, never on `tvalid` alone.
+
+## Why not leave the FCS to software?
+
+Because the bytes reach the cable at 8 ns each, and the FCS must follow the last one within the same 8 ns. No processor keeps up with that, and none needs to: this block costs a few dozen LUTs. Every Ethernet MAC computes the FCS in hardware.
+
+## Testing: the residue, and stalls
+
+You do not need a model of the FCS to check it. Run the CRC over the whole output frame, data and FCS together: for a correct frame the result is always `2144DF1C`, the residue that the next problem uses. In the testbench the CRC is quickest with the software method from the byte-wide problem, a table of 256 entries filled once at the start:
+
+```verilog
+always @(posedge clk) if (m_axis_tvalid && m_axis_tready) begin
+    res = (res >> 8) ^ table_rom[(res ^ m_axis_tdata) & 8'hFF];
+    if (m_axis_tlast) begin
+        if (~res !== 32'h2144DF1C) errors = errors + 1;
+        res = 32'hFFFFFFFF;          // the next frame starts again
+    end
+end
+```
+
+The check sees every byte of every frame, whatever the data, so random frames are as easy to check as known ones. Compare the data part with what you sent, check that `tlast` is on the fourth byte after the payload and nowhere else, and let the receiver stall at random. Send the same frame twice: both copies must get the same FCS.
+
+**The plan for your testbench.** From the shell: the clock, `rst`, the input stream, the block, a receiver that is always ready or ready one cycle in three, and a collector that records every byte out and where `tlast` was. A task sends a frame and then checks the data, the four FCS bytes and `tlast` on the last of them. Three stories: `"123456789"`, then `"1"` straight after it, then `"123456789"` again with the receiver stalling. The residue check above takes random frames after that.
+
+## Summary
+
+- The transmitter appends the CRC of the frame (the register, inverted), least significant byte first, and moves `tlast` to the last FCS byte.
+- An `lfsr` with Ethernet's parameters computes the CRC beside the stream, updated on each input handshake.
+- Two states: pass the data, then send four FCS bytes; restart the CRC after the fourth.
+- Count and accumulate on the handshake, never on `tvalid` alone.
+- Check the output's residue, `2144DF1C`, with the receiver stalling at random.
+
+:::quiz
+The CRC of a frame is `12345678`. In which order do its FCS bytes leave?
+:::answer
+`78 56 34 12`: the FCS is the CRC, sent low byte first. (The CRC is already the register inverted.)
+:::
+
+@@ task
+Build `fcs_append`, which appends Ethernet's FCS to every frame of a byte stream. `lfsr` is compiled with your design.
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk`, `rst` | input | 1 | clock, synchronous reset |
+| `s_axis_tdata`, `s_axis_tvalid`, `s_axis_tlast` | input | 8, 1, 1 | frames without FCS |
+| `s_axis_tready` | output | 1 | the block takes a byte |
+| `m_axis_tdata`, `m_axis_tvalid`, `m_axis_tlast` | output | 8, 1, 1 | the same frames, each with its FCS |
+| `m_axis_tready` | input | 1 | the receiver takes the byte |
+
+1. In `STATE_DATA`, the input passes to the output unchanged except `tlast`, which the output keeps low. `s_axis_tready` is `m_axis_tready`.
+2. `crc_state_reg` starts at `32'hFFFFFFFF` and takes the `lfsr` output (Ethernet's parameters) on every input handshake.
+3. An input handshake with `s_axis_tlast` moves to `STATE_FCS`. There the input is not ready, and the output sends the four bytes of `~crc_state_reg`, bits 7 to 0 first, with `m_axis_tlast` on the fourth.
+4. When the fourth byte is taken, the block returns to `STATE_DATA` and `crc_state_reg` returns to `32'hFFFFFFFF`.
+5. `rst` returns to `STATE_DATA` with the CRC at `32'hFFFFFFFF`.
+
+Why this module: the transmit MAC of the next stage is this block with a preamble in front and a gap behind.
+
+## The testbench
+
+Module `tb`. Check `"123456789"` (it ends with `26 39 F4 CB`), two frames in a row, and the residue of random frames with the receiver stalling at random. The planted bugs are:
+
+- a block that sends the FCS most significant byte first
+- a block that sends the CRC without inverting it
+- a block that does not restart the CRC after a frame
+- a block that updates the CRC on `s_axis_tvalid` alone
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module fcs_append (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast
+);
+
+localparam
+    STATE_DATA = 1'd0,
+    STATE_FCS  = 1'd1;
+
+reg        state_reg = STATE_DATA,          state_next;
+reg [31:0] crc_state_reg = 32'hFFFFFFFF,    crc_state_next;
+reg [1:0]  fcs_index_reg = 2'd0,            fcs_index_next;
+
+wire [31:0] crc_next;
+wire [31:0] fcs = ~crc_state_reg;
+
+// Your code here: an lfsr instance with Ethernet's parameters, the four output assigns and
+// s_axis_tready, an always @* block, and a clocked block with the reset at the end.
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module fcs_append (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast
+);
+
+localparam
+    STATE_DATA = 1'd0,
+    STATE_FCS  = 1'd1;
+
+reg        state_reg = STATE_DATA,          state_next;
+reg [31:0] crc_state_reg = 32'hFFFFFFFF,    crc_state_next;
+reg [1:0]  fcs_index_reg = 2'd0,            fcs_index_next;
+
+wire [31:0] crc_next;
+wire [31:0] fcs = ~crc_state_reg;
+
+// the CRC after the byte now on s_axis_tdata
+lfsr #(.LFSR_WIDTH(32), .LFSR_POLY(32'h4c11db7), .LFSR_CONFIG("GALOIS"),
+       .LFSR_FEED_FORWARD(0), .REVERSE(1), .DATA_WIDTH(8)) crc_inst (
+    .data_in(s_axis_tdata), .state_in(crc_state_reg), .data_out(), .state_out(crc_next)
+);
+
+// pass the frame through without its tlast, then send the FCS low byte first
+assign s_axis_tready = (state_reg == STATE_DATA) && m_axis_tready;
+assign m_axis_tvalid = (state_reg == STATE_DATA) ? s_axis_tvalid : 1'b1;
+assign m_axis_tdata  = (state_reg == STATE_DATA) ? s_axis_tdata : fcs[fcs_index_reg*8 +: 8];
+assign m_axis_tlast  = (state_reg == STATE_FCS) && (fcs_index_reg == 2'd3);
+
+always @* begin
+    state_next = state_reg;
+    crc_state_next = crc_state_reg;
+    fcs_index_next = fcs_index_reg;
+
+    if (state_reg == STATE_DATA) begin
+        // take each byte into the CRC on its handshake; tlast starts the FCS
+        if (s_axis_tvalid && s_axis_tready) begin
+            crc_state_next = crc_next;
+            if (s_axis_tlast) state_next = STATE_FCS;
+        end
+    end else if (m_axis_tready) begin
+        // four FCS bytes; the 2-bit index wraps back to 0 after the fourth
+        fcs_index_next = fcs_index_reg + 1;
+        if (fcs_index_reg == 2'd3) begin
+            state_next = STATE_DATA;
+            crc_state_next = 32'hFFFFFFFF;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    crc_state_reg <= crc_state_next;
+    fcs_index_reg <= fcs_index_next;
+
+    if (rst) begin
+        state_reg <= STATE_DATA;
+        crc_state_reg <= 32'hFFFFFFFF;
+        fcs_index_reg <= 2'd0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk = 1'b0;
+reg        rst = 1'b1;
+reg  [7:0] s_axis_tdata = 8'd0;
+reg        s_axis_tvalid = 1'b0;
+reg        s_axis_tlast = 1'b0;
+wire       s_axis_tready;
+wire [7:0] m_axis_tdata;
+wire       m_axis_tvalid, m_axis_tlast;
+reg        m_axis_tready = 1'b1;
+
+integer errors = 0;
+integer i, k;
+reg [7:0] msg [0:8];
+reg       stall = 1'b0;
+
+fcs_append dut (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_axis_tdata), .s_axis_tvalid(s_axis_tvalid), .s_axis_tready(s_axis_tready),
+    .s_axis_tlast(s_axis_tlast),
+    .m_axis_tdata(m_axis_tdata), .m_axis_tvalid(m_axis_tvalid), .m_axis_tready(m_axis_tready),
+    .m_axis_tlast(m_axis_tlast)
+);
+
+always #4 clk = ~clk;
+
+// the receiver: always ready, or ready one cycle in three when stall is set
+always @(negedge clk) begin
+    k = k + 1;
+    m_axis_tready = !stall || (k % 3 == 0);
+end
+
+// everything that comes out, and where tlast was
+reg [7:0] got [0:63];
+integer   n_got = 0;
+integer   last_at = -1;
+always @(posedge clk) begin
+    if (!rst && m_axis_tvalid && m_axis_tready) begin
+        got[n_got] = m_axis_tdata;
+        if (m_axis_tlast) last_at = n_got;
+        n_got = n_got + 1;
+    end
+end
+
+task send;
+    input integer n;
+    begin
+        n_got = 0;
+        last_at = -1;
+        @(negedge clk);
+        for (i = 0; i < n; i = i + 1) begin
+            s_axis_tvalid = 1'b1;
+            s_axis_tdata = msg[i];
+            s_axis_tlast = (i == n - 1);
+            @(posedge clk);
+            while (!s_axis_tready) @(posedge clk);
+            @(negedge clk);
+        end
+        s_axis_tvalid = 1'b0;
+        repeat (20) @(negedge clk);
+    end
+endtask
+
+// the frame of n bytes must come out followed by f0 f1 f2 f3, tlast on f3 only
+task expect_out;
+    input integer n;
+    input [31:0]  fcs_bytes;      // the four FCS bytes in the order they leave, first in the top
+    begin
+        if (n_got !== n + 4 || last_at !== n + 3 ||
+            {got[n], got[n + 1], got[n + 2], got[n + 3]} !== fcs_bytes) begin
+            $display("t=%0d ns: %0d bytes out, tlast on byte %0d, FCS bytes %h %h %h %h; expected %0d, %0d, %h",
+                     $time, n_got, last_at, got[n], got[n + 1], got[n + 2], got[n + 3], n + 4, n + 3, fcs_bytes);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    k = 0;
+    repeat (3) @(negedge clk);
+    rst = 1'b0;
+    msg[0] = "1"; msg[1] = "2"; msg[2] = "3"; msg[3] = "4"; msg[4] = "5";
+    msg[5] = "6"; msg[6] = "7"; msg[7] = "8"; msg[8] = "9";
+
+    // Story 1: the check value appended: "123456789" ends with 26 39 F4 CB (most significant
+    // byte first gives CB F4 39 26; without the inversion, D9 C6 0B 34).
+    send(9);
+    expect_out(9, 32'h2639F4CB);
+
+    // Story 2: a second frame, "1": its CRC is 83DCEFB7, so it ends with B7 EF DC 83 (a block
+    // that does not restart the CRC carries the first frame into it).
+    send(1);
+    expect_out(1, 32'hB7EFDC83);
+
+    // Story 3: "123456789" again while the receiver stalls: the same four bytes (updating the
+    // CRC on tvalid alone counts the waiting bytes again).
+    stall = 1'b1;
+    send(9);
+    stall = 1'b0;
+    expect_out(9, 32'h2639F4CB);
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+Two states and a CRC register. In `STATE_DATA` the stream passes through, minus `tlast`, and every input handshake moves `crc_state_reg` to the `lfsr` output for the byte being taken. The handshake that carries `tlast` switches to `STATE_FCS`, where the input waits and the output sends the four bytes of `~crc_state_reg`, picked low byte first with `fcs[fcs_index_reg*8 +: 8]`. The fourth byte carries `tlast`; when it is taken, the block goes back to `STATE_DATA` and the CRC to `FFFFFFFF`.
+
+The output is combinational in `STATE_DATA`, so `s_axis_tready` follows `m_axis_tready` in the same cycle. A register stage after the block, such as the skid buffer, cuts that path where timing needs it.
+
+The model testbench uses published CRCs as known answers:
+
+- **Story 1, `"123456789"`,** must end with `26 39 F4 CB`. It catches the FCS sent most significant byte first and the CRC sent without inversion.
+- **Story 2, `"1"` after it,** must end with `B7 EF DC 83`. It catches a CRC that is not restarted.
+- **Story 3, `"123456789"` with a stalling receiver,** catches a CRC updated on `tvalid` alone.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk = 1'b0;
+reg        rst = 1'b1;
+reg  [7:0] s_axis_tdata = 8'd0;
+reg        s_axis_tvalid = 1'b0;
+reg        s_axis_tlast = 1'b0;
+wire       s_axis_tready;
+wire [7:0] m_axis_tdata;
+wire       m_axis_tvalid, m_axis_tlast;
+reg        m_axis_tready = 1'b1;
+
+fcs_append dut (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_axis_tdata), .s_axis_tvalid(s_axis_tvalid), .s_axis_tready(s_axis_tready),
+    .s_axis_tlast(s_axis_tlast),
+    .m_axis_tdata(m_axis_tdata), .m_axis_tvalid(m_axis_tvalid), .m_axis_tready(m_axis_tready),
+    .m_axis_tlast(m_axis_tlast)
+);
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer checks = 0;
+integer seed = 210;
+integer n, i, k, len;
+integer ready_pct = 100;
+integer gap_pct = 0;
+
+// model: CRC-32 a byte at a time with a table filled at the start
+reg [31:0] table_rom [0:255];
+reg [31:0] t;
+initial begin
+    for (n = 0; n < 256; n = n + 1) begin
+        t = n;
+        for (k = 0; k < 8; k = k + 1) t = t[0] ? ((t >> 1) ^ 32'hEDB88320) : (t >> 1);
+        table_rom[n] = t;
+    end
+end
+
+// expected output: every frame's bytes then its FCS, low byte first; tlast on the last
+reg [8:0] want [0:65535];     // {tlast, tdata}
+integer   n_want = 0;
+integer   n_got = 0;
+reg [7:0] frame [0:255];
+reg [31:0] c;
+
+// the residue of each output frame, worked out on the output itself
+reg [31:0] res = 32'hFFFFFFFF;
+
+always @(posedge clk) begin
+    if (!rst && m_axis_tvalid && m_axis_tready) begin
+        checks = checks + 1;
+        if (n_got >= n_want) begin
+            if (errors < 6) $display("t=%0d ns: byte %h came out but none was due", $time, m_axis_tdata);
+            errors = errors + 1;
+        end else if ({m_axis_tlast, m_axis_tdata} !== want[n_got]) begin
+            if (errors < 6) $display("t=%0d ns: output byte %0d was %h (last, data), expected %h", $time, n_got,
+                                     {m_axis_tlast, m_axis_tdata}, want[n_got]);
+            errors = errors + 1;
+        end
+        n_got = n_got + 1;
+        res = (res >> 8) ^ table_rom[(res ^ m_axis_tdata) & 8'hFF];
+        if (m_axis_tlast) begin
+            if (~res !== 32'h2144DF1C) begin
+                if (errors < 6) $display("t=%0d ns: the frame with its FCS has residue %h, expected 2144df1c", $time, ~res);
+                errors = errors + 1;
+            end
+            res = 32'hFFFFFFFF;
+        end
+    end
+end
+
+always @(negedge clk) m_axis_tready = ($unsigned($random(seed)) % 100) < ready_pct;
+
+// send one frame of len random bytes, with random gaps, and record what must come out
+task send;
+    input integer n_bytes;
+    begin
+        c = 32'hFFFFFFFF;
+        for (i = 0; i < n_bytes; i = i + 1) begin
+            frame[i] = $random(seed);
+            c = (c >> 8) ^ table_rom[(c ^ frame[i]) & 8'hFF];
+            want[n_want] = {1'b0, frame[i]};
+            n_want = n_want + 1;
+        end
+        c = ~c;
+        want[n_want] = {1'b0, c[7:0]};  want[n_want + 1] = {1'b0, c[15:8]};
+        want[n_want + 2] = {1'b0, c[23:16]};  want[n_want + 3] = {1'b1, c[31:24]};
+        n_want = n_want + 4;
+        @(negedge clk);
+        for (i = 0; i < n_bytes; i = i + 1) begin
+            while (($unsigned($random(seed)) % 100) < gap_pct) begin
+                s_axis_tvalid = 1'b0;
+                @(negedge clk);
+            end
+            s_axis_tvalid = 1'b1;
+            s_axis_tdata = frame[i];
+            s_axis_tlast = (i == n_bytes - 1);
+            @(posedge clk);
+            while (!s_axis_tready) @(posedge clk);
+            @(negedge clk);
+        end
+        s_axis_tvalid = 1'b0;
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (3) @(negedge clk);
+    rst = 1'b0;
+
+    // directed: one-byte frames, a minimum frame, back to back, receiver always ready
+    send(1);
+    send(1);
+    send(60);
+    send(9);
+
+    // random frames, gaps and backpressure
+    for (n = 0; n < 120; n = n + 1) begin
+        ready_pct = (n < 40) ? 100 : (n < 80) ? 50 : 20;
+        gap_pct = (n % 3) * 20;
+        len = 1 + $unsigned($random(seed)) % 120;
+        send(len);
+    end
+
+    ready_pct = 100;
+    repeat (30) @(negedge clk);
+    if (n_got !== n_want) begin
+        $display("t=%0d ns: %0d bytes came out, expected %0d", $time, n_got, n_want);
+        errors = errors + 1;
+    end
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches in %0d checks", errors, checks);
+    $finish;
+end
+
+endmodule
+
+@@ mutant Sends the FCS most significant byte first
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module fcs_append (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast
+);
+
+localparam
+    STATE_DATA = 1'd0,
+    STATE_FCS  = 1'd1;
+
+reg        state_reg = STATE_DATA,          state_next;
+reg [31:0] crc_state_reg = 32'hFFFFFFFF,    crc_state_next;
+reg [1:0]  fcs_index_reg = 2'd0,            fcs_index_next;
+
+wire [31:0] crc_next;
+wire [31:0] fcs = ~crc_state_reg;
+
+// the CRC after the byte now on s_axis_tdata
+lfsr #(.LFSR_WIDTH(32), .LFSR_POLY(32'h4c11db7), .LFSR_CONFIG("GALOIS"),
+       .LFSR_FEED_FORWARD(0), .REVERSE(1), .DATA_WIDTH(8)) crc_inst (
+    .data_in(s_axis_tdata), .state_in(crc_state_reg), .data_out(), .state_out(crc_next)
+);
+
+// pass the frame through without its tlast, then send the FCS low byte first
+assign s_axis_tready = (state_reg == STATE_DATA) && m_axis_tready;
+assign m_axis_tvalid = (state_reg == STATE_DATA) ? s_axis_tvalid : 1'b1;
+assign m_axis_tdata  = (state_reg == STATE_DATA) ? s_axis_tdata : fcs[(3 - fcs_index_reg)*8 +: 8];
+assign m_axis_tlast  = (state_reg == STATE_FCS) && (fcs_index_reg == 2'd3);
+
+always @* begin
+    state_next = state_reg;
+    crc_state_next = crc_state_reg;
+    fcs_index_next = fcs_index_reg;
+
+    if (state_reg == STATE_DATA) begin
+        // take each byte into the CRC on its handshake; tlast starts the FCS
+        if (s_axis_tvalid && s_axis_tready) begin
+            crc_state_next = crc_next;
+            if (s_axis_tlast) state_next = STATE_FCS;
+        end
+    end else if (m_axis_tready) begin
+        // four FCS bytes; the 2-bit index wraps back to 0 after the fourth
+        fcs_index_next = fcs_index_reg + 1;
+        if (fcs_index_reg == 2'd3) begin
+            state_next = STATE_DATA;
+            crc_state_next = 32'hFFFFFFFF;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    crc_state_reg <= crc_state_next;
+    fcs_index_reg <= fcs_index_next;
+
+    if (rst) begin
+        state_reg <= STATE_DATA;
+        crc_state_reg <= 32'hFFFFFFFF;
+        fcs_index_reg <= 2'd0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Sends the CRC without inverting it
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module fcs_append (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast
+);
+
+localparam
+    STATE_DATA = 1'd0,
+    STATE_FCS  = 1'd1;
+
+reg        state_reg = STATE_DATA,          state_next;
+reg [31:0] crc_state_reg = 32'hFFFFFFFF,    crc_state_next;
+reg [1:0]  fcs_index_reg = 2'd0,            fcs_index_next;
+
+wire [31:0] crc_next;
+wire [31:0] fcs = crc_state_reg;
+
+// the CRC after the byte now on s_axis_tdata
+lfsr #(.LFSR_WIDTH(32), .LFSR_POLY(32'h4c11db7), .LFSR_CONFIG("GALOIS"),
+       .LFSR_FEED_FORWARD(0), .REVERSE(1), .DATA_WIDTH(8)) crc_inst (
+    .data_in(s_axis_tdata), .state_in(crc_state_reg), .data_out(), .state_out(crc_next)
+);
+
+// pass the frame through without its tlast, then send the FCS low byte first
+assign s_axis_tready = (state_reg == STATE_DATA) && m_axis_tready;
+assign m_axis_tvalid = (state_reg == STATE_DATA) ? s_axis_tvalid : 1'b1;
+assign m_axis_tdata  = (state_reg == STATE_DATA) ? s_axis_tdata : fcs[fcs_index_reg*8 +: 8];
+assign m_axis_tlast  = (state_reg == STATE_FCS) && (fcs_index_reg == 2'd3);
+
+always @* begin
+    state_next = state_reg;
+    crc_state_next = crc_state_reg;
+    fcs_index_next = fcs_index_reg;
+
+    if (state_reg == STATE_DATA) begin
+        // take each byte into the CRC on its handshake; tlast starts the FCS
+        if (s_axis_tvalid && s_axis_tready) begin
+            crc_state_next = crc_next;
+            if (s_axis_tlast) state_next = STATE_FCS;
+        end
+    end else if (m_axis_tready) begin
+        // four FCS bytes; the 2-bit index wraps back to 0 after the fourth
+        fcs_index_next = fcs_index_reg + 1;
+        if (fcs_index_reg == 2'd3) begin
+            state_next = STATE_DATA;
+            crc_state_next = 32'hFFFFFFFF;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    crc_state_reg <= crc_state_next;
+    fcs_index_reg <= fcs_index_next;
+
+    if (rst) begin
+        state_reg <= STATE_DATA;
+        crc_state_reg <= 32'hFFFFFFFF;
+        fcs_index_reg <= 2'd0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Does not restart the CRC after a frame
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module fcs_append (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast
+);
+
+localparam
+    STATE_DATA = 1'd0,
+    STATE_FCS  = 1'd1;
+
+reg        state_reg = STATE_DATA,          state_next;
+reg [31:0] crc_state_reg = 32'hFFFFFFFF,    crc_state_next;
+reg [1:0]  fcs_index_reg = 2'd0,            fcs_index_next;
+
+wire [31:0] crc_next;
+wire [31:0] fcs = ~crc_state_reg;
+
+// the CRC after the byte now on s_axis_tdata
+lfsr #(.LFSR_WIDTH(32), .LFSR_POLY(32'h4c11db7), .LFSR_CONFIG("GALOIS"),
+       .LFSR_FEED_FORWARD(0), .REVERSE(1), .DATA_WIDTH(8)) crc_inst (
+    .data_in(s_axis_tdata), .state_in(crc_state_reg), .data_out(), .state_out(crc_next)
+);
+
+// pass the frame through without its tlast, then send the FCS low byte first
+assign s_axis_tready = (state_reg == STATE_DATA) && m_axis_tready;
+assign m_axis_tvalid = (state_reg == STATE_DATA) ? s_axis_tvalid : 1'b1;
+assign m_axis_tdata  = (state_reg == STATE_DATA) ? s_axis_tdata : fcs[fcs_index_reg*8 +: 8];
+assign m_axis_tlast  = (state_reg == STATE_FCS) && (fcs_index_reg == 2'd3);
+
+always @* begin
+    state_next = state_reg;
+    crc_state_next = crc_state_reg;
+    fcs_index_next = fcs_index_reg;
+
+    if (state_reg == STATE_DATA) begin
+        // take each byte into the CRC on its handshake; tlast starts the FCS
+        if (s_axis_tvalid && s_axis_tready) begin
+            crc_state_next = crc_next;
+            if (s_axis_tlast) state_next = STATE_FCS;
+        end
+    end else if (m_axis_tready) begin
+        // four FCS bytes; the 2-bit index wraps back to 0 after the fourth
+        fcs_index_next = fcs_index_reg + 1;
+        if (fcs_index_reg == 2'd3) begin
+            state_next = STATE_DATA;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    crc_state_reg <= crc_state_next;
+    fcs_index_reg <= fcs_index_next;
+
+    if (rst) begin
+        state_reg <= STATE_DATA;
+        crc_state_reg <= 32'hFFFFFFFF;
+        fcs_index_reg <= 2'd0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Updates the CRC on s_axis_tvalid alone
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module fcs_append (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast
+);
+
+localparam
+    STATE_DATA = 1'd0,
+    STATE_FCS  = 1'd1;
+
+reg        state_reg = STATE_DATA,          state_next;
+reg [31:0] crc_state_reg = 32'hFFFFFFFF,    crc_state_next;
+reg [1:0]  fcs_index_reg = 2'd0,            fcs_index_next;
+
+wire [31:0] crc_next;
+wire [31:0] fcs = ~crc_state_reg;
+
+// the CRC after the byte now on s_axis_tdata
+lfsr #(.LFSR_WIDTH(32), .LFSR_POLY(32'h4c11db7), .LFSR_CONFIG("GALOIS"),
+       .LFSR_FEED_FORWARD(0), .REVERSE(1), .DATA_WIDTH(8)) crc_inst (
+    .data_in(s_axis_tdata), .state_in(crc_state_reg), .data_out(), .state_out(crc_next)
+);
+
+// pass the frame through without its tlast, then send the FCS low byte first
+assign s_axis_tready = (state_reg == STATE_DATA) && m_axis_tready;
+assign m_axis_tvalid = (state_reg == STATE_DATA) ? s_axis_tvalid : 1'b1;
+assign m_axis_tdata  = (state_reg == STATE_DATA) ? s_axis_tdata : fcs[fcs_index_reg*8 +: 8];
+assign m_axis_tlast  = (state_reg == STATE_FCS) && (fcs_index_reg == 2'd3);
+
+always @* begin
+    state_next = state_reg;
+    crc_state_next = crc_state_reg;
+    fcs_index_next = fcs_index_reg;
+
+    if (state_reg == STATE_DATA) begin
+        // take each byte into the CRC on its handshake; tlast starts the FCS
+        if (s_axis_tvalid) begin
+            crc_state_next = crc_next;
+        end
+        if (s_axis_tvalid && s_axis_tready) begin
+            if (s_axis_tlast) state_next = STATE_FCS;
+        end
+    end else if (m_axis_tready) begin
+        // four FCS bytes; the 2-bit index wraps back to 0 after the fourth
+        fcs_index_next = fcs_index_reg + 1;
+        if (fcs_index_reg == 2'd3) begin
+            state_next = STATE_DATA;
+            crc_state_next = 32'hFFFFFFFF;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    crc_state_reg <= crc_state_next;
+    fcs_index_reg <= fcs_index_next;
+
+    if (rst) begin
+        state_reg <= STATE_DATA;
+        crc_state_reg <= 32'hFFFFFFFF;
+        fcs_index_reg <= 2'd0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+Two states: pass the data through and keep the CRC, then send the four FCS bytes. The `lfsr` gives the CRC after the byte on the input; take it only on a handshake.
+
+@@ hint
+In `STATE_DATA`, `crc_state_next = crc_next` on `s_axis_tvalid && s_axis_tready`, and `tlast` moves to `STATE_FCS`. In `STATE_FCS`, count four output handshakes, then go back with the CRC at `FFFFFFFF`. For the testbench: `"123456789"` must end with `26 39 F4 CB`; run the CRC over each whole output frame and expect `2144DF1C`; let the receiver stall.
+
+@@ hint
+```verilog
+assign s_axis_tready = (state_reg == STATE_DATA) && m_axis_tready;
+assign m_axis_tvalid = (state_reg == STATE_DATA) ? s_axis_tvalid : 1'b1;
+assign m_axis_tdata  = (state_reg == STATE_DATA) ? s_axis_tdata : fcs[fcs_index_reg*8 +: 8];
+assign m_axis_tlast  = (state_reg == STATE_FCS) && (fcs_index_reg == 2'd3);
+```

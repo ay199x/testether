@@ -1,0 +1,256 @@
+@@ meta
+title: Fixture: a register after the inverter
+top: inv_reg
+clock: clk
+uses: 01-inverter
+time_limit: 5ms
+source: none; this problem exists for the tests.
+
+@@ lesson
+## A design that uses an earlier one
+
+`inv_reg` instantiates `inv8` from the problem before. The site compiles that design next to yours:
+your accepted version when there is one, otherwise the reference.
+
+## What it does, cycle by cycle
+
+The register takes the inverted input on each rising edge, and reset clears it:
+
+```wave
+clk   pppppp
+rst   1.0...
+d     x.==== 0f 3c a5 ff
+q     0..=== f0 c3 5a
+```
+
+## Summary
+
+- `q` is `~d`, one clock later.
+
+@@ task
+Build `inv_reg` with ports `clk`, `rst` (synchronous, active high), an 8-bit `d` and an 8-bit `q`.
+Use an `inv8` instance for the inversion. On each rising edge `q` takes `~d`; while `rst` is high it
+takes `0`.
+
+The planted bugs are: a register that takes `d` itself, one that ignores reset, and an output that
+is not registered at all.
+
+@@ starter design
+`timescale 1ns / 1ps
+
+module inv_reg (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire [7:0] d,
+    output wire [7:0] q
+);
+
+// Your code here: an inv8 instance and a register.
+
+endmodule
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`timescale 1ns / 1ps
+
+module inv_reg (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire [7:0] d,
+    output wire [7:0] q
+);
+
+wire [7:0] inverted;
+
+inv8 u_inv (.in(d), .out(inverted));
+
+reg [7:0] q_reg = 8'h00;
+
+always @(posedge clk) begin
+    q_reg <= inverted;
+    if (rst) begin
+        q_reg <= 8'h00;
+    end
+end
+
+assign q = q_reg;
+
+endmodule
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk = 1'b0;
+reg        rst = 1'b1;
+reg  [7:0] d   = 8'h0f;
+wire [7:0] q;
+integer errors = 0;
+integer i;
+
+inv_reg dut (.clk(clk), .rst(rst), .d(d), .q(q));
+
+always #4 clk = ~clk;
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    // reset with a nonzero input: catches an ignored reset and an unregistered output
+    @(negedge clk);
+    @(negedge clk);
+    if (q !== 8'h00) errors = errors + 1;
+    rst = 1'b0;
+    // each value is checked one cycle after it is applied
+    for (i = 0; i < 256; i = i + 1) begin
+        d = i;
+        if (q !== (i == 0 ? 8'h00 : 8'hff ^ (i - 1))) errors = errors + 1;
+        @(negedge clk);
+        if (q !== (8'hff ^ i)) errors = errors + 1;
+    end
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+An `inv8` instance feeds a register with the reset at the end of the clocked block. The model
+testbench resets with a nonzero input, then checks each value before and after the clock edge.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk = 1'b0;
+reg        rst = 1'b1;
+reg  [7:0] d   = 8'h3c;
+wire [7:0] q;
+reg  [7:0] model = 8'h00;
+integer errors = 0;
+integer i;
+
+inv_reg dut (.clk(clk), .rst(rst), .d(d), .q(q));
+
+always #4 clk = ~clk;
+
+always @(posedge clk) begin
+    if (rst) model <= 8'h00;
+    else     model <= 8'd255 - d;
+end
+
+task check;
+    begin
+        if (q !== model) begin
+            if (errors < 6)
+                $display("t=%0t ns: rst = %b, d = %h, q = %h, expected %h", $time, rst, d, q, model);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (3) begin
+        @(negedge clk);
+        check;
+    end
+    rst = 1'b0;
+    for (i = 0; i < 300; i = i + 1) begin
+        d = (i * 37 + 11) % 256;
+        #1 check;
+        @(negedge clk);
+        check;
+    end
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches", errors);
+    $finish;
+end
+
+endmodule
+
+@@ mutant The register takes d instead of the inverted value
+`timescale 1ns / 1ps
+
+module inv_reg (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire [7:0] d,
+    output wire [7:0] q
+);
+
+wire [7:0] inverted;
+
+inv8 u_inv (.in(d), .out(inverted));
+
+reg [7:0] q_reg = 8'h00;
+
+always @(posedge clk) begin
+    q_reg <= d;
+    if (rst) begin
+        q_reg <= 8'h00;
+    end
+end
+
+assign q = q_reg;
+
+endmodule
+
+@@ mutant Reset is ignored
+`timescale 1ns / 1ps
+
+module inv_reg (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire [7:0] d,
+    output wire [7:0] q
+);
+
+wire [7:0] inverted;
+
+inv8 u_inv (.in(d), .out(inverted));
+
+reg [7:0] q_reg = 8'h00;
+
+always @(posedge clk) begin
+    q_reg <= inverted;
+end
+
+assign q = q_reg;
+
+endmodule
+
+@@ mutant The output is not registered: q follows the inverter at once
+`timescale 1ns / 1ps
+
+module inv_reg (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire [7:0] d,
+    output wire [7:0] q
+);
+
+wire [7:0] inverted;
+
+inv8 u_inv (.in(d), .out(inverted));
+
+assign q = inverted;
+
+endmodule
+
+@@ hint
+Instantiate `inv8`, then register its output.
+
+@@ hint
+The register is the clocked block from the earlier lessons, with the reset at the end. For the
+testbench: hold a nonzero `d` during reset, and check `q` both before and after each clock edge.
+
+@@ hint
+`always @(posedge clk) begin q_reg <= inverted; if (rst) q_reg <= 8'h00; end`

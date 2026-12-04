@@ -1,0 +1,70 @@
+{
+ "name": "clock",
+ "order": 8,
+ "title": "Clock offset",
+ "about": "1518-byte datagrams at 100 percent load with the sender's clock -100, -5, 0, +5 and +100 ppm against the board's (Ethernet allows 100 ppm either way). A sender that is faster than the core's transmitter delivers more bytes than can leave, and a queue grows.",
+ "pattern": "load",
+ "load": 1.0,
+ "sizes": [
+  [
+   1518,
+   1
+  ]
+ ],
+ "clock": {
+  "rx_ppm": -5,
+  "rx_phase_ns": 1.37
+ },
+ "seed": 1,
+ "quick": 300,
+ "full": 10000,
+ "variants": [
+  {
+   "key": "m100",
+   "label": "-100 ppm",
+   "clock": {
+    "rx_ppm": -100
+   }
+  },
+  {
+   "key": "m5",
+   "label": "-5 ppm",
+   "clock": {
+    "rx_ppm": -5
+   }
+  },
+  {
+   "key": "0",
+   "label": "0 ppm",
+   "clock": {
+    "rx_ppm": 0
+   }
+  },
+  {
+   "key": "p5",
+   "label": "+5 ppm",
+   "clock": {
+    "rx_ppm": 5
+   }
+  },
+  {
+   "key": "p100",
+   "label": "+100 ppm",
+   "clock": {
+    "rx_ppm": 100
+   },
+   "full_by_core": {
+    "baseline": 140000
+   },
+   "why_count": "140,000 frames on the stage 10 core: long enough for its buffers to fill (the first datagram is lost at frame 48,297) and to show the steady loss after that, one frame in every 10,000."
+  }
+ ],
+ "why": {
+  "fast": "The core runs on the sender's own clock, so an offset changes nothing but that clock's period, and the delay (63.25 periods) with it: 506.1 ns at -100 ppm, 506.0 ns at -5, 0 and +5, 505.9 ns at +100; never a queue.",
+  "m100:baseline": "The sender is 100 ppm slower than the core: no queue, and the delay spreads over one clock (36747.2 to 36755.2 ns) as the clocks slide past each other.",
+  "m5:baseline": "As in Alone at 1518 bytes: 36746.1 to 36754.1 ns.",
+  "0:baseline": "Both clocks exactly 8 ns: they never slide, so the frame meets the board's clock at the same phase every time, and every packet takes 36752.6 ns, with no spread at all.",
+  "p5:baseline": "The sender is 5 ppm faster than the core's transmitter, so each frame adds 0.0077 bytes to a queue in the transmit FIFO: the delay climbs from 36752.7 to 37367.8 ns over the 10,000 frames. The queue would reach the size at which the +100 ppm run first loses a datagram (about 7428 bytes, at frame 48297) after 20 times as many frames, about 966000, or 12 seconds of traffic; this run stops long before that.",
+  "p100:baseline": "The sender is 100 ppm faster than the core's transmitter: each frame adds 0.154 bytes to a queue that fills the transmit FIFO and backs up through udp_ip_tx and the checksum generator into the receive FIFO. The delay climbs from 36745.8 ns to 96168.0 ns, a queue of about 7428 bytes; the first datagram is lost at frame 48297 of 140000, and 10 are lost in all, one in every 10000 frames from then on, exactly the sender's excess. The receive FIFO drops them: it is the one place in the core that can, since the MAC's receiver cannot wait."
+ }
+}

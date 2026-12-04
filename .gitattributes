@@ -1,0 +1,9 @@
+# Text is stored and checked out with LF on every system, so a copy on Windows and a copy on
+# Linux hold the same bytes. Batch files are the exception: Windows wants CRLF there.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.png binary
+*.pcap binary
+*.bit binary
+*.ttf binary
+*.woff2 binary

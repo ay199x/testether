@@ -1,0 +1,1151 @@
+@@ meta
+title: The receiver: from SFD to tlast
+top: axis_gmii_rx
+clock: clk
+time_limit: 2ms
+source: rtl/axis_gmii_rx.v waits in STATE_IDLE for the SFD and sends the frame in STATE_PAYLOAD, holding the wire back in gmii_rxd_d0 to gmii_rxd_d4.
+
+@@ lesson
+## Bytes come in, a stream goes out
+
+The transmitter of stage 3 turned a stream into a frame on the wire. The receiver does the reverse. It watches `gmii_rx_dv` and `gmii_rxd`, finds where a frame starts, and hands the frame's bytes on as a stream with `tvalid` and `tlast`. Its stream has no `tready`: GMII delivers a byte every 8 ns whether anyone is ready or not, so whatever sits behind the receiver must keep up, or put a FIFO in between ([[08-eth-mac-1g-fifo]] does).
+
+The obvious attempt passes the wire straight through:
+
+```verilog
+always @(posedge clk) begin
+    m_axis_tdata  <= gmii_rxd;
+    m_axis_tvalid <= gmii_rx_dv;
+end
+```
+
+Two things are wrong with it. The seven `55` bytes and the SFD come out as if they were data, and there is no `tlast`. The first is a job for a state machine that waits for the SFD. The second is harder than it looks. The last byte is the one after which `gmii_rx_dv` falls, and the receiver learns that one cycle too late, when the byte has already gone out without its `tlast`.
+
+## Holding each byte back by one cycle
+
+The cure is to keep every byte back for one cycle. A register, `gmii_rxd_d0` in the real file, holds the byte of the last cycle while the next one is on the wire, and `gmii_rx_dv_d0` holds its valid bit:
+
+```verilog
+always @(posedge clk) begin
+    gmii_rxd_d0   <= gmii_rxd;
+    gmii_rx_dv_d0 <= gmii_rx_dv;
+end
+```
+
+Now, in the cycle in which `gmii_rx_dv` falls, the frame's last byte is still in `gmii_rxd_d0`, and the receiver can send it with `tlast` set. The price is 8 ns of delay. `tlast` says something about the future of the wire, and the only way to know the future is to wait for it.
+
+## Two states
+
+The machine has two states, with the names of verilog-ethernet's `axis_gmii_rx`:
+
+```verilog
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_PAYLOAD = 3'd1;
+```
+
+In **IDLE** nothing comes out. The machine looks at the delayed byte and waits for the SFD:
+
+```verilog
+STATE_IDLE: begin
+    if (gmii_rx_dv_d0 && gmii_rxd_d0 == ETH_SFD) state_next = STATE_PAYLOAD;
+    else                                          state_next = STATE_IDLE;
+end
+```
+
+It does not count the preamble. A PHY may hand over fewer than seven `55` bytes, so the receiver trusts only the SFD. The test of `gmii_rx_dv_d0` matters as much as the byte: while `gmii_rx_dv` is low, `gmii_rxd` means nothing (a PHY may put `00` there, or codes of its own), and a stray `D5` on an idle line must not start a frame.
+
+In **PAYLOAD** each delayed byte goes out, and the end of the frame is read off the wire itself:
+
+```verilog
+STATE_PAYLOAD: begin
+    m_axis_tdata_next = gmii_rxd_d0;
+    m_axis_tvalid_next = 1'b1;
+    if (!gmii_rx_dv) begin
+        m_axis_tlast_next = 1'b1;   // the line went quiet: the byte in d0 was the last
+        state_next = STATE_IDLE;
+    end else begin
+        state_next = STATE_PAYLOAD;
+    end
+end
+```
+
+## The running frame, received
+
+The running frame of stage 3 now arrives on the wire as your transmitter sent it: seven `55`, the SFD, its sixteen bytes, 44 bytes of padding and the FCS `1B 93 64 80`. Its start:
+
+```wave
+clk     ppppppp
+rxd     =.===.. 55 D5 02 00
+dv      1......
+d0      =..===. 55 D5 02 00
+state   =...=.. IDLE PAY
+tvalid  0....1.
+tdata   =....== 00 02 00
+```
+
+The SFD is on `gmii_rxd` in column 2 and in `gmii_rxd_d0` in column 3, where IDLE sees it. PAYLOAD starts in column 4 and sends what is in `gmii_rxd_d0`, so `02`, the first byte of the frame, is on `m_axis_tdata` in column 5, two cycles after it was on the wire. The end:
+
+```wave
+clk     pppppppp
+rxd     =.=====. 00 1B 93 64 80 00
+dv      1.....0.
+d0      =..===== 00 1B 93 64 80 00
+state   =......= PAY IDLE
+tvalid  1.......
+tlast   0......1
+tdata   =...==== 00 1B 93 64 80
+```
+
+`gmii_rx_dv` falls in column 6. In that cycle PAYLOAD sees it, and `80`, the last byte, still in `gmii_rxd_d0`, goes out with `tlast` in column 7. The machine is back in IDLE in the same column, ready for a frame whose preamble could start at once.
+
+## Where it stops working
+
+Look at the last four bytes that came out: `1B 93 64 80`. That is the FCS. Nothing above the MAC wants it, since it exists for the receiver to check, and this receiver passes it on as data. The next problem keeps it back, and the one after checks it.
+
+> **In the real code:** `rtl/axis_gmii_rx.v` keeps five delayed copies of the wire, `gmii_rxd_d0` to `gmii_rxd_d4`, where this problem has one. The next problem shows why. The real file also receives MII at 10 and 100 Mbit/s and timestamps frames for PTP; this course leaves both out.
+
+## Testing a receiver
+
+The roles of stage 3 swap: the testbench now drives the wire, and checks a stream. Its `send` task puts the preamble, the SFD and `frame[0..len-1]` on the wire, one byte per falling edge, with `gmii_rx_dv` high. Before it starts, it adds the frame to the scoreboard of stage 3 (`sent`, `f_start`, `f_len`), exactly as there:
+
+```verilog
+gmii_rx_dv = 1'b1;
+for (k = 0; k < 8; k = k + 1) begin
+    gmii_rxd = (k < 7) ? 8'h55 : 8'hD5;
+    @(negedge clk);
+end
+for (k = 0; k < len; k = k + 1) begin
+    gmii_rxd = frame[k];
+    @(negedge clk);
+end
+gmii_rx_dv = 1'b0;
+```
+
+The monitor compares each byte with the scoreboard as it comes out, and checks that `tlast` is high on exactly the last byte of the frame:
+
+```verilog
+always @(posedge clk) if (m_axis_tvalid) begin
+    if (m_axis_tdata !== sent[f_start[frames] + n_got]) errors = errors + 1;
+    if (m_axis_tlast !== (n_got == f_len[frames] - 1)) errors = errors + 1;
+    n_got = n_got + 1;
+    if (m_axis_tlast) begin
+        frames = frames + 1;
+        n_got = 0;
+    end
+end
+```
+
+A byte that comes out when every frame sent has already come out is an error too: check `frames < n_sent` first. In this problem the FCS is part of what comes out, so `frame[]` holds the running frame's 60 bytes followed by `1B 93 64 80`.
+
+**The plan for your testbench.** The clock, `rst`, the two wire inputs, the instance, the scoreboard, `send`, a task `idle` that holds `gmii_rx_dv` low for some cycles with a byte of your choice on `gmii_rxd`, and the monitor. Then three stories. The running frame with its FCS, 64 bytes after the SFD. Ten idle cycles with `D5` on `gmii_rxd`: nothing may come out. A frame of five bytes and, one idle cycle after it, a frame of twenty. At the end, after a few idle cycles, every frame sent must have come out.
+
+## Summary
+
+- The receiver finds the SFD, then passes the frame's bytes on as a stream with `tvalid` and `tlast`, and no `tready`.
+- A byte is known to be the last only when `gmii_rx_dv` falls a cycle later, so every byte is held back one cycle in `gmii_rxd_d0`.
+- IDLE waits for the SFD in `gmii_rxd_d0` with `gmii_rx_dv_d0` high; PAYLOAD sends `gmii_rxd_d0` and sets `tlast` when `gmii_rx_dv` falls.
+- The FCS still comes out as data; the next problem holds it back.
+
+:::quiz
+The running frame has 64 bytes after the SFD. For how many cycles is `m_axis_tvalid` high, and how many cycles after the SFD's cycle on the wire does the byte with `tlast` come out?
+:::answer
+64 cycles, one per byte. The SFD is on the wire in some cycle; the first byte follows in the next and comes out two cycles after that, three cycles after the SFD. The 64th byte comes out 63 cycles later, so `tlast` is 66 cycles after the SFD's cycle.
+:::
+
+@@ task
+Build the start of verilog-ethernet's receiver, `axis_gmii_rx`: the states IDLE and PAYLOAD.
+
+## The design
+
+Module `axis_gmii_rx`:
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk` | input | 1 | 125 MHz clock |
+| `rst` | input | 1 | synchronous reset, active high |
+| `gmii_rxd` | input | 8 | the byte on the wire |
+| `gmii_rx_dv` | input | 1 | high while a frame is on the wire |
+| `m_axis_tdata` | output | 8 | the frame's bytes |
+| `m_axis_tvalid` | output | 1 | a byte is on `m_axis_tdata` |
+| `m_axis_tlast` | output | 1 | the byte is the frame's last |
+
+1. `gmii_rxd_d0` and `gmii_rx_dv_d0` hold the wire's byte and valid bit of the last cycle.
+2. In IDLE nothing comes out. When `gmii_rx_dv_d0` is high and `gmii_rxd_d0` is the SFD `D5`, the next cycle is PAYLOAD. The preamble is not counted, and while `gmii_rx_dv` is low the byte on `gmii_rxd` is ignored, whatever it is.
+3. In PAYLOAD the byte in `gmii_rxd_d0` goes out, with `m_axis_tvalid` high, so each byte of the frame is on `m_axis_tdata` two cycles after it was on the wire. Every byte after the SFD comes out, the four of the FCS included.
+4. When `gmii_rx_dv` is low in PAYLOAD, the byte going out has `m_axis_tlast` high, and the machine returns to IDLE.
+5. The outputs come straight from registers; while nothing comes out, `m_axis_tdata` is `00`. `rst` returns the machine to IDLE with `m_axis_tvalid` low.
+6. A frame has at least five bytes after the SFD, and frames are at least one idle cycle apart.
+
+The starter declares the registers and has the clocked block; write the `always @*` block.
+
+Why this module: it is the first of the five problems that build the receive half of the MAC, the part that turns every frame on the cable into a stream for the rest of the core.
+
+## The testbench
+
+Module `tb`. Check every byte that comes out against the bytes sent, `tlast` on exactly each frame's last byte, and that nothing comes out between frames. The planted bugs are:
+
+- a receiver that leaves IDLE on the first byte with `gmii_rx_dv` high, so the preamble and the SFD come out as data
+- a receiver that finds the end of the frame a cycle late, so a byte from after the frame comes out with `tlast`
+- a receiver that ignores `gmii_rx_dv` in IDLE, so a `D5` on an idle line starts a frame
+- a receiver that sends `gmii_rxd` instead of `gmii_rxd_d0`
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_gmii_rx (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] gmii_rxd,
+    input  wire       gmii_rx_dv,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    output wire       m_axis_tlast
+);
+
+localparam [7:0]
+    ETH_PRE = 8'h55,
+    ETH_SFD = 8'hD5;
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_PAYLOAD = 3'd1;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg [7:0] gmii_rxd_d0 = 8'd0;
+reg gmii_rx_dv_d0 = 1'b0;
+
+reg [7:0] m_axis_tdata_reg = 8'd0, m_axis_tdata_next;
+reg m_axis_tvalid_reg = 1'b0, m_axis_tvalid_next;
+reg m_axis_tlast_reg = 1'b0, m_axis_tlast_next;
+
+assign m_axis_tdata = m_axis_tdata_reg;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tlast = m_axis_tlast_reg;
+
+// Your code here: one always @* block with defaults first and a case on state_reg
+// for IDLE and PAYLOAD.
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+
+    m_axis_tdata_reg <= m_axis_tdata_next;
+    m_axis_tvalid_reg <= m_axis_tvalid_next;
+    m_axis_tlast_reg <= m_axis_tlast_next;
+
+    gmii_rxd_d0 <= gmii_rxd;
+    gmii_rx_dv_d0 <= gmii_rx_dv;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        m_axis_tvalid_reg <= 1'b0;
+        gmii_rx_dv_d0 <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_gmii_rx (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] gmii_rxd,
+    input  wire       gmii_rx_dv,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    output wire       m_axis_tlast
+);
+
+localparam [7:0]
+    ETH_PRE = 8'h55,
+    ETH_SFD = 8'hD5;
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_PAYLOAD = 3'd1;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg [7:0] gmii_rxd_d0 = 8'd0;
+reg gmii_rx_dv_d0 = 1'b0;
+
+reg [7:0] m_axis_tdata_reg = 8'd0, m_axis_tdata_next;
+reg m_axis_tvalid_reg = 1'b0, m_axis_tvalid_next;
+reg m_axis_tlast_reg = 1'b0, m_axis_tlast_next;
+
+assign m_axis_tdata = m_axis_tdata_reg;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tlast = m_axis_tlast_reg;
+
+always @* begin
+    state_next = STATE_IDLE;
+
+    m_axis_tdata_next = 8'd0;
+    m_axis_tvalid_next = 1'b0;
+    m_axis_tlast_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            if (gmii_rx_dv_d0 && gmii_rxd_d0 == ETH_SFD) begin
+                state_next = STATE_PAYLOAD;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_PAYLOAD: begin
+            m_axis_tdata_next = gmii_rxd_d0;
+            m_axis_tvalid_next = 1'b1;
+            if (!gmii_rx_dv) begin
+                m_axis_tlast_next = 1'b1;
+                state_next = STATE_IDLE;
+            end else begin
+                state_next = STATE_PAYLOAD;
+            end
+        end
+        default: begin
+            state_next = STATE_IDLE;
+        end
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+
+    m_axis_tdata_reg <= m_axis_tdata_next;
+    m_axis_tvalid_reg <= m_axis_tvalid_next;
+    m_axis_tlast_reg <= m_axis_tlast_next;
+
+    gmii_rxd_d0 <= gmii_rxd;
+    gmii_rx_dv_d0 <= gmii_rx_dv;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        m_axis_tvalid_reg <= 1'b0;
+        gmii_rx_dv_d0 <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk = 1'b0;
+reg        rst = 1'b1;
+reg  [7:0] gmii_rxd = 8'd0;
+reg        gmii_rx_dv = 1'b0;
+wire [7:0] m_axis_tdata;
+wire       m_axis_tvalid;
+wire       m_axis_tlast;
+
+axis_gmii_rx dut (
+    .clk(clk), .rst(rst),
+    .gmii_rxd(gmii_rxd), .gmii_rx_dv(gmii_rx_dv),
+    .m_axis_tdata(m_axis_tdata), .m_axis_tvalid(m_axis_tvalid), .m_axis_tlast(m_axis_tlast)
+);
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer i;
+integer len;                 // bytes after the SFD in the next frame
+reg [7:0] frame [0:127];     // those bytes
+
+// the scoreboard: every frame sent, in order
+reg [7:0] sent [0:4095];
+integer   f_start [0:63];
+integer   f_len [0:63];
+integer   n_sent = 0;        // frames sent
+integer   w_sent = 0;        // bytes sent
+integer   frames = 0;        // frames that came out
+integer   n_got = 0;         // bytes of the frame coming out now
+
+// the running frame: 02 00 00 00 00 02  02 00 00 00 00 01  88 B5  48 69, then 44 zeros
+reg [127:0] running = 128'h02000000000202000000000188B54869;
+
+// one frame on the wire: seven 55, the SFD, then frame[0..len-1]; it joins the scoreboard
+task send;
+    integer k;
+    begin
+        f_start[n_sent] = w_sent;
+        f_len[n_sent] = len;
+        for (k = 0; k < len; k = k + 1) sent[w_sent + k] = frame[k];
+        w_sent = w_sent + len;
+        n_sent = n_sent + 1;
+        gmii_rx_dv = 1'b1;
+        for (k = 0; k < 8; k = k + 1) begin
+            gmii_rxd = (k < 7) ? 8'h55 : 8'hD5;
+            @(negedge clk);
+        end
+        for (k = 0; k < len; k = k + 1) begin
+            gmii_rxd = frame[k];
+            @(negedge clk);
+        end
+        gmii_rx_dv = 1'b0;
+        gmii_rxd = 8'h00;
+    end
+endtask
+
+// a quiet line; whatever is on gmii_rxd now means nothing
+task idle;
+    input integer cycles;
+    input [7:0] junk;
+    begin
+        gmii_rxd = junk;
+        repeat (cycles) @(negedge clk);
+        gmii_rxd = 8'h00;
+    end
+endtask
+
+// the monitor: each byte against the scoreboard, tlast on exactly the last byte of each frame
+always @(posedge clk) begin
+    if (m_axis_tvalid) begin
+        if (frames >= n_sent) begin
+            $display("t=%0d ns: %h came out, but every frame sent has already come out", $time, m_axis_tdata);
+            errors = errors + 1;
+        end else begin
+            if (n_got >= f_len[frames] || m_axis_tdata !== sent[f_start[frames] + n_got]) begin
+                $display("t=%0d ns: frame %0d byte %0d is %h, expected %h", $time, frames, n_got,
+                         m_axis_tdata, sent[f_start[frames] + n_got]);
+                errors = errors + 1;
+            end
+            if (m_axis_tlast !== (n_got == f_len[frames] - 1)) begin
+                $display("t=%0d ns: frame %0d byte %0d has tlast %b", $time, frames, n_got, m_axis_tlast);
+                errors = errors + 1;
+            end
+            n_got = n_got + 1;
+            if (m_axis_tlast) begin
+                frames = frames + 1;
+                n_got = 0;
+            end
+        end
+    end
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (3) @(negedge clk);
+    rst = 1'b0;
+    idle(3, 8'h00);
+
+    // Story 1: the running frame and its FCS, 64 bytes after the SFD. A receiver that lets the
+    // preamble through, sends gmii_rxd, or ends a byte late gets it wrong.
+    len = 64;
+    for (i = 0; i < 60; i = i + 1) frame[i] = (i < 16) ? running >> (120 - 8 * i) : 8'h00;
+    frame[60] = 8'h1B;
+    frame[61] = 8'h93;
+    frame[62] = 8'h64;
+    frame[63] = 8'h80;
+    send;
+    idle(12, 8'h00);
+
+    // Story 2: D5 on an idle line. It means nothing; a receiver that ignores gmii_rx_dv starts
+    // a frame on it.
+    idle(10, 8'hD5);
+
+    // Story 3: five bytes, then twenty, one idle cycle apart: each frame must end on its own
+    // last byte and the next must start cleanly.
+    len = 5;
+    for (i = 0; i < len; i = i + 1) frame[i] = 8'hA0 + i;
+    send;
+    idle(1, 8'h00);
+    len = 20;
+    for (i = 0; i < len; i = i + 1) frame[i] = 8'h30 + i;
+    send;
+    idle(10, 8'h00);
+
+    if (frames !== n_sent) begin
+        $display("t=%0d ns: %0d frames sent, %0d came out", $time, n_sent, frames);
+        errors = errors + 1;
+    end
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+Two states and one cycle of delay. IDLE watches `gmii_rxd_d0` for the SFD, with `gmii_rx_dv_d0` high so that an idle line cannot fool it. PAYLOAD sends `gmii_rxd_d0` and looks at `gmii_rx_dv` on the wire, one cycle ahead of the byte it sends: when the line has gone quiet, that byte was the last.
+
+The model testbench keeps the scoreboard of stage 3 and checks each byte as it comes out.
+
+- **The running frame** catches the receiver that leaves IDLE early (`55` comes out where `02` should) and the one that sends `gmii_rxd` (every byte is the next one).
+- **The end of every frame** catches the late `tlast`: the byte after the frame comes out, with `tlast`, where the frame should already have ended.
+- **`D5` on an idle line** catches the receiver that ignores `gmii_rx_dv`: a one-byte frame comes out that was never sent. A testbench that leaves `gmii_rxd` at `00` between frames never sees it.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg clk = 1'b0;
+reg rst = 1'b1;
+always #4 clk = ~clk;
+
+reg  [7:0] gmii_rxd = 8'd0;
+reg        gmii_rx_dv = 1'b0;
+wire [7:0] m_axis_tdata;
+wire       m_axis_tvalid, m_axis_tlast;
+
+axis_gmii_rx dut (
+    .clk(clk),
+    .rst(rst),
+    .gmii_rxd(gmii_rxd),
+    .gmii_rx_dv(gmii_rx_dv),
+    .m_axis_tdata(m_axis_tdata),
+    .m_axis_tvalid(m_axis_tvalid),
+    .m_axis_tlast(m_axis_tlast)
+);
+
+localparam LATENCY = 2;   // edges from the edge that samples a byte to the edge that sees it on m_axis_tdata
+integer errors = 0;
+integer now = 0;          // rising edges so far; the driver reads it on falling edges
+integer frames_out = 0;
+
+// what must come out, in order: the byte, the edge at which it is seen, tlast, tuser, error_bad_fcs
+reg [7:0] q_data [0:4095];
+integer   q_at   [0:4095];
+reg       q_last [0:4095];
+reg       q_user [0:4095];
+reg       q_fcs  [0:4095];
+integer   q_head = 0, q_tail = 0;
+
+reg       due;
+reg [7:0] e_data;
+reg       e_valid, e_last, e_user, e_frame, e_fcs, e_start;
+always @(posedge clk) begin
+    now = now + 1;
+    due = (q_head != q_tail) && (q_at[q_head % 4096] == now);
+    e_valid = due;
+    e_data = due ? q_data[q_head % 4096] : 8'd0;
+    e_last = due && q_last[q_head % 4096];
+    e_user = e_last && q_user[q_head % 4096];
+    e_frame = e_user;
+    e_fcs = e_last && q_fcs[q_head % 4096];
+    e_start = 1'b0;
+    if (!rst && (m_axis_tvalid !== e_valid ||
+                 (e_valid && m_axis_tdata !== e_data) ||
+                 (e_valid && m_axis_tlast !== e_last))) begin
+        if (errors < 6) begin
+            $display("t=%0d ns: got tvalid %b tdata %h tlast %b" , $time, m_axis_tvalid, m_axis_tdata, m_axis_tlast);
+            $display("            expected tvalid %b tdata %h tlast %b", e_valid, e_data, e_last);
+        end
+        errors = errors + 1;
+    end
+    if (due) begin
+        if (e_last) frames_out = frames_out + 1;
+        q_head = q_head + 1;
+    end
+end
+
+// the reflected CRC-32 of one more byte, bit by bit
+function [31:0] crc_byte;
+    input [31:0] crc;
+    input [7:0] data;
+    integer i;
+    reg [31:0] c;
+    begin
+        c = crc ^ {24'd0, data};
+        for (i = 0; i < 8; i = i + 1) c = c[0] ? (c >> 1) ^ 32'hEDB88320 : (c >> 1);
+        crc_byte = c;
+    end
+endfunction
+
+// the frame to send: fb[0..total-1] are the bytes after the SFD (data, then the FCS),
+// fe[i] raises rx_er with byte i; only the first `sent` bytes go out (fewer: cut short)
+reg [7:0] fb [0:1599];
+reg       fe [0:1599];
+integer   total, sent, pre;
+reg       er_sfd;     // rx_er with the SFD byte
+integer seed = 7;
+integer n, j, pos;
+
+// data bytes, then the right FCS, least significant byte first
+task fill_fcs;
+    input integer len;
+    integer i;
+    reg [31:0] c;
+    begin
+        c = 32'hFFFFFFFF;
+        for (i = 0; i < len; i = i + 1) c = crc_byte(c, fb[i]);
+        c = ~c;
+        for (i = 0; i < 4; i = i + 1) fb[len + i] = c[8*i +: 8];
+        total = len + 4;
+        sent = total;
+        for (i = 0; i < total; i = i + 1) fe[i] = 1'b0;
+    end
+endtask
+
+// what the receiver must make of the frame; s0 is the edge that samples fb[0]
+task expect_frame;
+    input integer s0;
+    integer i, last, first_er;
+    reg user, fcs, er_fcs;
+    reg [31:0] c;
+    begin
+        user = 1'b0;
+        fcs = 1'b0;
+        last = sent - 1;
+        for (i = 0; i <= last; i = i + 1) begin
+            q_data[q_tail % 4096] = fb[i];
+            q_at[q_tail % 4096] = s0 + i + LATENCY;
+            q_last[q_tail % 4096] = (i == last);
+            q_user[q_tail % 4096] = user;
+            q_fcs[q_tail % 4096] = fcs;
+            q_tail = q_tail + 1;
+        end
+    end
+endtask
+
+// one frame on the wire: pre bytes of 55, the SFD, then fb[0..sent-1]; sent == 0 with
+// pre_cut > 0 stops inside the preamble
+task send_frame;
+    input integer pre_cut;   // 0, or the number of preamble bytes after which the line goes quiet
+    integer i;
+    begin
+        for (i = 0; i < pre && (pre_cut == 0 || i < pre_cut); i = i + 1) begin
+            gmii_rx_dv = 1'b1;
+            gmii_rxd = 8'h55;
+            @(negedge clk);
+        end
+        if (pre_cut == 0) begin
+            gmii_rx_dv = 1'b1;
+            gmii_rxd = 8'hD5;
+            @(negedge clk);
+            if (!er_sfd) expect_frame(now + 1);
+            for (i = 0; i < sent; i = i + 1) begin
+                gmii_rxd = fb[i];
+                @(negedge clk);
+            end
+        end
+        gmii_rx_dv = 1'b0;
+        er_sfd = 1'b0;
+    end
+endtask
+
+// quiet line for some cycles; the bytes on gmii_rxd mean nothing while gmii_rx_dv is low
+task idle;
+    input integer cycles;
+    input [7:0] junk;
+    integer i;
+    begin
+        for (i = 0; i < cycles; i = i + 1) begin
+            gmii_rx_dv = 1'b0;
+            gmii_rxd = junk;
+            @(negedge clk);
+        end
+    end
+endtask
+
+task running_frame;
+    integer i;
+    begin
+        fb[0] = 8'h02;
+        fb[1] = 8'h00;
+        fb[2] = 8'h00;
+        fb[3] = 8'h00;
+        fb[4] = 8'h00;
+        fb[5] = 8'h02;
+        fb[6] = 8'h02;
+        fb[7] = 8'h00;
+        fb[8] = 8'h00;
+        fb[9] = 8'h00;
+        fb[10] = 8'h00;
+        fb[11] = 8'h01;
+        fb[12] = 8'h88;
+        fb[13] = 8'hB5;
+        fb[14] = 8'h48;
+        fb[15] = 8'h69;
+        for (i = 16; i < 60; i = i + 1) fb[i] = 8'h00;
+        fill_fcs(60);
+    end
+endtask
+
+task random_frame;
+    input integer len;
+    integer i;
+    begin
+        for (i = 0; i < len; i = i + 1) fb[i] = $random(seed);
+        fill_fcs(len);
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    pre = 7;
+    er_sfd = 1'b0;
+    repeat (4) @(negedge clk);
+    rst = 1'b0;
+    idle(3, 8'h00);
+
+    // the running frame, twice; between them the idle line carries SFD and preamble bytes
+    running_frame;
+    send_frame(0);
+    idle(4, 8'hD5);
+    idle(2, 8'h55);
+    idle(4, 8'hD5);
+    running_frame;
+    send_frame(0);
+    idle(12, 8'h00);
+
+    // a frame whose last four bytes are all D5: none of them may start another frame
+    for (j = 0; j < 5; j = j + 1) fb[j] = 8'h10 + j;
+    fill_fcs(5);
+    for (j = 5; j < 9; j = j + 1) fb[j] = 8'hD5;
+    send_frame(0);
+    idle(12, 8'h00);
+
+    // the shortest frame: one byte and the FCS; then two frames one idle cycle apart
+    random_frame(1);
+    send_frame(0);
+    idle(1, 8'hD5);
+    random_frame(20);
+    send_frame(0);
+    idle(1, 8'hD5);
+    random_frame(46);
+    send_frame(0);
+    idle(10, 8'h00);
+
+    // a short preamble (two bytes), then none at all
+    pre = 2;
+    random_frame(30);
+    send_frame(0);
+    idle(10, 8'h00);
+    pre = 0;
+    random_frame(30);
+    send_frame(0);
+    idle(10, 8'h00);
+    pre = 7;
+
+    // the diagram under Submit shows the part above; the random part is checked in text
+    $dumpoff;
+    for (n = 0; n < 150; n = n + 1) begin
+        j = $unsigned($random(seed)) % 8;
+        random_frame((j == 0) ? 1 + $unsigned($random(seed)) % 1500 : (j < 3) ? 1 + $unsigned($random(seed)) % 8
+                     : 1 + $unsigned($random(seed)) % 100);
+        pre = ($unsigned($random(seed)) % 8 == 0) ? $unsigned($random(seed)) % 8 : 7;
+        j = $unsigned($random(seed)) % 8;
+        if (j == 1) fb[total - 1] = $random(seed);
+        if (j == 5) send_frame(1 + $unsigned($random(seed)) % 7);
+        else send_frame(0);
+        idle(1 + $unsigned($random(seed)) % 16, $random(seed));
+    end
+    idle(20, 8'h00);
+
+    if (q_head != q_tail) begin
+        $display("t=%0d ns: %0d expected bytes never came out", $time, q_tail - q_head);
+        errors = errors + 1;
+    end
+    if (errors == 0) $display("TEST PASSED");
+    else $display("TEST FAILED: %0d mismatches", errors);
+    $finish;
+end
+
+endmodule
+
+@@ mutant Leaves IDLE on the first byte that comes with gmii_rx_dv, so the preamble and the SFD come out as data
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_gmii_rx (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] gmii_rxd,
+    input  wire       gmii_rx_dv,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    output wire       m_axis_tlast
+);
+
+localparam [7:0]
+    ETH_PRE = 8'h55,
+    ETH_SFD = 8'hD5;
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_PAYLOAD = 3'd1;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg [7:0] gmii_rxd_d0 = 8'd0;
+reg gmii_rx_dv_d0 = 1'b0;
+
+reg [7:0] m_axis_tdata_reg = 8'd0, m_axis_tdata_next;
+reg m_axis_tvalid_reg = 1'b0, m_axis_tvalid_next;
+reg m_axis_tlast_reg = 1'b0, m_axis_tlast_next;
+
+assign m_axis_tdata = m_axis_tdata_reg;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tlast = m_axis_tlast_reg;
+
+always @* begin
+    state_next = STATE_IDLE;
+
+    m_axis_tdata_next = 8'd0;
+    m_axis_tvalid_next = 1'b0;
+    m_axis_tlast_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            if (gmii_rx_dv_d0) begin
+                state_next = STATE_PAYLOAD;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_PAYLOAD: begin
+            m_axis_tdata_next = gmii_rxd_d0;
+            m_axis_tvalid_next = 1'b1;
+            if (!gmii_rx_dv) begin
+                m_axis_tlast_next = 1'b1;
+                state_next = STATE_IDLE;
+            end else begin
+                state_next = STATE_PAYLOAD;
+            end
+        end
+        default: begin
+            state_next = STATE_IDLE;
+        end
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+
+    m_axis_tdata_reg <= m_axis_tdata_next;
+    m_axis_tvalid_reg <= m_axis_tvalid_next;
+    m_axis_tlast_reg <= m_axis_tlast_next;
+
+    gmii_rxd_d0 <= gmii_rxd;
+    gmii_rx_dv_d0 <= gmii_rx_dv;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        m_axis_tvalid_reg <= 1'b0;
+        gmii_rx_dv_d0 <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Finds the end from gmii_rx_dv_d0, a cycle late, so the byte after the frame comes out with tlast
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_gmii_rx (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] gmii_rxd,
+    input  wire       gmii_rx_dv,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    output wire       m_axis_tlast
+);
+
+localparam [7:0]
+    ETH_PRE = 8'h55,
+    ETH_SFD = 8'hD5;
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_PAYLOAD = 3'd1;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg [7:0] gmii_rxd_d0 = 8'd0;
+reg gmii_rx_dv_d0 = 1'b0;
+
+reg [7:0] m_axis_tdata_reg = 8'd0, m_axis_tdata_next;
+reg m_axis_tvalid_reg = 1'b0, m_axis_tvalid_next;
+reg m_axis_tlast_reg = 1'b0, m_axis_tlast_next;
+
+assign m_axis_tdata = m_axis_tdata_reg;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tlast = m_axis_tlast_reg;
+
+always @* begin
+    state_next = STATE_IDLE;
+
+    m_axis_tdata_next = 8'd0;
+    m_axis_tvalid_next = 1'b0;
+    m_axis_tlast_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            if (gmii_rx_dv_d0 && gmii_rxd_d0 == ETH_SFD) begin
+                state_next = STATE_PAYLOAD;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_PAYLOAD: begin
+            m_axis_tdata_next = gmii_rxd_d0;
+            m_axis_tvalid_next = 1'b1;
+            if (!gmii_rx_dv_d0) begin
+                m_axis_tlast_next = 1'b1;
+                state_next = STATE_IDLE;
+            end else begin
+                state_next = STATE_PAYLOAD;
+            end
+        end
+        default: begin
+            state_next = STATE_IDLE;
+        end
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+
+    m_axis_tdata_reg <= m_axis_tdata_next;
+    m_axis_tvalid_reg <= m_axis_tvalid_next;
+    m_axis_tlast_reg <= m_axis_tlast_next;
+
+    gmii_rxd_d0 <= gmii_rxd;
+    gmii_rx_dv_d0 <= gmii_rx_dv;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        m_axis_tvalid_reg <= 1'b0;
+        gmii_rx_dv_d0 <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Ignores gmii_rx_dv in IDLE, so a D5 on an idle line starts a frame
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_gmii_rx (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] gmii_rxd,
+    input  wire       gmii_rx_dv,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    output wire       m_axis_tlast
+);
+
+localparam [7:0]
+    ETH_PRE = 8'h55,
+    ETH_SFD = 8'hD5;
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_PAYLOAD = 3'd1;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg [7:0] gmii_rxd_d0 = 8'd0;
+reg gmii_rx_dv_d0 = 1'b0;
+
+reg [7:0] m_axis_tdata_reg = 8'd0, m_axis_tdata_next;
+reg m_axis_tvalid_reg = 1'b0, m_axis_tvalid_next;
+reg m_axis_tlast_reg = 1'b0, m_axis_tlast_next;
+
+assign m_axis_tdata = m_axis_tdata_reg;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tlast = m_axis_tlast_reg;
+
+always @* begin
+    state_next = STATE_IDLE;
+
+    m_axis_tdata_next = 8'd0;
+    m_axis_tvalid_next = 1'b0;
+    m_axis_tlast_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            if (gmii_rxd_d0 == ETH_SFD) begin
+                state_next = STATE_PAYLOAD;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_PAYLOAD: begin
+            m_axis_tdata_next = gmii_rxd_d0;
+            m_axis_tvalid_next = 1'b1;
+            if (!gmii_rx_dv) begin
+                m_axis_tlast_next = 1'b1;
+                state_next = STATE_IDLE;
+            end else begin
+                state_next = STATE_PAYLOAD;
+            end
+        end
+        default: begin
+            state_next = STATE_IDLE;
+        end
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+
+    m_axis_tdata_reg <= m_axis_tdata_next;
+    m_axis_tvalid_reg <= m_axis_tvalid_next;
+    m_axis_tlast_reg <= m_axis_tlast_next;
+
+    gmii_rxd_d0 <= gmii_rxd;
+    gmii_rx_dv_d0 <= gmii_rx_dv;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        m_axis_tvalid_reg <= 1'b0;
+        gmii_rx_dv_d0 <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Sends gmii_rxd instead of gmii_rxd_d0, so every byte comes out one cycle early and the first is lost
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_gmii_rx (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] gmii_rxd,
+    input  wire       gmii_rx_dv,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    output wire       m_axis_tlast
+);
+
+localparam [7:0]
+    ETH_PRE = 8'h55,
+    ETH_SFD = 8'hD5;
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_PAYLOAD = 3'd1;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg [7:0] gmii_rxd_d0 = 8'd0;
+reg gmii_rx_dv_d0 = 1'b0;
+
+reg [7:0] m_axis_tdata_reg = 8'd0, m_axis_tdata_next;
+reg m_axis_tvalid_reg = 1'b0, m_axis_tvalid_next;
+reg m_axis_tlast_reg = 1'b0, m_axis_tlast_next;
+
+assign m_axis_tdata = m_axis_tdata_reg;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tlast = m_axis_tlast_reg;
+
+always @* begin
+    state_next = STATE_IDLE;
+
+    m_axis_tdata_next = 8'd0;
+    m_axis_tvalid_next = 1'b0;
+    m_axis_tlast_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            if (gmii_rx_dv_d0 && gmii_rxd_d0 == ETH_SFD) begin
+                state_next = STATE_PAYLOAD;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_PAYLOAD: begin
+            m_axis_tdata_next = gmii_rxd;
+            m_axis_tvalid_next = 1'b1;
+            if (!gmii_rx_dv) begin
+                m_axis_tlast_next = 1'b1;
+                state_next = STATE_IDLE;
+            end else begin
+                state_next = STATE_PAYLOAD;
+            end
+        end
+        default: begin
+            state_next = STATE_IDLE;
+        end
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+
+    m_axis_tdata_reg <= m_axis_tdata_next;
+    m_axis_tvalid_reg <= m_axis_tvalid_next;
+    m_axis_tlast_reg <= m_axis_tlast_next;
+
+    gmii_rxd_d0 <= gmii_rxd;
+    gmii_rx_dv_d0 <= gmii_rx_dv;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        m_axis_tvalid_reg <= 1'b0;
+        gmii_rx_dv_d0 <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+Two registers on the wire, `gmii_rxd_d0` and `gmii_rx_dv_d0`, are already in the clocked block. IDLE looks at them; PAYLOAD sends `gmii_rxd_d0` and looks at the wire itself, `gmii_rx_dv`.
+
+@@ hint
+Defaults first: `state_next = STATE_IDLE` and every `_next` output at zero. IDLE goes to PAYLOAD when `gmii_rx_dv_d0 && gmii_rxd_d0 == ETH_SFD`. PAYLOAD sets `m_axis_tdata_next = gmii_rxd_d0` and `m_axis_tvalid_next = 1'b1`, and when `!gmii_rx_dv` also `m_axis_tlast_next` and IDLE.
+
+For the testbench: put the frame's bytes in the scoreboard before sending it, and let the monitor compare each byte as it arrives. Fill the idle cycles with `D5` at least once.
+
+@@ hint
+```verilog
+STATE_PAYLOAD: begin
+    m_axis_tdata_next = gmii_rxd_d0;
+    m_axis_tvalid_next = 1'b1;
+    if (!gmii_rx_dv) begin
+        m_axis_tlast_next = 1'b1;
+        state_next = STATE_IDLE;
+    end else begin
+        state_next = STATE_PAYLOAD;
+    end
+end
+```

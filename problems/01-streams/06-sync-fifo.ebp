@@ -1,0 +1,766 @@
+@@ meta
+title: A FIFO: pointers one bit wider
+top: fifo_sync
+clock: clk
+uses: 07-memories
+source: lib/axis/rtl/axis_fifo.v keeps wr_ptr_reg and rd_ptr_reg one bit wider than its address and compares them exactly this way: full when the top bits differ and the rest agree, empty when they are equal.
+
+@@ lesson
+## A queue in hardware
+
+Two blocks rarely run at the same pace. The MAC receives a whole frame in a burst of bytes while the logic behind it is busy with the last one; your transmitter has bytes to send while the PHY is still finishing a frame. Between them you put a **FIFO**: a memory used as a queue. Words go in at one end and come out at the other in the same order, first in, first out.
+
+You already have the memory, `ram_sdp`. A FIFO is that memory plus two counters: a **write pointer** that says where the next word goes, and a **read pointer** that says where the oldest word is.
+
+## Two pointers chasing each other
+
+Each write puts a word at the write pointer and moves it on; each read takes the word at the read pointer and moves it on. Both wrap around at the end of the memory, so they chase each other round in a circle. The number of words stored is how far the write pointer is ahead.
+
+And there is the trouble. Take a memory of four words, with 2-bit pointers:
+
+| Event | wr_ptr | rd_ptr | Words stored |
+|---|---|---|---|
+| start | 00 | 00 | 0 |
+| write four words | 00 | 00 | 4 |
+
+After four writes the write pointer has gone all the way round and is equal to the read pointer again. Equal pointers mean "empty" at the start and "full" now. Looking at the pointers alone, you cannot tell which.
+
+## One bit wider
+
+The cure is to give each pointer one extra bit at the top, which counts the laps. With 3-bit pointers on the same four-word memory:
+
+| Event | wr_ptr | rd_ptr | Words stored |
+|---|---|---|---|
+| start | 000 | 000 | 0 |
+| write four words | 100 | 000 | 4 |
+| read two words | 100 | 010 | 2 |
+
+The memory is still addressed by the low two bits. The top bit only says which lap a pointer is on. Now the two cases look different:
+
+```verilog
+// the pointers are ADDR_WIDTH+1 bits wide
+assign empty = (wr_ptr_reg == rd_ptr_reg);
+assign full  = (wr_ptr_reg[ADDR_WIDTH] != rd_ptr_reg[ADDR_WIDTH]) &&
+               (wr_ptr_reg[ADDR_WIDTH-1:0] == rd_ptr_reg[ADDR_WIDTH-1:0]);
+```
+
+Empty: the pointers are identical, same place, same lap. Full: same place, but the write pointer is a lap ahead. Every one of the memory's words can be used.
+
+## Guard both ends
+
+A write when the FIFO is full would land on the oldest word, which nobody has read yet. A read when it is empty would move the read pointer past the write pointer into words that were never written. Both must simply be ignored:
+
+```verilog
+wire write = wr_en && !full;     // the only writes that happen
+wire read  = rd_en && !empty;    // the only reads that happen
+```
+
+The memory gets `write` and `read`, never the raw `wr_en` and `rd_en`. The pointers move on the same signals:
+
+```verilog
+always @(posedge clk) begin
+    if (write) wr_ptr_reg <= wr_ptr_reg + 1;
+    if (read)  rd_ptr_reg <= rd_ptr_reg + 1;
+    // reset at the end: both pointers back to 0
+end
+```
+
+Because the read goes through `ram_sdp`'s register, a word appears on `rd_data` in the cycle *after* the edge that read it. Here two words go in and come out again:
+
+```wave
+clk      pppppppp
+wr_en    0110....
+wr_data  x==x.... A B
+empty    11000111
+rd_en    00011000
+rd_data  x...==.. A B
+```
+
+`empty` falls in the cycle after the first write, because the pointers are registers. The first read happens on the edge that ends cycle 3, and `A` appears in cycle 4.
+
+## Where it stops working
+
+The extra bit makes it tempting to call the FIFO full whenever the top bits differ:
+
+```verilog
+assign full = (wr_ptr_reg[ADDR_WIDTH] != rd_ptr_reg[ADDR_WIDTH]);   // too quick
+```
+
+That is right only for exactly `2**ADDR_WIDTH` words. As soon as the write pointer has started a new lap while the read pointer has not, say twelve words written and eight read in a sixteen-word FIFO, the top bits differ with only four words stored, and the FIFO refuses writes it has room for. A test that never laps the pointers never sees it.
+
+> **Key insight:** the extra bit is a lap counter. Empty means same place, same lap; full means same place, one lap apart.
+
+## Why not keep a count instead?
+
+You could count the words directly, up on a write and down on a read. That works, but it is a third register to keep in step, and it does not help in the next problem but three, where the two pointers live on different clocks and only the pointers themselves can be passed across. The pointer comparison is the version that survives that.
+
+## Testing a FIFO
+
+Model the FIFO in the testbench the plain way, with a count and a list, and check `full`, `empty` and every word read against it:
+
+```verilog
+// a write lands only if there is room; the list grows at the far end
+if (wr_en && count < 16) begin
+    q[head + count] = wr_data;
+    count = count + 1;
+end
+```
+
+No pointers, no extra bit: just integers, which is what makes it a fair judge of the pointer logic. Then aim at the corners: fill it to the brim and check that `full` rises after the last word and not before; try a write while full and a read while empty; and run long enough for the pointers to lap, with the write pointer a lap ahead while the FIFO is only partly full.
+
+**The plan for your testbench.** From the shell: the clock, `rst`, `wr_en`, `wr_data` and `rd_en`, the FIFO, and the model above with a check of `full`, `empty` and the word read after every falling edge. Then: three words in and three out; fill to the brim, checking `full` after the fifteenth and the sixteenth word; a write while full; read half and write four, so that the write pointer laps; and empty it, checking every word on the way out.
+
+## Summary
+
+- A FIFO is a memory with a write pointer and a read pointer.
+- With pointers as wide as the address, full and empty look the same.
+- One extra bit counts laps: empty is equal pointers, full is equal addresses a lap apart.
+- Writes when full and reads when empty are ignored.
+- Test the brim, the attempts past it, and pointers that have lapped.
+
+:::quiz
+A FIFO of 8 words has 4-bit pointers. `wr_ptr` is `1011` and `rd_ptr` is `0110`. How many words are stored?
+:::answer
+5. The write pointer is at 11 and the read pointer at 6, counting the extra bit as part of the number: 11 - 6 = 5.
+:::
+
+@@ task
+Build `fifo_sync`, a FIFO on one clock, with the memory from the memories problem. `ram_sdp` is compiled with your design.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `DATA_WIDTH` | 8 | bits per word, 1 or more |
+| `ADDR_WIDTH` | 4 | the FIFO holds `2**ADDR_WIDTH` words; 1 or more |
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk`, `rst` | input | 1 | clock, synchronous reset |
+| `wr_en`, `wr_data` | input | 1, `DATA_WIDTH` | write a word on this edge |
+| `full` | output | 1 | no room for another word |
+| `rd_en` | input | 1 | read a word on this edge |
+| `rd_data` | output | `DATA_WIDTH` | the word read |
+| `empty` | output | 1 | nothing to read |
+
+1. Keep `wr_ptr_reg` and `rd_ptr_reg`, each `ADDR_WIDTH + 1` bits, in registers. `empty` and `full` come from them: empty when they are equal, full when their top bits differ and the rest are equal.
+2. On a rising edge with `wr_en` high and `full` low, `wr_data` is stored and the write pointer moves on. With `full` high the write is ignored.
+3. On a rising edge with `rd_en` high and `empty` low, the oldest word is read and the read pointer moves on. With `empty` high the read is ignored.
+4. The word read appears on `rd_data` after that edge, through `ram_sdp`'s read register, and stays until the next read.
+5. A write and a read on the same edge both happen, each under its own rule.
+6. `rst` empties the FIFO.
+
+Why this module: the stream FIFO in the next problem is this FIFO with stream ports, and the frame FIFOs in the MAC are built from it.
+
+## The testbench
+
+Module `tb`. Model the FIFO with a count and a list. Fill it completely, write while it is full, and lap the pointers. The planted bugs are:
+
+- a FIFO whose read pointer never moves, so every read returns the oldest word
+- a FIFO that reports full one word early
+- a FIFO that reports full whenever the pointers' top bits differ
+- a FIFO that lets a write through while full, overwriting the oldest word
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module fifo_sync #(
+    parameter DATA_WIDTH = 8,
+    parameter ADDR_WIDTH = 4
+) (
+    input  wire                  clk,
+    input  wire                  rst,
+    input  wire                  wr_en,
+    input  wire [DATA_WIDTH-1:0] wr_data,
+    output wire                  full,
+    input  wire                  rd_en,
+    output wire [DATA_WIDTH-1:0] rd_data,
+    output wire                  empty
+);
+
+// Your code here: wr_ptr_reg and rd_ptr_reg, one bit wider than the address; full and empty;
+// the guarded write and read; a ram_sdp instance; and a clocked block for the pointers.
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module fifo_sync #(
+    parameter DATA_WIDTH = 8,
+    parameter ADDR_WIDTH = 4
+) (
+    input  wire                  clk,
+    input  wire                  rst,
+    input  wire                  wr_en,
+    input  wire [DATA_WIDTH-1:0] wr_data,
+    output wire                  full,
+    input  wire                  rd_en,
+    output wire [DATA_WIDTH-1:0] rd_data,
+    output wire                  empty
+);
+
+// one bit wider than the address: the top bit counts laps
+reg [ADDR_WIDTH:0] wr_ptr_reg = 0;
+reg [ADDR_WIDTH:0] rd_ptr_reg = 0;
+
+assign empty = (wr_ptr_reg == rd_ptr_reg);
+assign full  = (wr_ptr_reg[ADDR_WIDTH] != rd_ptr_reg[ADDR_WIDTH]) &&
+               (wr_ptr_reg[ADDR_WIDTH-1:0] == rd_ptr_reg[ADDR_WIDTH-1:0]);
+
+// the only writes and reads that happen
+wire write = wr_en && !full;
+wire read  = rd_en && !empty;
+
+ram_sdp #(
+    .DATA_WIDTH(DATA_WIDTH),
+    .ADDR_WIDTH(ADDR_WIDTH)
+)
+ram_inst (
+    .clk(clk),
+    .wr_en(write),
+    .wr_addr(wr_ptr_reg[ADDR_WIDTH-1:0]),
+    .wr_data(wr_data),
+    .rd_en(read),
+    .rd_addr(rd_ptr_reg[ADDR_WIDTH-1:0]),
+    .rd_data(rd_data)
+);
+
+always @(posedge clk) begin
+    if (write) begin
+        wr_ptr_reg <= wr_ptr_reg + 1;
+    end
+    if (read) begin
+        rd_ptr_reg <= rd_ptr_reg + 1;
+    end
+
+    if (rst) begin
+        wr_ptr_reg <= 0;
+        rd_ptr_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk     = 1'b0;
+reg         rst     = 1'b0;
+reg         wr_en   = 1'b0;
+reg  [11:0] wr_data = 12'd0;
+wire        full;
+reg         rd_en   = 1'b0;
+wire [11:0] rd_data;
+wire        empty;
+
+integer errors = 0;
+integer i;
+
+fifo_sync #(.DATA_WIDTH(12), .ADDR_WIDTH(4)) dut (
+    .clk(clk), .rst(rst),
+    .wr_en(wr_en), .wr_data(wr_data), .full(full),
+    .rd_en(rd_en), .rd_data(rd_data), .empty(empty)
+);
+
+always #4 clk = ~clk;
+
+// model: the words in order, as a list with a count
+reg [11:0] q [0:255];
+integer head = 0, count = 0;
+
+task push;
+    input [11:0] value;
+    begin
+        wr_en = 1'b1; wr_data = value;
+        if (count < 16) begin q[head + count] = value; count = count + 1; end
+        @(negedge clk);
+        wr_en = 1'b0;
+    end
+endtask
+
+task pop;
+    begin
+        rd_en = 1'b1;
+        @(negedge clk);
+        rd_en = 1'b0;
+        if (rd_data !== q[head]) begin
+            $display("t=%0d ns: read %h, expected %h", $time, rd_data, q[head]);
+            errors = errors + 1;
+        end
+        head = head + 1; count = count - 1;
+    end
+endtask
+
+task check_flags;
+    begin
+        if (full !== (count == 16) || empty !== (count == 0)) begin
+            $display("t=%0d ns: %0d words stored: full = %b, empty = %b", $time, count, full, empty);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    @(negedge clk);
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+
+    // three in, three out: the read pointer must move
+    push(12'h101); push(12'h102); push(12'h103);
+    pop; pop; pop;
+    check_flags;
+
+    // fill to the brim: full only after the sixteenth word, not after the fifteenth
+    for (i = 0; i < 16; i = i + 1) begin
+        check_flags;
+        push(12'h200 + i);
+    end
+    check_flags;
+    // a write while full must be ignored: 2ff may never come out
+    push(12'h2FF);
+    check_flags;
+
+    // read half, write four: the write pointer is a lap ahead with only twelve words stored,
+    // and the FIFO must still accept writes
+    for (i = 0; i < 8; i = i + 1) pop;
+    for (i = 0; i < 4; i = i + 1) begin
+        push(12'h300 + i);
+        check_flags;
+    end
+
+    // empty it and check every word on the way
+    while (count > 0) pop;
+    check_flags;
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+Two pointers, two comparisons, two guards, one memory. The pointers are one bit wider than the address, so `empty` is plain equality and `full` is "same address, different lap". The memory sees only the guarded `write` and `read`, and the pointers move on exactly the same signals, so the memory and the pointers can never disagree. The memory's read register gives the one-cycle read latency for free.
+
+The model testbench keeps a list and a count, and checks `full` and `empty` against the count:
+
+- **Three words in, three out** catch the FIFO whose read pointer never moves.
+- **Filling to sixteen and checking the flags before each write** catches the FIFO that reports full one word early.
+- **A write while full, `2FF`,** must never come out. The FIFO that lets it through overwrites the oldest word, and the reads show it.
+- **Reading eight and writing four** leaves twelve words with the write pointer a lap ahead. The FIFO that looks only at the top bits reports full there.
+
+> **In the real code:** `lib/axis/rtl/axis_fifo.v` computes `full` and `empty` this way, from `wr_ptr_reg` and `rd_ptr_reg`, and also keeps registered copies of the pointers so that the comparisons themselves come from flip-flops.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk     = 1'b0;
+reg         rst     = 1'b0;
+reg         wr_en   = 1'b0;
+reg  [11:0] wr_data = 12'd0;
+reg         rd_en   = 1'b0;
+
+// the smallest FIFO (two words of 8 bits) and a 16-word FIFO of 12 bits, driven together
+wire        full_a, empty_a, full_b, empty_b;
+wire [7:0]  rd_a;
+wire [11:0] rd_b;
+
+fifo_sync #(.DATA_WIDTH(8), .ADDR_WIDTH(1)) dut_a (
+    .clk(clk), .rst(rst),
+    .wr_en(wr_en), .wr_data(wr_data[7:0]), .full(full_a),
+    .rd_en(rd_en), .rd_data(rd_a), .empty(empty_a));
+fifo_sync #(.DATA_WIDTH(12), .ADDR_WIDTH(4)) dut_b (
+    .clk(clk), .rst(rst),
+    .wr_en(wr_en), .wr_data(wr_data), .full(full_b),
+    .rd_en(rd_en), .rd_data(rd_b), .empty(empty_b));
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer checks = 0;
+integer i, k;
+integer seed = 106;
+integer wbias = 2, rbias = 2;   // wr_en high wbias times in 4, rd_en rbias times in 4
+
+// model: each FIFO as a list with a count, worked out with plain integer arithmetic.
+// A write lands if there was room before the edge; a read takes the oldest word if there was one.
+reg [11:0] qa [0:65535];
+reg [11:0] qb [0:65535];
+integer ha = 0, ca = 0, hb = 0, cb = 0;
+reg [11:0] exp_a = 12'hxxx, exp_b = 12'hxxx;
+
+always @(posedge clk) begin
+    if (rst) begin
+        ha = 0; ca = 0; hb = 0; cb = 0;
+    end else begin
+        // reads first, then writes: both decisions use the count from before the edge
+        if (rd_en && ca > 0) begin exp_a = qa[ha]; end
+        if (rd_en && cb > 0) begin exp_b = qb[hb]; end
+        if (wr_en && ca < 2)  begin qa[ha + ca] = wr_data[7:0]; end
+        if (wr_en && cb < 16) begin qb[hb + cb] = wr_data; end
+        // now move the counts: a read and a write on the same edge cancel
+        if (rd_en && ca > 0 && !(wr_en && ca < 2))  begin ha = ha + 1; ca = ca - 1; end
+        else if (rd_en && ca > 0)                   begin ha = ha + 1; end
+        else if (wr_en && ca < 2)                   begin ca = ca + 1; end
+        if (rd_en && cb > 0 && !(wr_en && cb < 16)) begin hb = hb + 1; cb = cb - 1; end
+        else if (rd_en && cb > 0)                   begin hb = hb + 1; end
+        else if (wr_en && cb < 16)                  begin cb = cb + 1; end
+    end
+end
+
+always @(negedge clk) begin
+    checks = checks + 1;
+    if (full_a !== (ca == 2) || empty_a !== (ca == 0) || full_b !== (cb == 16) || empty_b !== (cb == 0) ||
+        rd_a !== exp_a[7:0] || rd_b !== exp_b) begin
+        if (errors < 6)
+            $display("t=%0d ns: stored %0d/%0d: full %b/%b empty %b/%b rd %h/%h, expected full %b/%b empty %b/%b rd %h/%h",
+                     $time, ca, cb, full_a, full_b, empty_a, empty_b, rd_a, rd_b,
+                     ca == 2, cb == 16, ca == 0, cb == 0, exp_a[7:0], exp_b);
+        errors = errors + 1;
+    end
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    rst = 1'b1;
+    repeat (2) @(negedge clk);
+    rst = 1'b0;
+
+    // directed: read while empty, then fill past the brim with distinct words
+    rd_en = 1'b1;
+    repeat (2) @(negedge clk);
+    rd_en = 1'b0;
+    for (i = 0; i < 20; i = i + 1) begin
+        wr_en = 1'b1; wr_data = 12'h400 + i;
+        @(negedge clk);
+    end
+    wr_en = 1'b0;
+
+    // directed: half out, a few in (the write pointer a lap ahead), then out completely
+    rd_en = 1'b1;
+    repeat (8) @(negedge clk);
+    rd_en = 1'b0;
+    for (i = 0; i < 5; i = i + 1) begin
+        wr_en = 1'b1; wr_data = 12'h500 + i;
+        @(negedge clk);
+    end
+    wr_en = 1'b0;
+    rd_en = 1'b1;
+    repeat (20) @(negedge clk);
+    rd_en = 1'b0;
+
+    // directed: write and read together while full and while empty
+    wr_en = 1'b1; rd_en = 1'b1; wr_data = 12'h600;
+    repeat (3) @(negedge clk);
+    rd_en = 1'b0;
+    for (i = 0; i < 18; i = i + 1) begin wr_data = 12'h610 + i; @(negedge clk); end
+    rd_en = 1'b1;
+    for (i = 0; i < 6; i = i + 1) begin wr_data = 12'h630 + i; @(negedge clk); end
+    wr_en = 1'b0;
+    repeat (20) @(negedge clk);
+    rd_en = 1'b0;
+
+    // random: phases that fill, drain and hover, so the pointers lap many times
+    for (k = 0; k < 12; k = k + 1) begin
+        wbias = (k % 3) + 1;
+        rbias = 3 - (k % 3);
+        for (i = 0; i < 400; i = i + 1) begin
+            wr_en = ($unsigned($random(seed)) % 4) < wbias;
+            rd_en = ($unsigned($random(seed)) % 4) < rbias;
+            wr_data = $random(seed);
+            @(negedge clk);
+        end
+    end
+
+    // a reset with words inside empties the FIFO
+    wr_en = 1'b1; rd_en = 1'b0;
+    repeat (5) @(negedge clk);
+    wr_en = 1'b0;
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+    repeat (2) @(negedge clk);
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches in %0d checks", errors, checks);
+    $finish;
+end
+
+endmodule
+
+@@ mutant The read pointer never moves, so every read returns the oldest word
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module fifo_sync #(
+    parameter DATA_WIDTH = 8,
+    parameter ADDR_WIDTH = 4
+) (
+    input  wire                  clk,
+    input  wire                  rst,
+    input  wire                  wr_en,
+    input  wire [DATA_WIDTH-1:0] wr_data,
+    output wire                  full,
+    input  wire                  rd_en,
+    output wire [DATA_WIDTH-1:0] rd_data,
+    output wire                  empty
+);
+
+reg [ADDR_WIDTH:0] wr_ptr_reg = 0;
+reg [ADDR_WIDTH:0] rd_ptr_reg = 0;
+
+assign empty = (wr_ptr_reg == rd_ptr_reg);
+assign full  = (wr_ptr_reg[ADDR_WIDTH] != rd_ptr_reg[ADDR_WIDTH]) &&
+               (wr_ptr_reg[ADDR_WIDTH-1:0] == rd_ptr_reg[ADDR_WIDTH-1:0]);
+
+wire write = wr_en && !full;
+wire read  = rd_en && !empty;
+
+ram_sdp #(
+    .DATA_WIDTH(DATA_WIDTH),
+    .ADDR_WIDTH(ADDR_WIDTH)
+)
+ram_inst (
+    .clk(clk),
+    .wr_en(write),
+    .wr_addr(wr_ptr_reg[ADDR_WIDTH-1:0]),
+    .wr_data(wr_data),
+    .rd_en(read),
+    .rd_addr(rd_ptr_reg[ADDR_WIDTH-1:0]),
+    .rd_data(rd_data)
+);
+
+always @(posedge clk) begin
+    if (write) begin
+        wr_ptr_reg <= wr_ptr_reg + 1;
+    end
+
+    if (rst) begin
+        wr_ptr_reg <= 0;
+        rd_ptr_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Reports full one word early: the FIFO holds only 2**ADDR_WIDTH - 1 words
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module fifo_sync #(
+    parameter DATA_WIDTH = 8,
+    parameter ADDR_WIDTH = 4
+) (
+    input  wire                  clk,
+    input  wire                  rst,
+    input  wire                  wr_en,
+    input  wire [DATA_WIDTH-1:0] wr_data,
+    output wire                  full,
+    input  wire                  rd_en,
+    output wire [DATA_WIDTH-1:0] rd_data,
+    output wire                  empty
+);
+
+reg [ADDR_WIDTH:0] wr_ptr_reg = 0;
+reg [ADDR_WIDTH:0] rd_ptr_reg = 0;
+
+wire [ADDR_WIDTH:0] next_wr_ptr = wr_ptr_reg + 1;
+
+assign empty = (wr_ptr_reg == rd_ptr_reg);
+assign full  = (next_wr_ptr[ADDR_WIDTH-1:0] == rd_ptr_reg[ADDR_WIDTH-1:0]);
+
+wire write = wr_en && !full;
+wire read  = rd_en && !empty;
+
+ram_sdp #(
+    .DATA_WIDTH(DATA_WIDTH),
+    .ADDR_WIDTH(ADDR_WIDTH)
+)
+ram_inst (
+    .clk(clk),
+    .wr_en(write),
+    .wr_addr(wr_ptr_reg[ADDR_WIDTH-1:0]),
+    .wr_data(wr_data),
+    .rd_en(read),
+    .rd_addr(rd_ptr_reg[ADDR_WIDTH-1:0]),
+    .rd_data(rd_data)
+);
+
+always @(posedge clk) begin
+    if (write) begin
+        wr_ptr_reg <= wr_ptr_reg + 1;
+    end
+    if (read) begin
+        rd_ptr_reg <= rd_ptr_reg + 1;
+    end
+
+    if (rst) begin
+        wr_ptr_reg <= 0;
+        rd_ptr_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Reports full whenever the pointers' top bits differ, even with room left
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module fifo_sync #(
+    parameter DATA_WIDTH = 8,
+    parameter ADDR_WIDTH = 4
+) (
+    input  wire                  clk,
+    input  wire                  rst,
+    input  wire                  wr_en,
+    input  wire [DATA_WIDTH-1:0] wr_data,
+    output wire                  full,
+    input  wire                  rd_en,
+    output wire [DATA_WIDTH-1:0] rd_data,
+    output wire                  empty
+);
+
+reg [ADDR_WIDTH:0] wr_ptr_reg = 0;
+reg [ADDR_WIDTH:0] rd_ptr_reg = 0;
+
+assign empty = (wr_ptr_reg == rd_ptr_reg);
+assign full  = (wr_ptr_reg[ADDR_WIDTH] != rd_ptr_reg[ADDR_WIDTH]);
+
+wire write = wr_en && !full;
+wire read  = rd_en && !empty;
+
+ram_sdp #(
+    .DATA_WIDTH(DATA_WIDTH),
+    .ADDR_WIDTH(ADDR_WIDTH)
+)
+ram_inst (
+    .clk(clk),
+    .wr_en(write),
+    .wr_addr(wr_ptr_reg[ADDR_WIDTH-1:0]),
+    .wr_data(wr_data),
+    .rd_en(read),
+    .rd_addr(rd_ptr_reg[ADDR_WIDTH-1:0]),
+    .rd_data(rd_data)
+);
+
+always @(posedge clk) begin
+    if (write) begin
+        wr_ptr_reg <= wr_ptr_reg + 1;
+    end
+    if (read) begin
+        rd_ptr_reg <= rd_ptr_reg + 1;
+    end
+
+    if (rst) begin
+        wr_ptr_reg <= 0;
+        rd_ptr_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant A write while full is not ignored: it overwrites the oldest word
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module fifo_sync #(
+    parameter DATA_WIDTH = 8,
+    parameter ADDR_WIDTH = 4
+) (
+    input  wire                  clk,
+    input  wire                  rst,
+    input  wire                  wr_en,
+    input  wire [DATA_WIDTH-1:0] wr_data,
+    output wire                  full,
+    input  wire                  rd_en,
+    output wire [DATA_WIDTH-1:0] rd_data,
+    output wire                  empty
+);
+
+reg [ADDR_WIDTH:0] wr_ptr_reg = 0;
+reg [ADDR_WIDTH:0] rd_ptr_reg = 0;
+
+assign empty = (wr_ptr_reg == rd_ptr_reg);
+assign full  = (wr_ptr_reg[ADDR_WIDTH] != rd_ptr_reg[ADDR_WIDTH]) &&
+               (wr_ptr_reg[ADDR_WIDTH-1:0] == rd_ptr_reg[ADDR_WIDTH-1:0]);
+
+wire write = wr_en;
+wire read  = rd_en && !empty;
+
+ram_sdp #(
+    .DATA_WIDTH(DATA_WIDTH),
+    .ADDR_WIDTH(ADDR_WIDTH)
+)
+ram_inst (
+    .clk(clk),
+    .wr_en(write),
+    .wr_addr(wr_ptr_reg[ADDR_WIDTH-1:0]),
+    .wr_data(wr_data),
+    .rd_en(read),
+    .rd_addr(rd_ptr_reg[ADDR_WIDTH-1:0]),
+    .rd_data(rd_data)
+);
+
+always @(posedge clk) begin
+    if (write && !full) begin
+        wr_ptr_reg <= wr_ptr_reg + 1;
+    end
+    if (read) begin
+        rd_ptr_reg <= rd_ptr_reg + 1;
+    end
+
+    if (rst) begin
+        wr_ptr_reg <= 0;
+        rd_ptr_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+Pointers one bit wider than the address, `full` and `empty` from comparing them, and a memory that only sees guarded writes and reads.
+
+@@ hint
+`empty` is `wr_ptr_reg == rd_ptr_reg`; `full` is top bits different and low bits equal. Define `write = wr_en && !full` and `read = rd_en && !empty`, give those to `ram_sdp` with the low bits of the pointers as addresses, and move each pointer on its own signal. For the testbench: keep a list and a count; fill to sixteen words checking the flags before each write; write once more while full with a value that must never come out; then read eight and write four, so the write pointer is a lap ahead.
+
+@@ hint
+```verilog
+wire write = wr_en && !full;
+wire read  = rd_en && !empty;
+ram_sdp #(.DATA_WIDTH(DATA_WIDTH), .ADDR_WIDTH(ADDR_WIDTH)) ram_inst (
+    .clk(clk), .wr_en(write), .wr_addr(wr_ptr_reg[ADDR_WIDTH-1:0]), .wr_data(wr_data),
+    .rd_en(read), .rd_addr(rd_ptr_reg[ADDR_WIDTH-1:0]), .rd_data(rd_data));
+```

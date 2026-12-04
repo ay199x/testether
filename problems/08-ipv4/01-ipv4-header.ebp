@@ -1,0 +1,1291 @@
+@@ meta
+title: The 20 bytes of an IPv4 header
+top: ip_hdr_parse
+clock: clk
+source: the header fields of rtl/ip_eth_rx.v (its store_ip_* flags and the registers they load), without the Ethernet header, the handshakes, the sum and the checks, which the next problems add.
+
+@@ lesson
+## The packet behind the ARP exchange
+
+The PC has asked who has 192.168.1.128 and the board has answered. Now the PC knows the board's MAC address and can send the running packet: a UDP datagram carrying `hey`, inside an IPv4 packet, inside an Ethernet frame of type `0800`. This stage builds verilog-ethernet's IPv4 layer, the modules between `eth_axis_rx` and UDP, and it starts the way the ARP stage did: with the header, read into fields.
+
+## The 20 bytes
+
+Here is the start of the running packet's payload, as it leaves `eth_axis_rx`:
+
+```
+45 00 00 1F 00 00 40 00 40 11 B6 99
+C0 A8 01 64 C0 A8 01 80
+```
+
+Byte by byte:
+
+| Bytes | Field | Running packet |
+|---|---|---|
+| 0 | version (4 bits), header length IHL (4 bits) | `45`: IPv4, 5 words of 32 bits = 20 bytes |
+| 1 | DSCP (6 bits), ECN (2 bits) | `00`: no priority, no congestion mark |
+| 2-3 | total length, header included | `001F` = 31 |
+| 4-5 | identification | `0000` |
+| 6-7 | flags (3 bits), fragment offset (13 bits) | `4000`: flags `010`, offset 0 |
+| 8 | time to live | `40` = 64 |
+| 9 | protocol | `11` = 17, UDP |
+| 10-11 | header checksum | `B699` |
+| 12-15 | source address | 192.168.1.100 |
+| 16-19 | destination address | 192.168.1.128 |
+
+The total length, 31, is the 20 bytes of this header, the 8 bytes of the UDP header and the 3 bytes of `hey`. The flags say *don't fragment*: no router may cut this packet into pieces, so the identification and the offset, which are there to put pieces back together, stay unused. The time to live is decremented by every router on the way; the protocol says who gets the payload, 17 for UDP, 6 for TCP, 1 for ICMP. The checksum covers the header and is the subject of the next problem.
+
+An IHL above 5 means options follow the 20 bytes. They are rare, and verilog-ethernet refuses such packets; so does this course.
+
+## Fields that share a byte
+
+Three fields are smaller than a byte. A concatenation can stand on the left of an assignment, and then the byte is split from the top: the first name gets the high bits.
+
+```verilog
+5'd0: {m_ip_version_next, m_ip_ihl_next} = s_axis_tdata;    // 4 + 4 bits
+5'd1: {m_ip_dscp_next, m_ip_ecn_next} = s_axis_tdata;       // 6 + 2 bits
+5'd6: {m_ip_flags_next, m_ip_fragment_offset_next[12:8]} = s_axis_tdata;
+5'd7: m_ip_fragment_offset_next[7:0] = s_axis_tdata;
+```
+
+Byte 6 holds the three flags and the top five bits of the 13-bit offset; byte 7 the low eight. `40` therefore gives flags `010` and an offset of 0. The widths on the left must add up to 8, or the extra bits on the right are lost from the top without a warning.
+
+Everything else is the method of the ARP warm-up: a counter `ptr_reg`, here 5 bits for 20 bytes, and a `case` with one entry per byte, most significant byte first.
+
+## A header, then a payload
+
+The ARP packet was all header, so the end of the frame decided whether it was complete. An IPv4 header is followed by its payload, which can be long. Waiting for `tlast` would hold the next layer back for the whole payload, so the header is complete the moment its last byte is read:
+
+```verilog
+5'd19: begin
+    m_ip_dest_ip_next[7:0] = s_axis_tdata;
+    m_valid_next = 1'b1;
+end
+```
+
+`m_valid` rises in the next cycle, together with the last byte in its register, and lasts one cycle. The counter then stops at 20 and the payload goes nowhere, exactly like the ARP padding:
+
+```verilog
+if (ptr_reg != 5'd20) ptr_next = ptr_reg + 5'd1;
+...
+if (s_axis_tlast) ptr_next = 5'd0;
+```
+
+The `tlast` line comes after the `case`, so it wins when the frame ends. A frame that ends after 19 bytes or fewer never reaches entry 19 and gives no `m_valid`.
+
+> **In the real code:** `rtl/ip_eth_rx.v` reads the same bytes with one store flag per byte (`store_ip_version_ihl`, `store_ip_flags_fragment_offset_1`, ...) that load the output registers directly. [[03-ip-eth-rx-fields]] of this stage writes it that way, with the Ethernet header in front and the payload passed on.
+
+## Testing it
+
+Keep the header as one 160-bit number and unpack it as in the ARP stage. The UDP part of the running packet follows, then 15 zero bytes of padding that bring the frame to 60 bytes on the cable, 46 after `eth_axis_rx`:
+
+```verilog
+header = 160'h4500_001F_0000_4000_4011_B699_C0A80164_C0A80180;
+udp = 88'h04D2_04D2_000B_9099_686579;
+for (k = 0; k < 20; k = k + 1) frame[k] = header[159 - 8 * k -: 8];
+for (k = 0; k < 11; k = k + 1) frame[20 + k] = udp[87 - 8 * k -: 8];
+```
+
+`m_valid` makes a promise: the fields are complete *now*. A check after the frame cannot see whether it was kept, so note a field at the pulse, in the block that counts the pulses:
+
+```verilog
+always @(posedge clk) begin
+    if (m_valid) begin
+        packets = packets + 1;
+        dest_at_valid = m_ip_dest_ip;
+    end
+end
+```
+
+**The plan for your testbench.** First the running packet, 46 bytes: one header; the destination noted at the pulse is 192.168.1.128; and after the frame every field is as in the table, so the 26 bytes behind the header changed nothing. Then the reply, with the two addresses swapped: a second header, with the swapped addresses, which shows that the counter started over. Last, a frame of 19 bytes: no header.
+
+## Summary
+
+- The IPv4 header has 20 bytes; IHL 5 means no options, and verilog-ethernet accepts nothing else.
+- Version and IHL, DSCP and ECN, and the flags with the fragment offset share bytes; a concatenation on the left splits a byte from the top.
+- The header is complete with its 20th byte, so `m_valid` pulses then, not at the end of the frame.
+- The counter stops at 20 and starts over at `tlast`, so the payload and the padding change nothing.
+
+:::quiz
+The running packet's total length is 31, but `eth_axis_rx` delivers 46 bytes. Where do the other 15 come from, and which layer must remove them?
+:::answer
+They are the padding that brings the frame to the 60-byte minimum. Only the IPv4 layer knows the real length, from the header's total length field, so `ip_eth_rx` must cut the payload after 31 - 20 = 11 bytes.
+:::
+
+@@ task
+Finish `ip_hdr_parse`. The starter has the ports, the registers, the defaults of the combinational block and the clocked block. Write what happens to each byte.
+
+## The design
+
+Module `ip_hdr_parse`:
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk`, `rst` | input | 1, 1 | clock and synchronous reset |
+| `s_axis_tdata`, `s_axis_tvalid`, `s_axis_tlast` | input | 8, 1, 1 | the payload of an IPv4 frame (always taken) |
+| `m_valid` | output | 1 | one-cycle pulse: the fields hold a whole header |
+| `m_ip_version`, `m_ip_ihl` | output | 4, 4 | byte 0 |
+| `m_ip_dscp`, `m_ip_ecn` | output | 6, 2 | byte 1 |
+| `m_ip_length`, `m_ip_identification` | output | 16, 16 | bytes 2-3 and 4-5 |
+| `m_ip_flags`, `m_ip_fragment_offset` | output | 3, 13 | bytes 6-7 |
+| `m_ip_ttl`, `m_ip_protocol` | output | 8, 8 | bytes 8 and 9 |
+| `m_ip_header_checksum` | output | 16 | bytes 10-11 |
+| `m_ip_source_ip`, `m_ip_dest_ip` | output | 32, 32 | bytes 12-15 and 16-19 |
+
+1. Each byte with `s_axis_tvalid` goes into its field according to `ptr_reg` (bytes 0 to 19, as in the lesson, most significant byte first).
+2. `ptr_reg` counts up to 20 and stays there; the bytes after the header are ignored.
+3. With byte 19, `m_valid_next = 1`.
+4. On `s_axis_tlast`: `ptr_next = 0`.
+
+Why this module: it is the header half of `ip_eth_rx`, [[03-ip-eth-rx-fields]], without the handshakes.
+
+## The testbench
+
+Module `tb`. Send the running packet, its reply and a frame cut short, and check the fields, the moment they are complete and the number of headers. The planted bugs are:
+
+- a parser that swaps the flags and the top of the fragment offset
+- a parser that pulses `m_valid` one byte early, before the destination is complete
+- a parser whose counter does not stop at 20, so that the payload overwrites the fields
+- a parser that does not start over at the end of a frame
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The 20 bytes of an IPv4 header without options, read off a payload stream into their fields.
+// m_valid pulses for one cycle when the 20th byte has been read; the bytes after it are the
+// packet's payload and are ignored here. The counter starts over at tlast.
+module ip_hdr_parse (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [3:0]  m_ip_version,
+    output wire [3:0]  m_ip_ihl,
+    output wire [5:0]  m_ip_dscp,
+    output wire [1:0]  m_ip_ecn,
+    output wire [15:0] m_ip_length,
+    output wire [15:0] m_ip_identification,
+    output wire [2:0]  m_ip_flags,
+    output wire [12:0] m_ip_fragment_offset,
+    output wire [7:0]  m_ip_ttl,
+    output wire [7:0]  m_ip_protocol,
+    output wire [15:0] m_ip_header_checksum,
+    output wire [31:0] m_ip_source_ip,
+    output wire [31:0] m_ip_dest_ip
+);
+
+reg [4:0]  ptr_reg = 5'd0, ptr_next;
+reg        m_valid_reg = 1'b0, m_valid_next;
+reg [3:0]  m_ip_version_reg = 4'd0, m_ip_version_next;
+reg [3:0]  m_ip_ihl_reg = 4'd0, m_ip_ihl_next;
+reg [5:0]  m_ip_dscp_reg = 6'd0, m_ip_dscp_next;
+reg [1:0]  m_ip_ecn_reg = 2'd0, m_ip_ecn_next;
+reg [15:0] m_ip_length_reg = 16'd0, m_ip_length_next;
+reg [15:0] m_ip_identification_reg = 16'd0, m_ip_identification_next;
+reg [2:0]  m_ip_flags_reg = 3'd0, m_ip_flags_next;
+reg [12:0] m_ip_fragment_offset_reg = 13'd0, m_ip_fragment_offset_next;
+reg [7:0]  m_ip_ttl_reg = 8'd0, m_ip_ttl_next;
+reg [7:0]  m_ip_protocol_reg = 8'd0, m_ip_protocol_next;
+reg [15:0] m_ip_header_checksum_reg = 16'd0, m_ip_header_checksum_next;
+reg [31:0] m_ip_source_ip_reg = 32'd0, m_ip_source_ip_next;
+reg [31:0] m_ip_dest_ip_reg = 32'd0, m_ip_dest_ip_next;
+
+assign m_valid = m_valid_reg;
+assign m_ip_version = m_ip_version_reg;
+assign m_ip_ihl = m_ip_ihl_reg;
+assign m_ip_dscp = m_ip_dscp_reg;
+assign m_ip_ecn = m_ip_ecn_reg;
+assign m_ip_length = m_ip_length_reg;
+assign m_ip_identification = m_ip_identification_reg;
+assign m_ip_flags = m_ip_flags_reg;
+assign m_ip_fragment_offset = m_ip_fragment_offset_reg;
+assign m_ip_ttl = m_ip_ttl_reg;
+assign m_ip_protocol = m_ip_protocol_reg;
+assign m_ip_header_checksum = m_ip_header_checksum_reg;
+assign m_ip_source_ip = m_ip_source_ip_reg;
+assign m_ip_dest_ip = m_ip_dest_ip_reg;
+
+always @* begin
+    ptr_next = ptr_reg;
+    m_valid_next = 1'b0;
+    m_ip_version_next = m_ip_version_reg;
+    m_ip_ihl_next = m_ip_ihl_reg;
+    m_ip_dscp_next = m_ip_dscp_reg;
+    m_ip_ecn_next = m_ip_ecn_reg;
+    m_ip_length_next = m_ip_length_reg;
+    m_ip_identification_next = m_ip_identification_reg;
+    m_ip_flags_next = m_ip_flags_reg;
+    m_ip_fragment_offset_next = m_ip_fragment_offset_reg;
+    m_ip_ttl_next = m_ip_ttl_reg;
+    m_ip_protocol_next = m_ip_protocol_reg;
+    m_ip_header_checksum_next = m_ip_header_checksum_reg;
+    m_ip_source_ip_next = m_ip_source_ip_reg;
+    m_ip_dest_ip_next = m_ip_dest_ip_reg;
+
+    // Your code here: for each byte (s_axis_tvalid), count it in ptr_reg up to 20 and put it
+    // into its field; pulse m_valid as the 20th byte is read; start over at tlast.
+end
+
+always @(posedge clk) begin
+    ptr_reg <= ptr_next;
+    m_valid_reg <= m_valid_next;
+    m_ip_version_reg <= m_ip_version_next;
+    m_ip_ihl_reg <= m_ip_ihl_next;
+    m_ip_dscp_reg <= m_ip_dscp_next;
+    m_ip_ecn_reg <= m_ip_ecn_next;
+    m_ip_length_reg <= m_ip_length_next;
+    m_ip_identification_reg <= m_ip_identification_next;
+    m_ip_flags_reg <= m_ip_flags_next;
+    m_ip_fragment_offset_reg <= m_ip_fragment_offset_next;
+    m_ip_ttl_reg <= m_ip_ttl_next;
+    m_ip_protocol_reg <= m_ip_protocol_next;
+    m_ip_header_checksum_reg <= m_ip_header_checksum_next;
+    m_ip_source_ip_reg <= m_ip_source_ip_next;
+    m_ip_dest_ip_reg <= m_ip_dest_ip_next;
+
+    if (rst) begin
+        ptr_reg <= 5'd0;
+        m_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The 20 bytes of an IPv4 header without options, read off a payload stream into their fields.
+// m_valid pulses for one cycle when the 20th byte has been read; the bytes after it are the
+// packet's payload and are ignored here. The counter starts over at tlast.
+module ip_hdr_parse (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [3:0]  m_ip_version,
+    output wire [3:0]  m_ip_ihl,
+    output wire [5:0]  m_ip_dscp,
+    output wire [1:0]  m_ip_ecn,
+    output wire [15:0] m_ip_length,
+    output wire [15:0] m_ip_identification,
+    output wire [2:0]  m_ip_flags,
+    output wire [12:0] m_ip_fragment_offset,
+    output wire [7:0]  m_ip_ttl,
+    output wire [7:0]  m_ip_protocol,
+    output wire [15:0] m_ip_header_checksum,
+    output wire [31:0] m_ip_source_ip,
+    output wire [31:0] m_ip_dest_ip
+);
+
+reg [4:0]  ptr_reg = 5'd0, ptr_next;
+reg        m_valid_reg = 1'b0, m_valid_next;
+reg [3:0]  m_ip_version_reg = 4'd0, m_ip_version_next;
+reg [3:0]  m_ip_ihl_reg = 4'd0, m_ip_ihl_next;
+reg [5:0]  m_ip_dscp_reg = 6'd0, m_ip_dscp_next;
+reg [1:0]  m_ip_ecn_reg = 2'd0, m_ip_ecn_next;
+reg [15:0] m_ip_length_reg = 16'd0, m_ip_length_next;
+reg [15:0] m_ip_identification_reg = 16'd0, m_ip_identification_next;
+reg [2:0]  m_ip_flags_reg = 3'd0, m_ip_flags_next;
+reg [12:0] m_ip_fragment_offset_reg = 13'd0, m_ip_fragment_offset_next;
+reg [7:0]  m_ip_ttl_reg = 8'd0, m_ip_ttl_next;
+reg [7:0]  m_ip_protocol_reg = 8'd0, m_ip_protocol_next;
+reg [15:0] m_ip_header_checksum_reg = 16'd0, m_ip_header_checksum_next;
+reg [31:0] m_ip_source_ip_reg = 32'd0, m_ip_source_ip_next;
+reg [31:0] m_ip_dest_ip_reg = 32'd0, m_ip_dest_ip_next;
+
+assign m_valid = m_valid_reg;
+assign m_ip_version = m_ip_version_reg;
+assign m_ip_ihl = m_ip_ihl_reg;
+assign m_ip_dscp = m_ip_dscp_reg;
+assign m_ip_ecn = m_ip_ecn_reg;
+assign m_ip_length = m_ip_length_reg;
+assign m_ip_identification = m_ip_identification_reg;
+assign m_ip_flags = m_ip_flags_reg;
+assign m_ip_fragment_offset = m_ip_fragment_offset_reg;
+assign m_ip_ttl = m_ip_ttl_reg;
+assign m_ip_protocol = m_ip_protocol_reg;
+assign m_ip_header_checksum = m_ip_header_checksum_reg;
+assign m_ip_source_ip = m_ip_source_ip_reg;
+assign m_ip_dest_ip = m_ip_dest_ip_reg;
+
+always @* begin
+    ptr_next = ptr_reg;
+    m_valid_next = 1'b0;
+    m_ip_version_next = m_ip_version_reg;
+    m_ip_ihl_next = m_ip_ihl_reg;
+    m_ip_dscp_next = m_ip_dscp_reg;
+    m_ip_ecn_next = m_ip_ecn_reg;
+    m_ip_length_next = m_ip_length_reg;
+    m_ip_identification_next = m_ip_identification_reg;
+    m_ip_flags_next = m_ip_flags_reg;
+    m_ip_fragment_offset_next = m_ip_fragment_offset_reg;
+    m_ip_ttl_next = m_ip_ttl_reg;
+    m_ip_protocol_next = m_ip_protocol_reg;
+    m_ip_header_checksum_next = m_ip_header_checksum_reg;
+    m_ip_source_ip_next = m_ip_source_ip_reg;
+    m_ip_dest_ip_next = m_ip_dest_ip_reg;
+
+    if (s_axis_tvalid) begin
+        // count up to 20 and stay there: the payload follows the header
+        if (ptr_reg != 5'd20) ptr_next = ptr_reg + 5'd1;
+        case (ptr_reg)
+            5'd0:  {m_ip_version_next, m_ip_ihl_next} = s_axis_tdata;
+            5'd1:  {m_ip_dscp_next, m_ip_ecn_next} = s_axis_tdata;
+            5'd2:  m_ip_length_next[15:8] = s_axis_tdata;
+            5'd3:  m_ip_length_next[7:0] = s_axis_tdata;
+            5'd4:  m_ip_identification_next[15:8] = s_axis_tdata;
+            5'd5:  m_ip_identification_next[7:0] = s_axis_tdata;
+            5'd6:  {m_ip_flags_next, m_ip_fragment_offset_next[12:8]} = s_axis_tdata;
+            5'd7:  m_ip_fragment_offset_next[7:0] = s_axis_tdata;
+            5'd8:  m_ip_ttl_next = s_axis_tdata;
+            5'd9:  m_ip_protocol_next = s_axis_tdata;
+            5'd10: m_ip_header_checksum_next[15:8] = s_axis_tdata;
+            5'd11: m_ip_header_checksum_next[7:0] = s_axis_tdata;
+            5'd12: m_ip_source_ip_next[31:24] = s_axis_tdata;
+            5'd13: m_ip_source_ip_next[23:16] = s_axis_tdata;
+            5'd14: m_ip_source_ip_next[15:8] = s_axis_tdata;
+            5'd15: m_ip_source_ip_next[7:0] = s_axis_tdata;
+            5'd16: m_ip_dest_ip_next[31:24] = s_axis_tdata;
+            5'd17: m_ip_dest_ip_next[23:16] = s_axis_tdata;
+            5'd18: m_ip_dest_ip_next[15:8] = s_axis_tdata;
+            5'd19: begin
+                m_ip_dest_ip_next[7:0] = s_axis_tdata;
+                m_valid_next = 1'b1;
+            end
+            default: ;
+        endcase
+        if (s_axis_tlast) begin
+            ptr_next = 5'd0;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    ptr_reg <= ptr_next;
+    m_valid_reg <= m_valid_next;
+    m_ip_version_reg <= m_ip_version_next;
+    m_ip_ihl_reg <= m_ip_ihl_next;
+    m_ip_dscp_reg <= m_ip_dscp_next;
+    m_ip_ecn_reg <= m_ip_ecn_next;
+    m_ip_length_reg <= m_ip_length_next;
+    m_ip_identification_reg <= m_ip_identification_next;
+    m_ip_flags_reg <= m_ip_flags_next;
+    m_ip_fragment_offset_reg <= m_ip_fragment_offset_next;
+    m_ip_ttl_reg <= m_ip_ttl_next;
+    m_ip_protocol_reg <= m_ip_protocol_next;
+    m_ip_header_checksum_reg <= m_ip_header_checksum_next;
+    m_ip_source_ip_reg <= m_ip_source_ip_next;
+    m_ip_dest_ip_reg <= m_ip_dest_ip_next;
+
+    if (rst) begin
+        ptr_reg <= 5'd0;
+        m_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+reg  [7:0]  s_axis_tdata = 8'd0;
+reg         s_axis_tvalid = 1'b0;
+reg         s_axis_tlast = 1'b0;
+wire        m_valid;
+wire [3:0]  m_ip_version, m_ip_ihl;
+wire [5:0]  m_ip_dscp;
+wire [1:0]  m_ip_ecn;
+wire [15:0] m_ip_length, m_ip_identification, m_ip_header_checksum;
+wire [2:0]  m_ip_flags;
+wire [12:0] m_ip_fragment_offset;
+wire [7:0]  m_ip_ttl, m_ip_protocol;
+wire [31:0] m_ip_source_ip, m_ip_dest_ip;
+
+ip_hdr_parse dut (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_axis_tdata), .s_axis_tvalid(s_axis_tvalid), .s_axis_tlast(s_axis_tlast),
+    .m_valid(m_valid), .m_ip_version(m_ip_version), .m_ip_ihl(m_ip_ihl), .m_ip_dscp(m_ip_dscp),
+    .m_ip_ecn(m_ip_ecn), .m_ip_length(m_ip_length), .m_ip_identification(m_ip_identification),
+    .m_ip_flags(m_ip_flags), .m_ip_fragment_offset(m_ip_fragment_offset), .m_ip_ttl(m_ip_ttl),
+    .m_ip_protocol(m_ip_protocol), .m_ip_header_checksum(m_ip_header_checksum),
+    .m_ip_source_ip(m_ip_source_ip), .m_ip_dest_ip(m_ip_dest_ip)
+);
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer k, len;
+integer packets = 0;
+reg [7:0]   frame [0:63];
+reg [159:0] header;
+reg [87:0]  udp;
+reg [31:0]  dest_at_valid = 32'd0;
+
+// count the headers, and note the destination the moment m_valid says the fields are complete
+always @(posedge clk) begin
+    if (m_valid) begin
+        packets = packets + 1;
+        dest_at_valid = m_ip_dest_ip;
+    end
+end
+
+// frame[0..len-1], one byte per cycle
+task send;
+    begin
+        for (k = 0; k < len; k = k + 1) begin
+            @(negedge clk);
+            s_axis_tvalid = 1'b1;
+            s_axis_tdata = frame[k];
+            s_axis_tlast = (k == len - 1);
+        end
+        @(negedge clk);
+        s_axis_tvalid = 1'b0;
+        s_axis_tlast = 1'b0;
+        repeat (2) @(negedge clk);
+    end
+endtask
+
+task fail_if;
+    input bad;
+    input [8*60-1:0] what;
+    begin
+        if (bad) begin
+            errors = errors + 1;
+            $display("t=%0d ns: %0s", $time, what);
+        end
+    end
+endtask
+
+initial begin
+    #100000;
+    $display("TEST FAILED: timed out");
+    $finish;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    // the running packet: 192.168.1.100 to 192.168.1.128, UDP, "hey", padded to 46 bytes
+    header = 160'h4500_001F_0000_4000_4011_B699_C0A80164_C0A80180;
+    udp = 88'h04D2_04D2_000B_9099_686579;
+    for (k = 0; k < 20; k = k + 1) frame[k] = header[159 - 8 * k -: 8];
+    for (k = 0; k < 11; k = k + 1) frame[20 + k] = udp[87 - 8 * k -: 8];
+    for (k = 31; k < 46; k = k + 1) frame[k] = 8'h00;
+    repeat (4) @(posedge clk);
+    @(negedge clk) rst = 1'b0;
+
+    // 1. the running packet as the MAC delivers it: every field
+    len = 46;
+    send;
+    fail_if(packets != 1, "one header for the running packet");
+    fail_if(dest_at_valid !== 32'hC0A80180, "the destination complete when m_valid pulses");
+    fail_if(m_ip_version !== 4'd4 || m_ip_ihl !== 4'd5, "version 4, IHL 5");
+    fail_if(m_ip_dscp !== 6'd0 || m_ip_ecn !== 2'd0 || m_ip_length !== 16'd31, "DSCP 0, ECN 0, length 31");
+    fail_if(m_ip_identification !== 16'h0000, "identification 0");
+    fail_if(m_ip_flags !== 3'b010 || m_ip_fragment_offset !== 13'd0, "flags 010 (DF), offset 0");
+    fail_if(m_ip_ttl !== 8'd64 || m_ip_protocol !== 8'd17, "TTL 64, protocol 17 (UDP)");
+    fail_if(m_ip_header_checksum !== 16'hB699, "checksum B699");
+    fail_if(m_ip_source_ip !== 32'hC0A80164 || m_ip_dest_ip !== 32'hC0A80180, "the addresses after the frame");
+
+    // 2. the reply, the addresses swapped: the counter started over
+    for (k = 12; k < 16; k = k + 1) frame[k] = header[159 - 8 * (k + 4) -: 8];
+    for (k = 16; k < 20; k = k + 1) frame[k] = header[159 - 8 * (k - 4) -: 8];
+    send;
+    fail_if(packets != 2, "a second header for the reply");
+    fail_if(dest_at_valid !== 32'hC0A80164 || m_ip_source_ip !== 32'hC0A80180, "the reply's addresses");
+
+    // 3. a frame that ends after 19 bytes: no header
+    len = 19;
+    send;
+    fail_if(packets != 2, "no header for 19 bytes");
+
+    if (errors == 0) $display("TEST PASSED");
+    else $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+One counter, one `case` and a pulse with the last byte. Compared with the ARP warm-up, only the moment of the decision moved: from the end of the frame to the 20th byte, because a payload follows.
+
+- **The running packet** catches the swapped flags (`010` becomes `000`), and the early pulse: when `m_valid` rises after byte 18, the last byte of the destination is still the one from before, 0 after reset. It also catches the counter that does not stop: the 5-bit counter wraps after 31, and bytes 32 to 45, all padding, land on bytes 0 to 13, so after the frame everything from the version to the first half of the source reads 0.
+- **The reply** catches the parser that does not start over: its counter still stands at 20 from the first frame, so the reply's header is ignored.
+- **The 19-byte frame** catches an early pulse a second time: a header one byte short must give nothing.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+reg  [7:0]  s_axis_tdata = 8'd0;
+reg         s_axis_tvalid = 1'b0;
+reg         s_axis_tlast = 1'b0;
+wire        m_valid;
+wire [3:0]  m_ip_version, m_ip_ihl;
+wire [5:0]  m_ip_dscp;
+wire [1:0]  m_ip_ecn;
+wire [15:0] m_ip_length, m_ip_identification, m_ip_header_checksum;
+wire [2:0]  m_ip_flags;
+wire [12:0] m_ip_fragment_offset;
+wire [7:0]  m_ip_ttl, m_ip_protocol;
+wire [31:0] m_ip_source_ip, m_ip_dest_ip;
+
+ip_hdr_parse dut (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_axis_tdata), .s_axis_tvalid(s_axis_tvalid), .s_axis_tlast(s_axis_tlast),
+    .m_valid(m_valid), .m_ip_version(m_ip_version), .m_ip_ihl(m_ip_ihl), .m_ip_dscp(m_ip_dscp),
+    .m_ip_ecn(m_ip_ecn), .m_ip_length(m_ip_length), .m_ip_identification(m_ip_identification),
+    .m_ip_flags(m_ip_flags), .m_ip_fragment_offset(m_ip_fragment_offset), .m_ip_ttl(m_ip_ttl),
+    .m_ip_protocol(m_ip_protocol), .m_ip_header_checksum(m_ip_header_checksum),
+    .m_ip_source_ip(m_ip_source_ip), .m_ip_dest_ip(m_ip_dest_ip)
+);
+
+always #4 clk = ~clk;
+
+wire [159:0] fields = {m_ip_version, m_ip_ihl, m_ip_dscp, m_ip_ecn, m_ip_length, m_ip_identification,
+                       m_ip_flags, m_ip_fragment_offset, m_ip_ttl, m_ip_protocol, m_ip_header_checksum,
+                       m_ip_source_ip, m_ip_dest_ip};
+
+integer errors = 0;
+integer seed = 801;
+integer i, k, len;
+integer idx = 0;
+reg     gaps = 1'b0;
+reg     due = 1'b0;
+reg [7:0] frame [0:79];
+
+// the headers that must come out, 20 bytes each, in order
+reg [159:0] exp [0:1023];
+integer     exp_wr = 0, exp_rd = 0;
+
+task send;
+    begin
+        if (len >= 20) begin
+            for (k = 0; k < 20; k = k + 1) exp[exp_wr][159 - 8 * k -: 8] = frame[k];
+            exp_wr = exp_wr + 1;
+        end
+        for (k = 0; k < len; k = k + 1) begin
+            while (gaps && ($unsigned($random(seed)) % 4 == 0)) begin
+                @(negedge clk);
+                s_axis_tvalid = 1'b0;
+            end
+            @(negedge clk);
+            s_axis_tvalid = 1'b1;
+            s_axis_tdata = frame[k];
+            s_axis_tlast = (k == len - 1);
+            idx = k;
+        end
+        @(negedge clk);
+        s_axis_tvalid = 1'b0;
+        s_axis_tlast = 1'b0;
+        // after a whole header the fields keep it, whatever payload and padding followed
+        @(negedge clk);
+        if (len >= 20 && fields !== exp[exp_wr - 1]) begin
+            errors = errors + 1;
+            if (errors <= 6) $display("t=%0d ns: after a frame of %0d bytes the fields are %h, expected %h",
+                                      $time, len, fields, exp[exp_wr - 1]);
+        end
+    end
+endtask
+
+// the running packet's header and its UDP part, padded to 46 bytes
+task running_packet;
+    reg [159:0] h;
+    reg [87:0]  u;
+    begin
+        h = 160'h4500_001F_0000_4000_4011_B699_C0A80164_C0A80180;
+        u = 88'h04D2_04D2_000B_9099_686579;
+        len = 46;
+        for (k = 0; k < 20; k = k + 1) frame[k] = h[159 - 8 * k -: 8];
+        for (k = 0; k < 11; k = k + 1) frame[20 + k] = u[87 - 8 * k -: 8];
+        for (k = 31; k < 46; k = k + 1) frame[k] = 8'h00;
+    end
+endtask
+
+// m_valid in exactly the cycle after the 20th byte was taken, and with that header
+always @(posedge clk) begin
+    if (!rst) begin
+        if (m_valid !== due) begin
+            errors = errors + 1;
+            if (errors <= 6) $display("t=%0d ns: m_valid is %b, expected %b (one cycle after the 20th byte)", $time, m_valid, due);
+        end
+        if (m_valid) begin
+            if (exp_rd >= exp_wr) begin
+                errors = errors + 1;
+                if (errors <= 6) $display("t=%0d ns: m_valid for a frame without a whole header", $time);
+            end else begin
+                if (fields !== exp[exp_rd]) begin
+                    errors = errors + 1;
+                    if (errors <= 6) $display("t=%0d ns: header %0d is %h, expected %h", $time, exp_rd, fields, exp[exp_rd]);
+                end
+                exp_rd = exp_rd + 1;
+            end
+        end
+    end
+    due = s_axis_tvalid && (idx == 19);
+end
+
+initial begin
+    #1000000;
+    $display("t=%0d ns: the run did not finish", $time);
+    $display("TEST FAILED: timed out");
+    $finish;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (4) @(posedge clk);
+    @(negedge clk) rst = 1'b0;
+
+    // the running packet, then cut to the header alone, to 19 bytes and to 1
+    running_packet; send;
+    running_packet; len = 20; send;
+    running_packet; len = 19; send;
+    len = 1; frame[0] = 8'h45; send;
+    // a header with every field different from the last, and a long payload
+    for (k = 0; k < 20; k = k + 1) frame[k] = 8'hA0 + 8'd7 * k;
+    for (k = 20; k < 70; k = k + 1) frame[k] = 8'h5A;
+    len = 70;
+    send;
+    repeat (5) @(posedge clk);
+    if (exp_rd != exp_wr) begin
+        errors = errors + 1;
+        $display("t=%0d ns: %0d of %0d headers came out after the directed frames", $time, exp_rd, exp_wr);
+    end
+
+    // random frames of every length, with gaps
+    $dumpoff;
+    gaps = 1'b1;
+    for (i = 0; i < 300; i = i + 1) begin
+        len = 1 + $unsigned($random(seed)) % 80;
+        for (k = 0; k < len; k = k + 1) frame[k] = $random(seed);
+        send;
+    end
+    repeat (5) @(posedge clk);
+
+    if (exp_rd != exp_wr) begin
+        errors = errors + 1;
+        $display("%0d of %0d headers came out", exp_rd, exp_wr);
+    end
+    if (errors == 0) $display("TEST PASSED");
+    else $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ mutant The flags and the top of the fragment offset are swapped
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The 20 bytes of an IPv4 header without options, read off a payload stream into their fields.
+// m_valid pulses for one cycle when the 20th byte has been read; the bytes after it are the
+// packet's payload and are ignored here. The counter starts over at tlast.
+module ip_hdr_parse (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [3:0]  m_ip_version,
+    output wire [3:0]  m_ip_ihl,
+    output wire [5:0]  m_ip_dscp,
+    output wire [1:0]  m_ip_ecn,
+    output wire [15:0] m_ip_length,
+    output wire [15:0] m_ip_identification,
+    output wire [2:0]  m_ip_flags,
+    output wire [12:0] m_ip_fragment_offset,
+    output wire [7:0]  m_ip_ttl,
+    output wire [7:0]  m_ip_protocol,
+    output wire [15:0] m_ip_header_checksum,
+    output wire [31:0] m_ip_source_ip,
+    output wire [31:0] m_ip_dest_ip
+);
+
+reg [4:0]  ptr_reg = 5'd0, ptr_next;
+reg        m_valid_reg = 1'b0, m_valid_next;
+reg [3:0]  m_ip_version_reg = 4'd0, m_ip_version_next;
+reg [3:0]  m_ip_ihl_reg = 4'd0, m_ip_ihl_next;
+reg [5:0]  m_ip_dscp_reg = 6'd0, m_ip_dscp_next;
+reg [1:0]  m_ip_ecn_reg = 2'd0, m_ip_ecn_next;
+reg [15:0] m_ip_length_reg = 16'd0, m_ip_length_next;
+reg [15:0] m_ip_identification_reg = 16'd0, m_ip_identification_next;
+reg [2:0]  m_ip_flags_reg = 3'd0, m_ip_flags_next;
+reg [12:0] m_ip_fragment_offset_reg = 13'd0, m_ip_fragment_offset_next;
+reg [7:0]  m_ip_ttl_reg = 8'd0, m_ip_ttl_next;
+reg [7:0]  m_ip_protocol_reg = 8'd0, m_ip_protocol_next;
+reg [15:0] m_ip_header_checksum_reg = 16'd0, m_ip_header_checksum_next;
+reg [31:0] m_ip_source_ip_reg = 32'd0, m_ip_source_ip_next;
+reg [31:0] m_ip_dest_ip_reg = 32'd0, m_ip_dest_ip_next;
+
+assign m_valid = m_valid_reg;
+assign m_ip_version = m_ip_version_reg;
+assign m_ip_ihl = m_ip_ihl_reg;
+assign m_ip_dscp = m_ip_dscp_reg;
+assign m_ip_ecn = m_ip_ecn_reg;
+assign m_ip_length = m_ip_length_reg;
+assign m_ip_identification = m_ip_identification_reg;
+assign m_ip_flags = m_ip_flags_reg;
+assign m_ip_fragment_offset = m_ip_fragment_offset_reg;
+assign m_ip_ttl = m_ip_ttl_reg;
+assign m_ip_protocol = m_ip_protocol_reg;
+assign m_ip_header_checksum = m_ip_header_checksum_reg;
+assign m_ip_source_ip = m_ip_source_ip_reg;
+assign m_ip_dest_ip = m_ip_dest_ip_reg;
+
+always @* begin
+    ptr_next = ptr_reg;
+    m_valid_next = 1'b0;
+    m_ip_version_next = m_ip_version_reg;
+    m_ip_ihl_next = m_ip_ihl_reg;
+    m_ip_dscp_next = m_ip_dscp_reg;
+    m_ip_ecn_next = m_ip_ecn_reg;
+    m_ip_length_next = m_ip_length_reg;
+    m_ip_identification_next = m_ip_identification_reg;
+    m_ip_flags_next = m_ip_flags_reg;
+    m_ip_fragment_offset_next = m_ip_fragment_offset_reg;
+    m_ip_ttl_next = m_ip_ttl_reg;
+    m_ip_protocol_next = m_ip_protocol_reg;
+    m_ip_header_checksum_next = m_ip_header_checksum_reg;
+    m_ip_source_ip_next = m_ip_source_ip_reg;
+    m_ip_dest_ip_next = m_ip_dest_ip_reg;
+
+    if (s_axis_tvalid) begin
+        // count up to 20 and stay there: the payload follows the header
+        if (ptr_reg != 5'd20) ptr_next = ptr_reg + 5'd1;
+        case (ptr_reg)
+            5'd0:  {m_ip_version_next, m_ip_ihl_next} = s_axis_tdata;
+            5'd1:  {m_ip_dscp_next, m_ip_ecn_next} = s_axis_tdata;
+            5'd2:  m_ip_length_next[15:8] = s_axis_tdata;
+            5'd3:  m_ip_length_next[7:0] = s_axis_tdata;
+            5'd4:  m_ip_identification_next[15:8] = s_axis_tdata;
+            5'd5:  m_ip_identification_next[7:0] = s_axis_tdata;
+            5'd6:  {m_ip_fragment_offset_next[12:8], m_ip_flags_next} = s_axis_tdata;
+            5'd7:  m_ip_fragment_offset_next[7:0] = s_axis_tdata;
+            5'd8:  m_ip_ttl_next = s_axis_tdata;
+            5'd9:  m_ip_protocol_next = s_axis_tdata;
+            5'd10: m_ip_header_checksum_next[15:8] = s_axis_tdata;
+            5'd11: m_ip_header_checksum_next[7:0] = s_axis_tdata;
+            5'd12: m_ip_source_ip_next[31:24] = s_axis_tdata;
+            5'd13: m_ip_source_ip_next[23:16] = s_axis_tdata;
+            5'd14: m_ip_source_ip_next[15:8] = s_axis_tdata;
+            5'd15: m_ip_source_ip_next[7:0] = s_axis_tdata;
+            5'd16: m_ip_dest_ip_next[31:24] = s_axis_tdata;
+            5'd17: m_ip_dest_ip_next[23:16] = s_axis_tdata;
+            5'd18: m_ip_dest_ip_next[15:8] = s_axis_tdata;
+            5'd19: begin
+                m_ip_dest_ip_next[7:0] = s_axis_tdata;
+                m_valid_next = 1'b1;
+            end
+            default: ;
+        endcase
+        if (s_axis_tlast) begin
+            ptr_next = 5'd0;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    ptr_reg <= ptr_next;
+    m_valid_reg <= m_valid_next;
+    m_ip_version_reg <= m_ip_version_next;
+    m_ip_ihl_reg <= m_ip_ihl_next;
+    m_ip_dscp_reg <= m_ip_dscp_next;
+    m_ip_ecn_reg <= m_ip_ecn_next;
+    m_ip_length_reg <= m_ip_length_next;
+    m_ip_identification_reg <= m_ip_identification_next;
+    m_ip_flags_reg <= m_ip_flags_next;
+    m_ip_fragment_offset_reg <= m_ip_fragment_offset_next;
+    m_ip_ttl_reg <= m_ip_ttl_next;
+    m_ip_protocol_reg <= m_ip_protocol_next;
+    m_ip_header_checksum_reg <= m_ip_header_checksum_next;
+    m_ip_source_ip_reg <= m_ip_source_ip_next;
+    m_ip_dest_ip_reg <= m_ip_dest_ip_next;
+
+    if (rst) begin
+        ptr_reg <= 5'd0;
+        m_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant m_valid pulses with byte 18, before the destination is complete
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The 20 bytes of an IPv4 header without options, read off a payload stream into their fields.
+// m_valid pulses for one cycle when the 20th byte has been read; the bytes after it are the
+// packet's payload and are ignored here. The counter starts over at tlast.
+module ip_hdr_parse (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [3:0]  m_ip_version,
+    output wire [3:0]  m_ip_ihl,
+    output wire [5:0]  m_ip_dscp,
+    output wire [1:0]  m_ip_ecn,
+    output wire [15:0] m_ip_length,
+    output wire [15:0] m_ip_identification,
+    output wire [2:0]  m_ip_flags,
+    output wire [12:0] m_ip_fragment_offset,
+    output wire [7:0]  m_ip_ttl,
+    output wire [7:0]  m_ip_protocol,
+    output wire [15:0] m_ip_header_checksum,
+    output wire [31:0] m_ip_source_ip,
+    output wire [31:0] m_ip_dest_ip
+);
+
+reg [4:0]  ptr_reg = 5'd0, ptr_next;
+reg        m_valid_reg = 1'b0, m_valid_next;
+reg [3:0]  m_ip_version_reg = 4'd0, m_ip_version_next;
+reg [3:0]  m_ip_ihl_reg = 4'd0, m_ip_ihl_next;
+reg [5:0]  m_ip_dscp_reg = 6'd0, m_ip_dscp_next;
+reg [1:0]  m_ip_ecn_reg = 2'd0, m_ip_ecn_next;
+reg [15:0] m_ip_length_reg = 16'd0, m_ip_length_next;
+reg [15:0] m_ip_identification_reg = 16'd0, m_ip_identification_next;
+reg [2:0]  m_ip_flags_reg = 3'd0, m_ip_flags_next;
+reg [12:0] m_ip_fragment_offset_reg = 13'd0, m_ip_fragment_offset_next;
+reg [7:0]  m_ip_ttl_reg = 8'd0, m_ip_ttl_next;
+reg [7:0]  m_ip_protocol_reg = 8'd0, m_ip_protocol_next;
+reg [15:0] m_ip_header_checksum_reg = 16'd0, m_ip_header_checksum_next;
+reg [31:0] m_ip_source_ip_reg = 32'd0, m_ip_source_ip_next;
+reg [31:0] m_ip_dest_ip_reg = 32'd0, m_ip_dest_ip_next;
+
+assign m_valid = m_valid_reg;
+assign m_ip_version = m_ip_version_reg;
+assign m_ip_ihl = m_ip_ihl_reg;
+assign m_ip_dscp = m_ip_dscp_reg;
+assign m_ip_ecn = m_ip_ecn_reg;
+assign m_ip_length = m_ip_length_reg;
+assign m_ip_identification = m_ip_identification_reg;
+assign m_ip_flags = m_ip_flags_reg;
+assign m_ip_fragment_offset = m_ip_fragment_offset_reg;
+assign m_ip_ttl = m_ip_ttl_reg;
+assign m_ip_protocol = m_ip_protocol_reg;
+assign m_ip_header_checksum = m_ip_header_checksum_reg;
+assign m_ip_source_ip = m_ip_source_ip_reg;
+assign m_ip_dest_ip = m_ip_dest_ip_reg;
+
+always @* begin
+    ptr_next = ptr_reg;
+    m_valid_next = 1'b0;
+    m_ip_version_next = m_ip_version_reg;
+    m_ip_ihl_next = m_ip_ihl_reg;
+    m_ip_dscp_next = m_ip_dscp_reg;
+    m_ip_ecn_next = m_ip_ecn_reg;
+    m_ip_length_next = m_ip_length_reg;
+    m_ip_identification_next = m_ip_identification_reg;
+    m_ip_flags_next = m_ip_flags_reg;
+    m_ip_fragment_offset_next = m_ip_fragment_offset_reg;
+    m_ip_ttl_next = m_ip_ttl_reg;
+    m_ip_protocol_next = m_ip_protocol_reg;
+    m_ip_header_checksum_next = m_ip_header_checksum_reg;
+    m_ip_source_ip_next = m_ip_source_ip_reg;
+    m_ip_dest_ip_next = m_ip_dest_ip_reg;
+
+    if (s_axis_tvalid) begin
+        // count up to 20 and stay there: the payload follows the header
+        if (ptr_reg != 5'd20) ptr_next = ptr_reg + 5'd1;
+        case (ptr_reg)
+            5'd0:  {m_ip_version_next, m_ip_ihl_next} = s_axis_tdata;
+            5'd1:  {m_ip_dscp_next, m_ip_ecn_next} = s_axis_tdata;
+            5'd2:  m_ip_length_next[15:8] = s_axis_tdata;
+            5'd3:  m_ip_length_next[7:0] = s_axis_tdata;
+            5'd4:  m_ip_identification_next[15:8] = s_axis_tdata;
+            5'd5:  m_ip_identification_next[7:0] = s_axis_tdata;
+            5'd6:  {m_ip_flags_next, m_ip_fragment_offset_next[12:8]} = s_axis_tdata;
+            5'd7:  m_ip_fragment_offset_next[7:0] = s_axis_tdata;
+            5'd8:  m_ip_ttl_next = s_axis_tdata;
+            5'd9:  m_ip_protocol_next = s_axis_tdata;
+            5'd10: m_ip_header_checksum_next[15:8] = s_axis_tdata;
+            5'd11: m_ip_header_checksum_next[7:0] = s_axis_tdata;
+            5'd12: m_ip_source_ip_next[31:24] = s_axis_tdata;
+            5'd13: m_ip_source_ip_next[23:16] = s_axis_tdata;
+            5'd14: m_ip_source_ip_next[15:8] = s_axis_tdata;
+            5'd15: m_ip_source_ip_next[7:0] = s_axis_tdata;
+            5'd16: m_ip_dest_ip_next[31:24] = s_axis_tdata;
+            5'd17: m_ip_dest_ip_next[23:16] = s_axis_tdata;
+            5'd18: begin
+                m_ip_dest_ip_next[15:8] = s_axis_tdata;
+                m_valid_next = 1'b1;
+            end
+            5'd19: m_ip_dest_ip_next[7:0] = s_axis_tdata;
+            default: ;
+        endcase
+        if (s_axis_tlast) begin
+            ptr_next = 5'd0;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    ptr_reg <= ptr_next;
+    m_valid_reg <= m_valid_next;
+    m_ip_version_reg <= m_ip_version_next;
+    m_ip_ihl_reg <= m_ip_ihl_next;
+    m_ip_dscp_reg <= m_ip_dscp_next;
+    m_ip_ecn_reg <= m_ip_ecn_next;
+    m_ip_length_reg <= m_ip_length_next;
+    m_ip_identification_reg <= m_ip_identification_next;
+    m_ip_flags_reg <= m_ip_flags_next;
+    m_ip_fragment_offset_reg <= m_ip_fragment_offset_next;
+    m_ip_ttl_reg <= m_ip_ttl_next;
+    m_ip_protocol_reg <= m_ip_protocol_next;
+    m_ip_header_checksum_reg <= m_ip_header_checksum_next;
+    m_ip_source_ip_reg <= m_ip_source_ip_next;
+    m_ip_dest_ip_reg <= m_ip_dest_ip_next;
+
+    if (rst) begin
+        ptr_reg <= 5'd0;
+        m_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The counter does not stop at 20, so the payload overwrites the fields
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The 20 bytes of an IPv4 header without options, read off a payload stream into their fields.
+// m_valid pulses for one cycle when the 20th byte has been read; the bytes after it are the
+// packet's payload and are ignored here. The counter starts over at tlast.
+module ip_hdr_parse (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [3:0]  m_ip_version,
+    output wire [3:0]  m_ip_ihl,
+    output wire [5:0]  m_ip_dscp,
+    output wire [1:0]  m_ip_ecn,
+    output wire [15:0] m_ip_length,
+    output wire [15:0] m_ip_identification,
+    output wire [2:0]  m_ip_flags,
+    output wire [12:0] m_ip_fragment_offset,
+    output wire [7:0]  m_ip_ttl,
+    output wire [7:0]  m_ip_protocol,
+    output wire [15:0] m_ip_header_checksum,
+    output wire [31:0] m_ip_source_ip,
+    output wire [31:0] m_ip_dest_ip
+);
+
+reg [4:0]  ptr_reg = 5'd0, ptr_next;
+reg        m_valid_reg = 1'b0, m_valid_next;
+reg [3:0]  m_ip_version_reg = 4'd0, m_ip_version_next;
+reg [3:0]  m_ip_ihl_reg = 4'd0, m_ip_ihl_next;
+reg [5:0]  m_ip_dscp_reg = 6'd0, m_ip_dscp_next;
+reg [1:0]  m_ip_ecn_reg = 2'd0, m_ip_ecn_next;
+reg [15:0] m_ip_length_reg = 16'd0, m_ip_length_next;
+reg [15:0] m_ip_identification_reg = 16'd0, m_ip_identification_next;
+reg [2:0]  m_ip_flags_reg = 3'd0, m_ip_flags_next;
+reg [12:0] m_ip_fragment_offset_reg = 13'd0, m_ip_fragment_offset_next;
+reg [7:0]  m_ip_ttl_reg = 8'd0, m_ip_ttl_next;
+reg [7:0]  m_ip_protocol_reg = 8'd0, m_ip_protocol_next;
+reg [15:0] m_ip_header_checksum_reg = 16'd0, m_ip_header_checksum_next;
+reg [31:0] m_ip_source_ip_reg = 32'd0, m_ip_source_ip_next;
+reg [31:0] m_ip_dest_ip_reg = 32'd0, m_ip_dest_ip_next;
+
+assign m_valid = m_valid_reg;
+assign m_ip_version = m_ip_version_reg;
+assign m_ip_ihl = m_ip_ihl_reg;
+assign m_ip_dscp = m_ip_dscp_reg;
+assign m_ip_ecn = m_ip_ecn_reg;
+assign m_ip_length = m_ip_length_reg;
+assign m_ip_identification = m_ip_identification_reg;
+assign m_ip_flags = m_ip_flags_reg;
+assign m_ip_fragment_offset = m_ip_fragment_offset_reg;
+assign m_ip_ttl = m_ip_ttl_reg;
+assign m_ip_protocol = m_ip_protocol_reg;
+assign m_ip_header_checksum = m_ip_header_checksum_reg;
+assign m_ip_source_ip = m_ip_source_ip_reg;
+assign m_ip_dest_ip = m_ip_dest_ip_reg;
+
+always @* begin
+    ptr_next = ptr_reg;
+    m_valid_next = 1'b0;
+    m_ip_version_next = m_ip_version_reg;
+    m_ip_ihl_next = m_ip_ihl_reg;
+    m_ip_dscp_next = m_ip_dscp_reg;
+    m_ip_ecn_next = m_ip_ecn_reg;
+    m_ip_length_next = m_ip_length_reg;
+    m_ip_identification_next = m_ip_identification_reg;
+    m_ip_flags_next = m_ip_flags_reg;
+    m_ip_fragment_offset_next = m_ip_fragment_offset_reg;
+    m_ip_ttl_next = m_ip_ttl_reg;
+    m_ip_protocol_next = m_ip_protocol_reg;
+    m_ip_header_checksum_next = m_ip_header_checksum_reg;
+    m_ip_source_ip_next = m_ip_source_ip_reg;
+    m_ip_dest_ip_next = m_ip_dest_ip_reg;
+
+    if (s_axis_tvalid) begin
+        // count up to 20 and stay there: the payload follows the header
+        ptr_next = ptr_reg + 5'd1;
+        case (ptr_reg)
+            5'd0:  {m_ip_version_next, m_ip_ihl_next} = s_axis_tdata;
+            5'd1:  {m_ip_dscp_next, m_ip_ecn_next} = s_axis_tdata;
+            5'd2:  m_ip_length_next[15:8] = s_axis_tdata;
+            5'd3:  m_ip_length_next[7:0] = s_axis_tdata;
+            5'd4:  m_ip_identification_next[15:8] = s_axis_tdata;
+            5'd5:  m_ip_identification_next[7:0] = s_axis_tdata;
+            5'd6:  {m_ip_flags_next, m_ip_fragment_offset_next[12:8]} = s_axis_tdata;
+            5'd7:  m_ip_fragment_offset_next[7:0] = s_axis_tdata;
+            5'd8:  m_ip_ttl_next = s_axis_tdata;
+            5'd9:  m_ip_protocol_next = s_axis_tdata;
+            5'd10: m_ip_header_checksum_next[15:8] = s_axis_tdata;
+            5'd11: m_ip_header_checksum_next[7:0] = s_axis_tdata;
+            5'd12: m_ip_source_ip_next[31:24] = s_axis_tdata;
+            5'd13: m_ip_source_ip_next[23:16] = s_axis_tdata;
+            5'd14: m_ip_source_ip_next[15:8] = s_axis_tdata;
+            5'd15: m_ip_source_ip_next[7:0] = s_axis_tdata;
+            5'd16: m_ip_dest_ip_next[31:24] = s_axis_tdata;
+            5'd17: m_ip_dest_ip_next[23:16] = s_axis_tdata;
+            5'd18: m_ip_dest_ip_next[15:8] = s_axis_tdata;
+            5'd19: begin
+                m_ip_dest_ip_next[7:0] = s_axis_tdata;
+                m_valid_next = 1'b1;
+            end
+            default: ;
+        endcase
+        if (s_axis_tlast) begin
+            ptr_next = 5'd0;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    ptr_reg <= ptr_next;
+    m_valid_reg <= m_valid_next;
+    m_ip_version_reg <= m_ip_version_next;
+    m_ip_ihl_reg <= m_ip_ihl_next;
+    m_ip_dscp_reg <= m_ip_dscp_next;
+    m_ip_ecn_reg <= m_ip_ecn_next;
+    m_ip_length_reg <= m_ip_length_next;
+    m_ip_identification_reg <= m_ip_identification_next;
+    m_ip_flags_reg <= m_ip_flags_next;
+    m_ip_fragment_offset_reg <= m_ip_fragment_offset_next;
+    m_ip_ttl_reg <= m_ip_ttl_next;
+    m_ip_protocol_reg <= m_ip_protocol_next;
+    m_ip_header_checksum_reg <= m_ip_header_checksum_next;
+    m_ip_source_ip_reg <= m_ip_source_ip_next;
+    m_ip_dest_ip_reg <= m_ip_dest_ip_next;
+
+    if (rst) begin
+        ptr_reg <= 5'd0;
+        m_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The counter does not start over at the end of a frame
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The 20 bytes of an IPv4 header without options, read off a payload stream into their fields.
+// m_valid pulses for one cycle when the 20th byte has been read; the bytes after it are the
+// packet's payload and are ignored here. The counter starts over at tlast.
+module ip_hdr_parse (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [3:0]  m_ip_version,
+    output wire [3:0]  m_ip_ihl,
+    output wire [5:0]  m_ip_dscp,
+    output wire [1:0]  m_ip_ecn,
+    output wire [15:0] m_ip_length,
+    output wire [15:0] m_ip_identification,
+    output wire [2:0]  m_ip_flags,
+    output wire [12:0] m_ip_fragment_offset,
+    output wire [7:0]  m_ip_ttl,
+    output wire [7:0]  m_ip_protocol,
+    output wire [15:0] m_ip_header_checksum,
+    output wire [31:0] m_ip_source_ip,
+    output wire [31:0] m_ip_dest_ip
+);
+
+reg [4:0]  ptr_reg = 5'd0, ptr_next;
+reg        m_valid_reg = 1'b0, m_valid_next;
+reg [3:0]  m_ip_version_reg = 4'd0, m_ip_version_next;
+reg [3:0]  m_ip_ihl_reg = 4'd0, m_ip_ihl_next;
+reg [5:0]  m_ip_dscp_reg = 6'd0, m_ip_dscp_next;
+reg [1:0]  m_ip_ecn_reg = 2'd0, m_ip_ecn_next;
+reg [15:0] m_ip_length_reg = 16'd0, m_ip_length_next;
+reg [15:0] m_ip_identification_reg = 16'd0, m_ip_identification_next;
+reg [2:0]  m_ip_flags_reg = 3'd0, m_ip_flags_next;
+reg [12:0] m_ip_fragment_offset_reg = 13'd0, m_ip_fragment_offset_next;
+reg [7:0]  m_ip_ttl_reg = 8'd0, m_ip_ttl_next;
+reg [7:0]  m_ip_protocol_reg = 8'd0, m_ip_protocol_next;
+reg [15:0] m_ip_header_checksum_reg = 16'd0, m_ip_header_checksum_next;
+reg [31:0] m_ip_source_ip_reg = 32'd0, m_ip_source_ip_next;
+reg [31:0] m_ip_dest_ip_reg = 32'd0, m_ip_dest_ip_next;
+
+assign m_valid = m_valid_reg;
+assign m_ip_version = m_ip_version_reg;
+assign m_ip_ihl = m_ip_ihl_reg;
+assign m_ip_dscp = m_ip_dscp_reg;
+assign m_ip_ecn = m_ip_ecn_reg;
+assign m_ip_length = m_ip_length_reg;
+assign m_ip_identification = m_ip_identification_reg;
+assign m_ip_flags = m_ip_flags_reg;
+assign m_ip_fragment_offset = m_ip_fragment_offset_reg;
+assign m_ip_ttl = m_ip_ttl_reg;
+assign m_ip_protocol = m_ip_protocol_reg;
+assign m_ip_header_checksum = m_ip_header_checksum_reg;
+assign m_ip_source_ip = m_ip_source_ip_reg;
+assign m_ip_dest_ip = m_ip_dest_ip_reg;
+
+always @* begin
+    ptr_next = ptr_reg;
+    m_valid_next = 1'b0;
+    m_ip_version_next = m_ip_version_reg;
+    m_ip_ihl_next = m_ip_ihl_reg;
+    m_ip_dscp_next = m_ip_dscp_reg;
+    m_ip_ecn_next = m_ip_ecn_reg;
+    m_ip_length_next = m_ip_length_reg;
+    m_ip_identification_next = m_ip_identification_reg;
+    m_ip_flags_next = m_ip_flags_reg;
+    m_ip_fragment_offset_next = m_ip_fragment_offset_reg;
+    m_ip_ttl_next = m_ip_ttl_reg;
+    m_ip_protocol_next = m_ip_protocol_reg;
+    m_ip_header_checksum_next = m_ip_header_checksum_reg;
+    m_ip_source_ip_next = m_ip_source_ip_reg;
+    m_ip_dest_ip_next = m_ip_dest_ip_reg;
+
+    if (s_axis_tvalid) begin
+        // count up to 20 and stay there: the payload follows the header
+        if (ptr_reg != 5'd20) ptr_next = ptr_reg + 5'd1;
+        case (ptr_reg)
+            5'd0:  {m_ip_version_next, m_ip_ihl_next} = s_axis_tdata;
+            5'd1:  {m_ip_dscp_next, m_ip_ecn_next} = s_axis_tdata;
+            5'd2:  m_ip_length_next[15:8] = s_axis_tdata;
+            5'd3:  m_ip_length_next[7:0] = s_axis_tdata;
+            5'd4:  m_ip_identification_next[15:8] = s_axis_tdata;
+            5'd5:  m_ip_identification_next[7:0] = s_axis_tdata;
+            5'd6:  {m_ip_flags_next, m_ip_fragment_offset_next[12:8]} = s_axis_tdata;
+            5'd7:  m_ip_fragment_offset_next[7:0] = s_axis_tdata;
+            5'd8:  m_ip_ttl_next = s_axis_tdata;
+            5'd9:  m_ip_protocol_next = s_axis_tdata;
+            5'd10: m_ip_header_checksum_next[15:8] = s_axis_tdata;
+            5'd11: m_ip_header_checksum_next[7:0] = s_axis_tdata;
+            5'd12: m_ip_source_ip_next[31:24] = s_axis_tdata;
+            5'd13: m_ip_source_ip_next[23:16] = s_axis_tdata;
+            5'd14: m_ip_source_ip_next[15:8] = s_axis_tdata;
+            5'd15: m_ip_source_ip_next[7:0] = s_axis_tdata;
+            5'd16: m_ip_dest_ip_next[31:24] = s_axis_tdata;
+            5'd17: m_ip_dest_ip_next[23:16] = s_axis_tdata;
+            5'd18: m_ip_dest_ip_next[15:8] = s_axis_tdata;
+            5'd19: begin
+                m_ip_dest_ip_next[7:0] = s_axis_tdata;
+                m_valid_next = 1'b1;
+            end
+            default: ;
+        endcase
+    end
+end
+
+always @(posedge clk) begin
+    ptr_reg <= ptr_next;
+    m_valid_reg <= m_valid_next;
+    m_ip_version_reg <= m_ip_version_next;
+    m_ip_ihl_reg <= m_ip_ihl_next;
+    m_ip_dscp_reg <= m_ip_dscp_next;
+    m_ip_ecn_reg <= m_ip_ecn_next;
+    m_ip_length_reg <= m_ip_length_next;
+    m_ip_identification_reg <= m_ip_identification_next;
+    m_ip_flags_reg <= m_ip_flags_next;
+    m_ip_fragment_offset_reg <= m_ip_fragment_offset_next;
+    m_ip_ttl_reg <= m_ip_ttl_next;
+    m_ip_protocol_reg <= m_ip_protocol_next;
+    m_ip_header_checksum_reg <= m_ip_header_checksum_next;
+    m_ip_source_ip_reg <= m_ip_source_ip_next;
+    m_ip_dest_ip_reg <= m_ip_dest_ip_next;
+
+    if (rst) begin
+        ptr_reg <= 5'd0;
+        m_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+Everything is inside `if (s_axis_tvalid)`: the count, the `case`, and the end of the frame, in that order.
+
+@@ hint
+The `case` has 20 entries and a `default`. Bytes 0, 1 and 6 use a concatenation on the left, as in the lesson. Entry 19 needs `begin ... end`, because it does two things. The count is `if (ptr_reg != 5'd20) ptr_next = ptr_reg + 5'd1;`.
+
+For the testbench: note `m_ip_dest_ip` in the same `always` block that counts the pulses.
+
+@@ hint
+```verilog
+5'd19: begin
+    m_ip_dest_ip_next[7:0] = s_axis_tdata;
+    m_valid_next = 1'b1;
+end
+```
+and after the `endcase`:
+```verilog
+if (s_axis_tlast) begin
+    ptr_next = 5'd0;
+end
+```

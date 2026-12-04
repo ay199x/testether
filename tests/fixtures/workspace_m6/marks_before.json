@@ -1,0 +1,709 @@
+{
+ "01-arp-packet": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "01-ddr-basics": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "01-eth-axis-rx": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "01-first-testbench": {
+  "attempts": 1,
+  "design_solved": true,
+  "tb_caught": 3,
+  "tb_ok": true,
+  "tb_total": 3
+ },
+ "01-frame-anatomy": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "01-ipv4-header": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "01-latency-meter": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "01-rx-skeleton": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "01-tx-skeleton": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "01-udp-echo": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "01-udp-header": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "01-valid-ready": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "02-arp-eth-rx": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "02-axis-source": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "02-eth-axis-tx": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "02-fpga-core": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "02-gmii": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "02-ip-checksum": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "02-parameters": {
+  "attempts": 1,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "02-rgmii-rx": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "02-rx-fcs-strip": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 3
+ },
+ "02-tx-cut-through": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 3
+ },
+ "02-tx-handshake": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "02-udp-ip-rx": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "03-arp-eth-tx": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "03-axis-register": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "03-ethertype-demux": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "03-full-stack-sim": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "03-generate-loops": {
+  "attempts": 1,
+  "design_solved": true,
+  "tb_caught": 4,
+  "tb_ok": true,
+  "tb_total": 4
+ },
+ "03-ip-eth-rx-fields": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "03-rgmii-tx": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "03-rx-cut-through": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 3
+ },
+ "03-rx-fcs-check": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "03-sfd-align": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "03-tx-pad": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "03-udp-ip-tx": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "04-arp-cache": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "04-checksum-shortcut": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 3
+ },
+ "04-eth-arb-mux": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "04-ip-eth-rx-checks": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "04-loops-in-always": {
+  "attempts": 1,
+  "design_solved": true,
+  "tb_caught": 1,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "04-rx-errors": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "04-skid-buffer": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "04-tb-uvm-stack": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "04-tx-fcs": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "04-udp-checksum": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "04-vendor-primitives": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "04-xor-division": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "05-arp-reply": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "05-axis-gmii-rx": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "05-functions": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "05-ip-eth-tx": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "05-lfsr-serial": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "05-one-clock": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "05-rgmii-phy-if": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "05-tb-pcap": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 3
+ },
+ "05-timing": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "05-tlast-tuser": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "05-tx-ifg": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "05-udp-checksum-gen": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "06-arp-request": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "06-crc32-serial": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "06-eth-mac-1g": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "06-fsm-reg-next": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "06-header-on-the-fly": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "06-ip": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "06-latency-sim": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "06-mdio": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "06-sync-fifo": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "06-tx-errors": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "06-udp": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "07-arp": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "07-async-fifo-drop": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "07-axis-fifo": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "07-axis-gmii-tx": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 3
+ },
+ "07-crc32-byte": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "07-fast-echo": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "07-gateway": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "07-memories": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "07-udp-complete": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "08-board-latency": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "08-eth-mac-1g-fifo": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "08-frame-fifo": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "08-ip-complete": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "08-lfsr-mask": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "08-sync-signal": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "08-tb-sv-queues": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "09-gray-counter": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "09-lfsr-full": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "09-sync-reset": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "09-tb-uvm-mac": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "10-async-fifo": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "10-fcs-gen": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "10-priority-encoder": {
+  "attempts": 1,
+  "design_solved": true,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "11-arbiter": {
+  "attempts": 1,
+  "design_solved": true,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "11-axis-async-fifo": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "11-fcs-check": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "12-arbiter-block": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "12-async-frame-fifo": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "13-arb-mux": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ },
+ "13-ones-complement-add": {
+  "attempts": 0,
+  "design_solved": false,
+  "tb_caught": 0,
+  "tb_ok": false,
+  "tb_total": 4
+ }
+}

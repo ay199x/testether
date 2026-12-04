@@ -1,0 +1,456 @@
+@@ meta
+title: Generate loops and genvar
+top: bit_reverse
+clock: none
+source: rtl/lfsr.v builds its whole CRC network with a generate loop over the output bits.
+
+@@ lesson
+## The copy-paste problem
+
+Say you need to reverse the bits of a byte. You already know enough to do it:
+
+```verilog
+assign out[0] = in[7];
+assign out[1] = in[6];
+assign out[2] = in[5];
+assign out[3] = in[4];
+assign out[4] = in[3];
+assign out[5] = in[2];
+assign out[6] = in[1];
+assign out[7] = in[0];
+```
+
+This works. Now someone asks for the 32-bit version. That is 32 lines, and one mistyped index gives you a circuit that is wrong in exactly one bit, which is the worst kind of bug to find. What you really want to say is "do this for every bit".
+
+## A loop that writes code for you
+
+Verilog lets you say exactly that:
+
+```verilog
+genvar i;
+generate
+    for (i = 0; i < 8; i = i + 1) begin : g_rev
+        assign out[i] = in[7-i];
+    end
+endgenerate
+```
+
+It looks like a C loop, but it behaves very differently. A C loop runs while the program runs. This loop runs once, inside the tools, before your circuit exists. Each time round, the tool writes down one copy of the body with `i` replaced by a number. What it ends up with is this:
+
+```verilog
+assign out[0] = in[7];   // copy g_rev[0]
+assign out[1] = in[6];   // copy g_rev[1]
+// ...
+assign out[7] = in[0];   // copy g_rev[7]
+```
+
+Those are the same eight lines you wrote by hand. Then the loop is gone. There is no counter in your FPGA, and nothing steps through the bits one at a time. All eight wires exist side by side, at once.
+
+That is what `genvar` means: a variable for *generating*. It belongs to the tools, not to your circuit.
+
+> **Key insight:** a generate loop is a way of writing code, not a way of doing work. If you could have typed the copies out by hand, a generate loop can build them.
+
+## So can the loop count come from a signal?
+
+Try it:
+
+```verilog
+for (i = 0; i < count; i = i + 1) begin : g_bad   // count is an input port
+```
+
+This fails, and now you can say why. The tool has to decide how many copies to build before the circuit ever runs, and at that point `count` has no value. Hardware cannot appear and disappear while it is running. The limit must be a constant or a parameter.
+
+Inside each copy, `i` is simply a fixed number: 3 in the fourth copy, 4 in the fifth. You may use it anywhere a constant is allowed. Nothing in the circuit can change it.
+
+## Why bother for 8 bits?
+
+Because of that last word, *parameter*. Swap the 8 for a parameter and one module covers every width:
+
+```verilog
+module bit_reverse #(
+    parameter WIDTH = 8
+) (
+    input  wire [WIDTH-1:0] in,
+    output wire [WIDTH-1:0] out
+);
+
+genvar i;
+generate
+    for (i = 0; i < WIDTH; i = i + 1) begin : g_rev
+        assign out[i] = in[WIDTH-1-i];
+    end
+endgenerate
+
+endmodule
+```
+
+Parameters decide *how much* hardware there is. Generate loops are how a module turns that number into wires and gates. The two almost always appear together.
+
+## What the label is for
+
+The `: g_rev` after `begin` names the copies `g_rev[0]`, `g_rev[1]` and so on. Verilog-2001 insists on a name. It is also how you find things later: if each copy had its own wire called `t`, the waveform viewer would list it as `tb.dut.g_rev[3].t`.
+
+> **Warning:** `i++` is SystemVerilog. In Verilog-2001 write `i = i + 1`, and do not leave off the `begin : name` label.
+
+## Choosing hardware with generate if
+
+A generate block can also hold an `if`. Like the loop, it is decided while the circuit is built:
+
+```verilog
+generate
+    if (WIDTH == 1) begin : g_wire
+        assign out = in;
+    end else begin : g_loop
+        for (i = 0; i < WIDTH; i = i + 1) begin : g_rev
+            assign out[i] = in[WIDTH-1-i];
+        end
+    end
+endgenerate
+```
+
+Only one branch exists in the finished circuit. The other is never built. You will use this later to make a module contain either a register stage or plain wires, depending on a parameter.
+
+## A testbench can afford to try everything
+
+An 8-bit input has 256 possible values. A person would test five of them. A simulator can test all 256 in less time than it takes you to choose five:
+
+```verilog
+integer i;
+
+initial begin
+    for (i = 0; i < 256; i = i + 1) begin
+        in = i;
+        #1;
+        // compare out with the expected value here
+    end
+end
+```
+
+There is no clock, because `bit_reverse` has none. The `#1` gives the outputs a moment to settle before you look at them.
+
+What is the expected value? Work it out in the testbench, in the testbench's own words. A plain loop over the bits does it:
+
+```verilog
+reg [7:0] expected;
+integer   k;
+
+for (k = 0; k < 8; k = k + 1)
+    expected[k] = in[7 - k];
+```
+
+That is a `for` loop inside procedural code, which the next lesson is about. For now, notice that it reads the way you would say it out loud.
+
+And remember the last lesson: a parameterized module is a family. A `bit_reverse` that has `7` typed into it instead of `WIDTH-1` passes every one of those 256 checks. It only fails at some other width, so your testbench needs one.
+
+**The plan for your testbench.** From the shell: two instances, `WIDTH = 8` and `WIDTH = 5`, each with its own input `reg`, output `wire` and expected value. There is no clock. One `initial` block dumps the waveform, loops over all 256 values, gives each instance the low bits of the loop count, works out both expected values, waits `#1`, compares each output with `!==`, and at the end prints the verdict. Each planted bug falls to one part of that: the loop over every value catches the copy and the shift, the odd width catches the fixed 7, and `!==` catches the bit nobody drives.
+
+## Summary
+
+- `generate for` stamps out one copy of its body per count, while the circuit is being built.
+- A `genvar` exists only in the tools. It uses no hardware.
+- Loop limits must be constants or parameters, never signals.
+- Give every generate loop a `begin : name` label.
+- `generate if` builds one branch and leaves the other out.
+
+:::quiz
+How many flip-flops does `i` use in the FPGA when `WIDTH` is 32?
+:::answer
+None. `i` only exists while the tools build the circuit. The finished circuit is 32 wires.
+:::
+
+:::quiz
+Your testbench checks all 256 inputs of an 8-bit `bit_reverse` and passes. Why is that still not enough?
+:::answer
+It has tested one member of the family. A design with `7` typed in where `WIDTH-1` should be is correct at `WIDTH = 8` and wrong everywhere else. A second instance with a different width, ideally an odd one, catches it.
+:::
+
+@@ task
+Write a bit reverser for any width, and a testbench that tries every input at two widths.
+
+## The design
+
+Module `bit_reverse`:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `WIDTH` | 8 | number of bits, 1 or more |
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `in` | input | `WIDTH` | value to reverse |
+| `out` | output | `WIDTH` | `in` with its bits in the opposite order |
+
+`out[0]` is `in[WIDTH-1]`, `out[1]` is `in[WIDTH-2]`, and so on up to `out[WIDTH-1]`, which is `in[0]`. There is no clock. Use a generate loop.
+
+Why this module: Ethernet sends each byte least significant bit first, and its checksum is defined on bits in that order. You will meet reversed bits again in the CRC stage.
+
+## The testbench
+
+Your part of the design is only six lines, so the weight of this problem is on the testbench. Module `tb`. Try every input value at two different widths, one of them odd. The planted bugs are:
+
+- a design that is only right when `WIDTH` is 8
+- a design that copies `in` to `out` unchanged
+- a design that never drives `out[0]`
+- a design whose mirror is shifted by one position
+
+@@ starter design
+`timescale 1ns / 1ps
+
+module bit_reverse #(
+    parameter WIDTH = 8
+) (
+    input  wire [WIDTH-1:0] in,
+    output wire [WIDTH-1:0] out
+);
+
+// Your code here: a genvar and a generate loop.
+
+endmodule
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`timescale 1ns / 1ps
+
+module bit_reverse #(
+    parameter WIDTH = 8
+) (
+    input  wire [WIDTH-1:0] in,
+    output wire [WIDTH-1:0] out
+);
+
+genvar i;
+generate
+    for (i = 0; i < WIDTH; i = i + 1) begin : g_rev
+        assign out[i] = in[WIDTH-1-i];
+    end
+endgenerate
+
+endmodule
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg  [7:0] in8;
+wire [7:0] out8;
+reg  [7:0] exp8;
+reg  [4:0] in5;
+wire [4:0] out5;
+reg  [4:0] exp5;
+
+integer errors = 0;
+integer i;
+integer k;
+
+bit_reverse #(.WIDTH(8)) dut8 (
+    .in(in8), .out(out8)
+);
+
+bit_reverse #(.WIDTH(5)) dut5 (
+    .in(in5), .out(out5)
+);
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    for (i = 0; i < 256; i = i + 1) begin
+        in8 = i;
+        in5 = i;                    // the low five bits, so every value appears eight times
+        for (k = 0; k < 8; k = k + 1)
+            exp8[k] = in8[7 - k];
+        for (k = 0; k < 5; k = k + 1)
+            exp5[k] = in5[4 - k];
+        #1;
+        if (out8 !== exp8) begin
+            $display("WIDTH=8: in = %b, out = %b, expected %b", in8, out8, exp8);
+            errors = errors + 1;
+        end
+        if (out5 !== exp5) begin
+            $display("WIDTH=5: in = %b, out = %b, expected %b", in5, out5, exp5);
+            errors = errors + 1;
+        end
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The design is the loop from the lesson. The only thing to get right is the index: copy `i` takes its bit from position `WIDTH-1-i`, so position 0 pairs with `WIDTH-1` and the two ends meet in the middle.
+
+The model testbench builds an 8-bit and a 5-bit reverser and runs both through every input. Each check earns its place:
+
+- **All 256 values** means no input is left to luck. A design that copies `in` to `out` survives a test that happens to use only palindromes such as `00` and `ff`.
+- **The 5-bit instance** is what catches a `7` typed in place of `WIDTH-1`. An odd width also has a middle bit that maps to itself, which is where off-by-one mistakes like to hide.
+- **`!==`** is what catches the undriven bit. `out[0]` floats at `z`, and `!=` would have let it through.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg  [11:0] in12;
+wire [11:0] out12;
+reg  [7:0]  in8;
+wire [7:0]  out8;
+reg  [4:0]  in5;
+wire [4:0]  out5;
+reg  [0:0]  in1;
+wire [0:0]  out1;
+
+integer errors = 0;
+integer i;
+
+bit_reverse #(.WIDTH(12)) dut12 (.in(in12), .out(out12));
+bit_reverse #(.WIDTH(8))  dut8  (.in(in8),  .out(out8));
+bit_reverse #(.WIDTH(5))  dut5  (.in(in5),  .out(out5));
+bit_reverse #(.WIDTH(1))  dut1  (.in(in1),  .out(out1));
+
+// reverses the low w bits of v
+function [11:0] rev;
+    input [11:0] v;
+    input integer w;
+    integer k;
+    begin
+        rev = 12'd0;
+        for (k = 0; k < w; k = k + 1)
+            rev[k] = v[w - 1 - k];
+    end
+endfunction
+
+task wrong;
+    input integer w;
+    input [11:0]  got;
+    input [11:0]  want;
+    input [11:0]  from;
+    begin
+        if (errors < 6)
+            $display("WIDTH=%0d: in = %b, out = %b, expected %b", w, from, got, want);
+        errors = errors + 1;
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    for (i = 0; i < 4096; i = i + 1) begin
+        in12 = i;
+        in8  = i;
+        in5  = i;
+        in1  = i;
+        #1;
+        if (out12 !== rev(in12, 12))
+            wrong(12, out12, rev(in12, 12), in12);
+        if ({4'd0, out8} !== rev({4'd0, in8}, 8))
+            wrong(8, {4'd0, out8}, rev({4'd0, in8}, 8), {4'd0, in8});
+        if ({7'd0, out5} !== rev({7'd0, in5}, 5))
+            wrong(5, {7'd0, out5}, rev({7'd0, in5}, 5), {7'd0, in5});
+        if ({11'd0, out1} !== rev({11'd0, in1}, 1))
+            wrong(1, {11'd0, out1}, rev({11'd0, in1}, 1), {11'd0, in1});
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches", errors);
+    $finish;
+end
+
+endmodule
+
+@@ mutant Only right when WIDTH is 8: the mirror index is built from 7 instead of WIDTH-1
+`timescale 1ns / 1ps
+
+module bit_reverse #(
+    parameter WIDTH = 8
+) (
+    input  wire [WIDTH-1:0] in,
+    output wire [WIDTH-1:0] out
+);
+
+genvar i;
+generate
+    for (i = 0; i < WIDTH; i = i + 1) begin : g_rev
+        assign out[i] = in[(WIDTH + 7 - i) % WIDTH];
+    end
+endgenerate
+
+endmodule
+
+@@ mutant Copies in to out without reversing anything
+`timescale 1ns / 1ps
+
+module bit_reverse #(
+    parameter WIDTH = 8
+) (
+    input  wire [WIDTH-1:0] in,
+    output wire [WIDTH-1:0] out
+);
+
+genvar i;
+generate
+    for (i = 0; i < WIDTH; i = i + 1) begin : g_rev
+        assign out[i] = in[i];
+    end
+endgenerate
+
+endmodule
+
+@@ mutant Bit 0 of out is never driven: the loop starts at 1
+`timescale 1ns / 1ps
+
+module bit_reverse #(
+    parameter WIDTH = 8
+) (
+    input  wire [WIDTH-1:0] in,
+    output wire [WIDTH-1:0] out
+);
+
+genvar i;
+generate
+    for (i = 1; i < WIDTH; i = i + 1) begin : g_rev
+        assign out[i] = in[WIDTH-1-i];
+    end
+endgenerate
+
+endmodule
+
+@@ mutant The mirror is shifted by one position: out[i] takes in[WIDTH-i]
+`timescale 1ns / 1ps
+
+module bit_reverse #(
+    parameter WIDTH = 8
+) (
+    input  wire [WIDTH-1:0] in,
+    output wire [WIDTH-1:0] out
+);
+
+genvar i;
+generate
+    for (i = 0; i < WIDTH; i = i + 1) begin : g_rev
+        assign out[i] = in[(WIDTH - i) % WIDTH];
+    end
+endgenerate
+
+endmodule
+
+@@ hint
+Declare `genvar i;`, then write a `generate` block with a `for` loop whose body is a single `assign`. The loop runs from 0 to `WIDTH-1`. Do not forget the `begin : name` label.
+
+@@ hint
+Which input bit does `out[i]` take? Try it on paper for `WIDTH = 8`: `out[0]` takes `in[7]` and `out[7]` takes `in[0]`. The two indices always add up to the same number. Write that number in terms of `WIDTH`, not as a literal.
+
+In the testbench, a second instance costs four lines: its own `reg` for the input, `wire` for the output, the instance, and one more comparison inside the loop.
+
+@@ hint
+The loop body is `assign out[i] = in[WIDTH-1-i];`.
+
+For the testbench, add `bit_reverse #(.WIDTH(5)) dut5 (.in(in5), .out(out5));`, set `in5 = i;` in the same loop, and build its expected value with `for (k = 0; k < 5; k = k + 1) exp5[k] = in5[4 - k];`.

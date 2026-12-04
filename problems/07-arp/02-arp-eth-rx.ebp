@@ -1,0 +1,1960 @@
+@@ meta
+title: Receiving an ARP packet
+top: arp_eth_rx
+clock: clk
+time_limit: 3ms
+source: rtl/arp_eth_rx.v at DATA_WIDTH 8, without tkeep: the Ethernet header, the 28 bytes, error_header_early_termination and error_invalid_header; tests/interop/stack/arp_same_stream.py compares the two on every cycle.
+
+@@ lesson
+## From a parser to a receiver
+
+`arp_parse` read the 28 bytes and nothing else. Its input could never stall, it trusted every frame, and it ignored the Ethernet header in front. The ARP block of the stack needs more. To answer a request, it must know who sent the frame. It must not take the next frame while it is still busy with the last one. And it must not be fooled by a frame that was cut short, damaged on the wire, or written for some other kind of network.
+
+`rtl/arp_eth_rx.v` is that receiver. It takes a frame from the Ethernet layer, header and payload, and hands on the whole packet as fields with one handshake, `m_frame_valid` and `m_frame_ready`. The 28-byte `case` is the one you wrote; this problem is about everything around it.
+
+## Two phases, two ready signals
+
+The module is in one of two phases, read the Ethernet header or read the ARP packet, and it opens exactly one of its two inputs:
+
+```verilog
+if (read_eth_header_next) begin
+    s_eth_hdr_ready_next = !m_frame_valid_next;
+end else begin
+    s_eth_payload_axis_tready_next = 1'b1;
+end
+```
+
+The header input opens only when no packet is waiting at the output. The fields of the next frame would overwrite the waiting packet's fields, the same danger as in `eth_axis_rx`, and here it is avoided by not taking the next header at all. The payload input, on the other hand, is always open while a packet is read: the bytes go into registers, and nothing downstream can stall them.
+
+Taking the header keeps its three fields and starts the packet:
+
+```verilog
+if (s_eth_hdr_ready && s_eth_hdr_valid) begin
+    if (read_eth_header_reg) begin
+        store_eth_hdr = 1'b1;
+        ptr_next = 5'd0;
+        read_eth_header_next = 1'b0;
+        read_arp_header_next = 1'b1;
+    end
+end
+```
+
+`store_eth_hdr` copies `s_eth_src_mac` and the others in the clocked block. The source address is the one the reply will go to.
+
+## Ending the packet
+
+`read_arp_header_reg` stays set from the first payload byte to byte 27, and the `case` from [[01-arp-packet]] runs while it is set. After byte 27 the flag drops, and bytes that follow are padding: they are taken and nothing happens.
+
+The frame's `tlast` is where the module decides what the frame was. There are four outcomes, in this order:
+
+```verilog
+if (s_eth_payload_axis_tlast) begin
+    if (read_arp_header_next) begin
+        error_header_early_termination_next = 1'b1;
+    end else if (m_arp_hlen_next != 4'd6 || m_arp_plen_next != 4'd4) begin
+        error_invalid_header_next = 1'b1;
+    end else begin
+        m_frame_valid_next = !s_eth_payload_axis_tuser;
+    end
+    ptr_next = 5'd0;
+    read_eth_header_next = 1'b1;
+    read_arp_header_next = 1'b0;
+end
+```
+
+If the flag is still set, the frame ended inside the packet: an error pulse, and no packet. If the address lengths are not 6 and 4, the packet is not for Ethernet and IPv4: another error pulse. Otherwise the packet is handed on, unless `tuser` says the MAC found a bad FCS. A damaged frame gets no error pulse of its own here, because the MAC has already counted it.
+
+Note `_next` in two places. `read_arp_header_next` sees a packet that ends with byte 27 in this very cycle as complete. For the lengths, `_next` and `_reg` are the same at this point, because bytes 4 and 5 come long before the end of any whole packet; reading `_next` is simply the habit of this module.
+
+> **Key insight:** The checks are deliberately few. The types (`0001`, `0800`) and the operation are not checked here; the `arp` module decides what to do with them. The receiver only refuses what it cannot represent: a packet it did not see whole, or addresses of the wrong size.
+
+> **In the real code:** in `rtl/arp_eth_rx.v`, `s_eth_hdr_ready_reg` is left out of the reset, and our module leaves it out too, so that the two behave the same on every cycle after a reset. The bench `tests/interop/stack/arp_same_stream.py` compares them.
+
+## Testing it
+
+Your sender from the last stage gets a header in front: put up `s_eth_hdr_valid`, wait for `s_eth_hdr_ready`, drop it, and then send the payload bytes, each held until `s_eth_payload_axis_tready`:
+
+```verilog
+@(negedge clk);
+s_eth_hdr_valid = 1'b1;
+@(posedge clk);
+while (!s_eth_hdr_ready) @(posedge clk);
+@(negedge clk);
+s_eth_hdr_valid = 1'b0;
+```
+
+Record every packet taken, with the Ethernet source and the target address, in arrays, and count the pulses of `error_invalid_header`:
+
+```verilog
+always @(posedge clk) begin
+    if (m_frame_valid && m_frame_ready) begin
+        got_src[packets] = m_eth_src_mac;
+        got_tpa[packets] = m_arp_tpa;
+        packets = packets + 1;
+    end
+    if (error_invalid_header) n_invalid = n_invalid + 1;
+end
+```
+
+The running request from [[01-arp-packet]], padded to 46 bytes, is still the best first frame.
+
+**The plan for your testbench.** First the request: one packet, the Ethernet source `02:00:00:00:00:01` kept, a request for 192.168.1.128. Then the request with a protocol address length of 16: an error pulse, and no packet. Then the request marked bad with `tuser`: no packet. Last, hold `m_frame_ready` low while the request and then a second frame with another source and another last address byte arrive: when you release it, the first packet must still have its own fields, and the second must follow with its own.
+
+## Summary
+
+- `arp_eth_rx` reads the Ethernet header, then the 28-byte packet, and hands on the packet with one handshake.
+- It takes the next header only once the last packet was taken, which keeps the fields from being overwritten.
+- At `tlast` it flags a packet cut short or with address lengths other than 6 and 4, and passes on a whole one unless the MAC marked it bad.
+
+:::quiz
+A request arrives padded to 46 bytes. On which payload byte is `read_arp_header_reg` cleared, and on which is the decision about the packet made?
+:::answer
+It is cleared after byte 27 is taken (byte 27 is the last one read with it set). The decision is made on byte 45, the frame's `tlast`, after the 18 bytes of padding.
+:::
+
+@@ task
+Finish `arp_eth_rx`. The starter has the ports, the registers, the defaults, the 28-byte `case` of [[01-arp-packet]], the clocked block and the reset. Write the header handshake, the end of the frame, and the two ready signals.
+
+## The design
+
+Module `arp_eth_rx`:
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk`, `rst` | input | 1, 1 | clock and synchronous reset |
+| `s_eth_hdr_*`, `s_eth_dest_mac`, `s_eth_src_mac`, `s_eth_type`, `s_eth_payload_axis_*` | | | an ARP frame from the Ethernet layer |
+| `m_frame_valid`, `m_frame_ready` | output, input | 1, 1 | one handshake per packet |
+| `m_eth_dest_mac`, `m_eth_src_mac`, `m_eth_type` | output | 48, 48, 16 | the frame's Ethernet header |
+| `m_arp_htype` ... `m_arp_tpa` | output | as in [[01-arp-packet]] | the packet's fields |
+| `busy` | output | 1 | reading a packet |
+| `error_header_early_termination`, `error_invalid_header` | output | 1, 1 | one-cycle pulses |
+
+1. A header taken while `read_eth_header_reg` is set: `store_eth_hdr = 1`, `ptr_next = 0`, `read_eth_header_next = 0`, `read_arp_header_next = 1`.
+2. At a payload byte with `tlast`: if `read_arp_header_next` is still set, pulse `error_header_early_termination`; else if `m_arp_hlen_next` is not 6 or `m_arp_plen_next` not 4, pulse `error_invalid_header`; else `m_frame_valid_next = !s_eth_payload_axis_tuser`. Then `ptr_next = 0`, `read_eth_header_next = 1`, `read_arp_header_next = 0`.
+3. If `read_eth_header_next`: `s_eth_hdr_ready_next = !m_frame_valid_next`; otherwise `s_eth_payload_axis_tready_next = 1`.
+
+Why this module: it is the input of `arp`, which answers the PC's requests.
+
+## The testbench
+
+Module `tb`. A sender with the header handshake in front, a record of every packet taken, and counts of the error pulses. The planted bugs are:
+
+- a receiver that checks the hardware address length but not the protocol address length
+- a receiver that hands on packets from frames marked bad
+- a receiver that takes the next header while a packet waits to be taken
+- a receiver that ends the packet after byte 26
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arp_eth_rx (
+    input  wire        clk,
+    input  wire        rst,
+
+    // an ARP frame from the Ethernet frame layer
+    input  wire        s_eth_hdr_valid,
+    output wire        s_eth_hdr_ready,
+    input  wire [47:0] s_eth_dest_mac,
+    input  wire [47:0] s_eth_src_mac,
+    input  wire [15:0] s_eth_type,
+    input  wire [7:0]  s_eth_payload_axis_tdata,
+    input  wire        s_eth_payload_axis_tvalid,
+    output wire        s_eth_payload_axis_tready,
+    input  wire        s_eth_payload_axis_tlast,
+    input  wire        s_eth_payload_axis_tuser,
+
+    // the whole packet as fields, one handshake per frame
+    output wire        m_frame_valid,
+    input  wire        m_frame_ready,
+    output wire [47:0] m_eth_dest_mac,
+    output wire [47:0] m_eth_src_mac,
+    output wire [15:0] m_eth_type,
+    output wire [15:0] m_arp_htype,
+    output wire [15:0] m_arp_ptype,
+    output wire [7:0]  m_arp_hlen,
+    output wire [7:0]  m_arp_plen,
+    output wire [15:0] m_arp_oper,
+    output wire [47:0] m_arp_sha,
+    output wire [31:0] m_arp_spa,
+    output wire [47:0] m_arp_tha,
+    output wire [31:0] m_arp_tpa,
+
+    output wire        busy,
+    output wire        error_header_early_termination,
+    output wire        error_invalid_header
+);
+
+reg store_eth_hdr;
+
+reg read_eth_header_reg = 1'b1, read_eth_header_next;
+reg read_arp_header_reg = 1'b0, read_arp_header_next;
+reg [4:0] ptr_reg = 5'd0, ptr_next;
+
+reg s_eth_hdr_ready_reg = 1'b0, s_eth_hdr_ready_next;
+reg s_eth_payload_axis_tready_reg = 1'b0, s_eth_payload_axis_tready_next;
+
+reg m_frame_valid_reg = 1'b0, m_frame_valid_next;
+reg [47:0] m_eth_dest_mac_reg = 48'd0;
+reg [47:0] m_eth_src_mac_reg = 48'd0;
+reg [15:0] m_eth_type_reg = 16'd0;
+reg [15:0] m_arp_htype_reg = 16'd0, m_arp_htype_next;
+reg [15:0] m_arp_ptype_reg = 16'd0, m_arp_ptype_next;
+reg [7:0]  m_arp_hlen_reg = 8'd0, m_arp_hlen_next;
+reg [7:0]  m_arp_plen_reg = 8'd0, m_arp_plen_next;
+reg [15:0] m_arp_oper_reg = 16'd0, m_arp_oper_next;
+reg [47:0] m_arp_sha_reg = 48'd0, m_arp_sha_next;
+reg [31:0] m_arp_spa_reg = 32'd0, m_arp_spa_next;
+reg [47:0] m_arp_tha_reg = 48'd0, m_arp_tha_next;
+reg [31:0] m_arp_tpa_reg = 32'd0, m_arp_tpa_next;
+
+reg busy_reg = 1'b0;
+reg error_header_early_termination_reg = 1'b0, error_header_early_termination_next;
+reg error_invalid_header_reg = 1'b0, error_invalid_header_next;
+
+assign s_eth_hdr_ready = s_eth_hdr_ready_reg;
+assign s_eth_payload_axis_tready = s_eth_payload_axis_tready_reg;
+
+assign m_frame_valid = m_frame_valid_reg;
+assign m_eth_dest_mac = m_eth_dest_mac_reg;
+assign m_eth_src_mac = m_eth_src_mac_reg;
+assign m_eth_type = m_eth_type_reg;
+assign m_arp_htype = m_arp_htype_reg;
+assign m_arp_ptype = m_arp_ptype_reg;
+assign m_arp_hlen = m_arp_hlen_reg;
+assign m_arp_plen = m_arp_plen_reg;
+assign m_arp_oper = m_arp_oper_reg;
+assign m_arp_sha = m_arp_sha_reg;
+assign m_arp_spa = m_arp_spa_reg;
+assign m_arp_tha = m_arp_tha_reg;
+assign m_arp_tpa = m_arp_tpa_reg;
+
+assign busy = busy_reg;
+assign error_header_early_termination = error_header_early_termination_reg;
+assign error_invalid_header = error_invalid_header_reg;
+
+always @* begin
+    read_eth_header_next = read_eth_header_reg;
+    read_arp_header_next = read_arp_header_reg;
+    ptr_next = ptr_reg;
+
+    s_eth_hdr_ready_next = 1'b0;
+    s_eth_payload_axis_tready_next = 1'b0;
+
+    store_eth_hdr = 1'b0;
+
+    m_frame_valid_next = m_frame_valid_reg && !m_frame_ready;
+
+    m_arp_htype_next = m_arp_htype_reg;
+    m_arp_ptype_next = m_arp_ptype_reg;
+    m_arp_hlen_next = m_arp_hlen_reg;
+    m_arp_plen_next = m_arp_plen_reg;
+    m_arp_oper_next = m_arp_oper_reg;
+    m_arp_sha_next = m_arp_sha_reg;
+    m_arp_spa_next = m_arp_spa_reg;
+    m_arp_tha_next = m_arp_tha_reg;
+    m_arp_tpa_next = m_arp_tpa_reg;
+
+    error_header_early_termination_next = 1'b0;
+    error_invalid_header_next = 1'b0;
+
+    // Your code here: the Ethernet header handshake (keep the header, start reading the packet).
+
+    if (s_eth_payload_axis_tready && s_eth_payload_axis_tvalid) begin
+        if (read_arp_header_reg) begin
+            // one of the 28 bytes of the ARP packet
+            ptr_next = ptr_reg + 5'd1;
+            case (ptr_reg)
+                5'd0:  m_arp_htype_next[15:8] = s_eth_payload_axis_tdata;
+                5'd1:  m_arp_htype_next[7:0]  = s_eth_payload_axis_tdata;
+                5'd2:  m_arp_ptype_next[15:8] = s_eth_payload_axis_tdata;
+                5'd3:  m_arp_ptype_next[7:0]  = s_eth_payload_axis_tdata;
+                5'd4:  m_arp_hlen_next        = s_eth_payload_axis_tdata;
+                5'd5:  m_arp_plen_next        = s_eth_payload_axis_tdata;
+                5'd6:  m_arp_oper_next[15:8]  = s_eth_payload_axis_tdata;
+                5'd7:  m_arp_oper_next[7:0]   = s_eth_payload_axis_tdata;
+                5'd8:  m_arp_sha_next[47:40]  = s_eth_payload_axis_tdata;
+                5'd9:  m_arp_sha_next[39:32]  = s_eth_payload_axis_tdata;
+                5'd10: m_arp_sha_next[31:24]  = s_eth_payload_axis_tdata;
+                5'd11: m_arp_sha_next[23:16]  = s_eth_payload_axis_tdata;
+                5'd12: m_arp_sha_next[15:8]   = s_eth_payload_axis_tdata;
+                5'd13: m_arp_sha_next[7:0]    = s_eth_payload_axis_tdata;
+                5'd14: m_arp_spa_next[31:24]  = s_eth_payload_axis_tdata;
+                5'd15: m_arp_spa_next[23:16]  = s_eth_payload_axis_tdata;
+                5'd16: m_arp_spa_next[15:8]   = s_eth_payload_axis_tdata;
+                5'd17: m_arp_spa_next[7:0]    = s_eth_payload_axis_tdata;
+                5'd18: m_arp_tha_next[47:40]  = s_eth_payload_axis_tdata;
+                5'd19: m_arp_tha_next[39:32]  = s_eth_payload_axis_tdata;
+                5'd20: m_arp_tha_next[31:24]  = s_eth_payload_axis_tdata;
+                5'd21: m_arp_tha_next[23:16]  = s_eth_payload_axis_tdata;
+                5'd22: m_arp_tha_next[15:8]   = s_eth_payload_axis_tdata;
+                5'd23: m_arp_tha_next[7:0]    = s_eth_payload_axis_tdata;
+                5'd24: m_arp_tpa_next[31:24]  = s_eth_payload_axis_tdata;
+                5'd25: m_arp_tpa_next[23:16]  = s_eth_payload_axis_tdata;
+                5'd26: m_arp_tpa_next[15:8]   = s_eth_payload_axis_tdata;
+                5'd27: m_arp_tpa_next[7:0]    = s_eth_payload_axis_tdata;
+                default: ;
+            endcase
+            if (ptr_reg == 5'd27) begin
+                // the packet is complete; any padding after it is taken and ignored
+                read_arp_header_next = 1'b0;
+            end
+        end
+
+        // Your code here: at tlast, flag a frame cut short or with the wrong lengths, or hand the
+        // packet on unless tuser is set; then wait for the next header.
+    end
+
+    // Your code here: s_eth_hdr_ready_next while waiting for a header, otherwise
+    // s_eth_payload_axis_tready_next.
+end
+
+always @(posedge clk) begin
+    read_eth_header_reg <= read_eth_header_next;
+    read_arp_header_reg <= read_arp_header_next;
+    ptr_reg <= ptr_next;
+
+    s_eth_hdr_ready_reg <= s_eth_hdr_ready_next;
+    s_eth_payload_axis_tready_reg <= s_eth_payload_axis_tready_next;
+
+    m_frame_valid_reg <= m_frame_valid_next;
+
+    m_arp_htype_reg <= m_arp_htype_next;
+    m_arp_ptype_reg <= m_arp_ptype_next;
+    m_arp_hlen_reg <= m_arp_hlen_next;
+    m_arp_plen_reg <= m_arp_plen_next;
+    m_arp_oper_reg <= m_arp_oper_next;
+    m_arp_sha_reg <= m_arp_sha_next;
+    m_arp_spa_reg <= m_arp_spa_next;
+    m_arp_tha_reg <= m_arp_tha_next;
+    m_arp_tpa_reg <= m_arp_tpa_next;
+
+    error_header_early_termination_reg <= error_header_early_termination_next;
+    error_invalid_header_reg <= error_invalid_header_next;
+
+    busy_reg <= read_arp_header_next;
+
+    if (store_eth_hdr) begin
+        m_eth_dest_mac_reg <= s_eth_dest_mac;
+        m_eth_src_mac_reg <= s_eth_src_mac;
+        m_eth_type_reg <= s_eth_type;
+    end
+
+    // as in the real file, s_eth_hdr_ready_reg is left out of the reset
+    if (rst) begin
+        read_eth_header_reg <= 1'b1;
+        read_arp_header_reg <= 1'b0;
+        ptr_reg <= 5'd0;
+        s_eth_payload_axis_tready_reg <= 1'b0;
+        m_frame_valid_reg <= 1'b0;
+        busy_reg <= 1'b0;
+        error_header_early_termination_reg <= 1'b0;
+        error_invalid_header_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arp_eth_rx (
+    input  wire        clk,
+    input  wire        rst,
+
+    // an ARP frame from the Ethernet frame layer
+    input  wire        s_eth_hdr_valid,
+    output wire        s_eth_hdr_ready,
+    input  wire [47:0] s_eth_dest_mac,
+    input  wire [47:0] s_eth_src_mac,
+    input  wire [15:0] s_eth_type,
+    input  wire [7:0]  s_eth_payload_axis_tdata,
+    input  wire        s_eth_payload_axis_tvalid,
+    output wire        s_eth_payload_axis_tready,
+    input  wire        s_eth_payload_axis_tlast,
+    input  wire        s_eth_payload_axis_tuser,
+
+    // the whole packet as fields, one handshake per frame
+    output wire        m_frame_valid,
+    input  wire        m_frame_ready,
+    output wire [47:0] m_eth_dest_mac,
+    output wire [47:0] m_eth_src_mac,
+    output wire [15:0] m_eth_type,
+    output wire [15:0] m_arp_htype,
+    output wire [15:0] m_arp_ptype,
+    output wire [7:0]  m_arp_hlen,
+    output wire [7:0]  m_arp_plen,
+    output wire [15:0] m_arp_oper,
+    output wire [47:0] m_arp_sha,
+    output wire [31:0] m_arp_spa,
+    output wire [47:0] m_arp_tha,
+    output wire [31:0] m_arp_tpa,
+
+    output wire        busy,
+    output wire        error_header_early_termination,
+    output wire        error_invalid_header
+);
+
+reg store_eth_hdr;
+
+reg read_eth_header_reg = 1'b1, read_eth_header_next;
+reg read_arp_header_reg = 1'b0, read_arp_header_next;
+reg [4:0] ptr_reg = 5'd0, ptr_next;
+
+reg s_eth_hdr_ready_reg = 1'b0, s_eth_hdr_ready_next;
+reg s_eth_payload_axis_tready_reg = 1'b0, s_eth_payload_axis_tready_next;
+
+reg m_frame_valid_reg = 1'b0, m_frame_valid_next;
+reg [47:0] m_eth_dest_mac_reg = 48'd0;
+reg [47:0] m_eth_src_mac_reg = 48'd0;
+reg [15:0] m_eth_type_reg = 16'd0;
+reg [15:0] m_arp_htype_reg = 16'd0, m_arp_htype_next;
+reg [15:0] m_arp_ptype_reg = 16'd0, m_arp_ptype_next;
+reg [7:0]  m_arp_hlen_reg = 8'd0, m_arp_hlen_next;
+reg [7:0]  m_arp_plen_reg = 8'd0, m_arp_plen_next;
+reg [15:0] m_arp_oper_reg = 16'd0, m_arp_oper_next;
+reg [47:0] m_arp_sha_reg = 48'd0, m_arp_sha_next;
+reg [31:0] m_arp_spa_reg = 32'd0, m_arp_spa_next;
+reg [47:0] m_arp_tha_reg = 48'd0, m_arp_tha_next;
+reg [31:0] m_arp_tpa_reg = 32'd0, m_arp_tpa_next;
+
+reg busy_reg = 1'b0;
+reg error_header_early_termination_reg = 1'b0, error_header_early_termination_next;
+reg error_invalid_header_reg = 1'b0, error_invalid_header_next;
+
+assign s_eth_hdr_ready = s_eth_hdr_ready_reg;
+assign s_eth_payload_axis_tready = s_eth_payload_axis_tready_reg;
+
+assign m_frame_valid = m_frame_valid_reg;
+assign m_eth_dest_mac = m_eth_dest_mac_reg;
+assign m_eth_src_mac = m_eth_src_mac_reg;
+assign m_eth_type = m_eth_type_reg;
+assign m_arp_htype = m_arp_htype_reg;
+assign m_arp_ptype = m_arp_ptype_reg;
+assign m_arp_hlen = m_arp_hlen_reg;
+assign m_arp_plen = m_arp_plen_reg;
+assign m_arp_oper = m_arp_oper_reg;
+assign m_arp_sha = m_arp_sha_reg;
+assign m_arp_spa = m_arp_spa_reg;
+assign m_arp_tha = m_arp_tha_reg;
+assign m_arp_tpa = m_arp_tpa_reg;
+
+assign busy = busy_reg;
+assign error_header_early_termination = error_header_early_termination_reg;
+assign error_invalid_header = error_invalid_header_reg;
+
+always @* begin
+    read_eth_header_next = read_eth_header_reg;
+    read_arp_header_next = read_arp_header_reg;
+    ptr_next = ptr_reg;
+
+    s_eth_hdr_ready_next = 1'b0;
+    s_eth_payload_axis_tready_next = 1'b0;
+
+    store_eth_hdr = 1'b0;
+
+    m_frame_valid_next = m_frame_valid_reg && !m_frame_ready;
+
+    m_arp_htype_next = m_arp_htype_reg;
+    m_arp_ptype_next = m_arp_ptype_reg;
+    m_arp_hlen_next = m_arp_hlen_reg;
+    m_arp_plen_next = m_arp_plen_reg;
+    m_arp_oper_next = m_arp_oper_reg;
+    m_arp_sha_next = m_arp_sha_reg;
+    m_arp_spa_next = m_arp_spa_reg;
+    m_arp_tha_next = m_arp_tha_reg;
+    m_arp_tpa_next = m_arp_tpa_reg;
+
+    error_header_early_termination_next = 1'b0;
+    error_invalid_header_next = 1'b0;
+
+    if (s_eth_hdr_ready && s_eth_hdr_valid) begin
+        if (read_eth_header_reg) begin
+            // the Ethernet header: keep it, and read the ARP packet that follows
+            store_eth_hdr = 1'b1;
+            ptr_next = 5'd0;
+            read_eth_header_next = 1'b0;
+            read_arp_header_next = 1'b1;
+        end
+    end
+
+    if (s_eth_payload_axis_tready && s_eth_payload_axis_tvalid) begin
+        if (read_arp_header_reg) begin
+            // one of the 28 bytes of the ARP packet
+            ptr_next = ptr_reg + 5'd1;
+            case (ptr_reg)
+                5'd0:  m_arp_htype_next[15:8] = s_eth_payload_axis_tdata;
+                5'd1:  m_arp_htype_next[7:0]  = s_eth_payload_axis_tdata;
+                5'd2:  m_arp_ptype_next[15:8] = s_eth_payload_axis_tdata;
+                5'd3:  m_arp_ptype_next[7:0]  = s_eth_payload_axis_tdata;
+                5'd4:  m_arp_hlen_next        = s_eth_payload_axis_tdata;
+                5'd5:  m_arp_plen_next        = s_eth_payload_axis_tdata;
+                5'd6:  m_arp_oper_next[15:8]  = s_eth_payload_axis_tdata;
+                5'd7:  m_arp_oper_next[7:0]   = s_eth_payload_axis_tdata;
+                5'd8:  m_arp_sha_next[47:40]  = s_eth_payload_axis_tdata;
+                5'd9:  m_arp_sha_next[39:32]  = s_eth_payload_axis_tdata;
+                5'd10: m_arp_sha_next[31:24]  = s_eth_payload_axis_tdata;
+                5'd11: m_arp_sha_next[23:16]  = s_eth_payload_axis_tdata;
+                5'd12: m_arp_sha_next[15:8]   = s_eth_payload_axis_tdata;
+                5'd13: m_arp_sha_next[7:0]    = s_eth_payload_axis_tdata;
+                5'd14: m_arp_spa_next[31:24]  = s_eth_payload_axis_tdata;
+                5'd15: m_arp_spa_next[23:16]  = s_eth_payload_axis_tdata;
+                5'd16: m_arp_spa_next[15:8]   = s_eth_payload_axis_tdata;
+                5'd17: m_arp_spa_next[7:0]    = s_eth_payload_axis_tdata;
+                5'd18: m_arp_tha_next[47:40]  = s_eth_payload_axis_tdata;
+                5'd19: m_arp_tha_next[39:32]  = s_eth_payload_axis_tdata;
+                5'd20: m_arp_tha_next[31:24]  = s_eth_payload_axis_tdata;
+                5'd21: m_arp_tha_next[23:16]  = s_eth_payload_axis_tdata;
+                5'd22: m_arp_tha_next[15:8]   = s_eth_payload_axis_tdata;
+                5'd23: m_arp_tha_next[7:0]    = s_eth_payload_axis_tdata;
+                5'd24: m_arp_tpa_next[31:24]  = s_eth_payload_axis_tdata;
+                5'd25: m_arp_tpa_next[23:16]  = s_eth_payload_axis_tdata;
+                5'd26: m_arp_tpa_next[15:8]   = s_eth_payload_axis_tdata;
+                5'd27: m_arp_tpa_next[7:0]    = s_eth_payload_axis_tdata;
+                default: ;
+            endcase
+            if (ptr_reg == 5'd27) begin
+                // the packet is complete; any padding after it is taken and ignored
+                read_arp_header_next = 1'b0;
+            end
+        end
+
+        if (s_eth_payload_axis_tlast) begin
+            if (read_arp_header_next) begin
+                // the frame ended inside the packet
+                error_header_early_termination_next = 1'b1;
+            end else if (m_arp_hlen_next != 4'd6 || m_arp_plen_next != 4'd4) begin
+                // not an Ethernet address and an IPv4 address
+                error_invalid_header_next = 1'b1;
+            end else begin
+                // a whole packet: hand it on, unless the MAC marked the frame bad
+                m_frame_valid_next = !s_eth_payload_axis_tuser;
+            end
+            ptr_next = 5'd0;
+            read_eth_header_next = 1'b1;
+            read_arp_header_next = 1'b0;
+        end
+    end
+
+    if (read_eth_header_next) begin
+        // a new header only once the last packet was taken
+        s_eth_hdr_ready_next = !m_frame_valid_next;
+    end else begin
+        s_eth_payload_axis_tready_next = 1'b1;
+    end
+end
+
+always @(posedge clk) begin
+    read_eth_header_reg <= read_eth_header_next;
+    read_arp_header_reg <= read_arp_header_next;
+    ptr_reg <= ptr_next;
+
+    s_eth_hdr_ready_reg <= s_eth_hdr_ready_next;
+    s_eth_payload_axis_tready_reg <= s_eth_payload_axis_tready_next;
+
+    m_frame_valid_reg <= m_frame_valid_next;
+
+    m_arp_htype_reg <= m_arp_htype_next;
+    m_arp_ptype_reg <= m_arp_ptype_next;
+    m_arp_hlen_reg <= m_arp_hlen_next;
+    m_arp_plen_reg <= m_arp_plen_next;
+    m_arp_oper_reg <= m_arp_oper_next;
+    m_arp_sha_reg <= m_arp_sha_next;
+    m_arp_spa_reg <= m_arp_spa_next;
+    m_arp_tha_reg <= m_arp_tha_next;
+    m_arp_tpa_reg <= m_arp_tpa_next;
+
+    error_header_early_termination_reg <= error_header_early_termination_next;
+    error_invalid_header_reg <= error_invalid_header_next;
+
+    busy_reg <= read_arp_header_next;
+
+    if (store_eth_hdr) begin
+        m_eth_dest_mac_reg <= s_eth_dest_mac;
+        m_eth_src_mac_reg <= s_eth_src_mac;
+        m_eth_type_reg <= s_eth_type;
+    end
+
+    // as in the real file, s_eth_hdr_ready_reg is left out of the reset
+    if (rst) begin
+        read_eth_header_reg <= 1'b1;
+        read_arp_header_reg <= 1'b0;
+        ptr_reg <= 5'd0;
+        s_eth_payload_axis_tready_reg <= 1'b0;
+        m_frame_valid_reg <= 1'b0;
+        busy_reg <= 1'b0;
+        error_header_early_termination_reg <= 1'b0;
+        error_invalid_header_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+reg         s_eth_hdr_valid = 1'b0;
+wire        s_eth_hdr_ready;
+reg  [47:0] s_eth_src_mac = 48'd0;
+reg  [7:0]  s_eth_payload_axis_tdata = 8'd0;
+reg         s_eth_payload_axis_tvalid = 1'b0;
+wire        s_eth_payload_axis_tready;
+reg         s_eth_payload_axis_tlast = 1'b0;
+reg         s_eth_payload_axis_tuser = 1'b0;
+wire        m_frame_valid;
+reg         m_frame_ready = 1'b1;
+wire [47:0] m_eth_src_mac, m_arp_sha, m_arp_tha;
+wire [15:0] m_arp_oper;
+wire [31:0] m_arp_spa, m_arp_tpa;
+wire        error_header_early_termination, error_invalid_header;
+
+arp_eth_rx dut (
+    .clk(clk), .rst(rst),
+    .s_eth_hdr_valid(s_eth_hdr_valid), .s_eth_hdr_ready(s_eth_hdr_ready),
+    .s_eth_dest_mac(48'hFFFFFFFFFFFF), .s_eth_src_mac(s_eth_src_mac), .s_eth_type(16'h0806),
+    .s_eth_payload_axis_tdata(s_eth_payload_axis_tdata), .s_eth_payload_axis_tvalid(s_eth_payload_axis_tvalid),
+    .s_eth_payload_axis_tready(s_eth_payload_axis_tready), .s_eth_payload_axis_tlast(s_eth_payload_axis_tlast),
+    .s_eth_payload_axis_tuser(s_eth_payload_axis_tuser),
+    .m_frame_valid(m_frame_valid), .m_frame_ready(m_frame_ready),
+    .m_eth_dest_mac(), .m_eth_src_mac(m_eth_src_mac), .m_eth_type(),
+    .m_arp_htype(), .m_arp_ptype(), .m_arp_hlen(), .m_arp_plen(),
+    .m_arp_oper(m_arp_oper), .m_arp_sha(m_arp_sha), .m_arp_spa(m_arp_spa), .m_arp_tha(m_arp_tha), .m_arp_tpa(m_arp_tpa),
+    .busy(), .error_header_early_termination(error_header_early_termination),
+    .error_invalid_header(error_invalid_header)
+);
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer k, len;
+reg       bad = 1'b0;
+reg [7:0] frame [0:63];
+reg [223:0] request;
+
+// every packet taken, and every error pulse
+integer   packets = 0, n_invalid = 0;
+reg [47:0] got_src [0:7];
+reg [31:0] got_tpa [0:7];
+
+always @(posedge clk) begin
+    if (m_frame_valid && m_frame_ready) begin
+        got_src[packets] = m_eth_src_mac;
+        got_tpa[packets] = m_arp_tpa;
+        packets = packets + 1;
+    end
+    if (error_invalid_header) n_invalid = n_invalid + 1;
+end
+
+// the Ethernet header, then frame[0..len-1]; the last byte has tuser = bad
+task send;
+    begin
+        @(negedge clk);
+        s_eth_hdr_valid = 1'b1;
+        @(posedge clk);
+        while (!s_eth_hdr_ready) @(posedge clk);
+        @(negedge clk);
+        s_eth_hdr_valid = 1'b0;
+        for (k = 0; k < len; k = k + 1) begin
+            s_eth_payload_axis_tvalid = 1'b1;
+            s_eth_payload_axis_tdata = frame[k];
+            s_eth_payload_axis_tlast = (k == len - 1);
+            s_eth_payload_axis_tuser = bad && (k == len - 1);
+            @(posedge clk);
+            while (!s_eth_payload_axis_tready) @(posedge clk);
+            @(negedge clk);
+        end
+        s_eth_payload_axis_tvalid = 1'b0;
+        s_eth_payload_axis_tlast = 1'b0;
+        s_eth_payload_axis_tuser = 1'b0;
+    end
+endtask
+
+task the_request;   // the running request, padded to 46 bytes
+    begin
+        for (k = 0; k < 28; k = k + 1) frame[k] = request[223 - 8 * k -: 8];
+        for (k = 28; k < 46; k = k + 1) frame[k] = 8'h00;
+        len = 46;
+        bad = 1'b0;
+    end
+endtask
+
+task fail_if;
+    input bad_check;
+    input [8*60-1:0] what;
+    begin
+        if (bad_check) begin
+            errors = errors + 1;
+            $display("t=%0d ns: %0s", $time, what);
+        end
+    end
+endtask
+
+initial begin
+    #100000;
+    $display("TEST FAILED: timed out");
+    $finish;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    request = 224'h0001_0800_06_04_0001_020000000001_C0A80164_000000000000_C0A80180;
+    s_eth_src_mac = 48'h020000000001;
+    repeat (4) @(posedge clk);
+    @(negedge clk) rst = 1'b0;
+
+    // 1. the running request: one packet, with the Ethernet sender and the target address
+    the_request;
+    send;
+    repeat (3) @(posedge clk);
+    fail_if(packets != 1, "one packet for the request");
+    fail_if(got_src[0] !== 48'h020000000001, "the Ethernet source is kept");
+    fail_if(got_tpa[0] !== 32'hC0A80180 || m_arp_oper !== 16'h0001, "a request for 192.168.1.128");
+
+    // 2. a protocol address length of 16: an error, and no packet
+    the_request;
+    frame[5] = 8'd16;
+    send;
+    repeat (3) @(posedge clk);
+    fail_if(n_invalid != 1 || packets != 1, "plen 16 is an invalid header");
+
+    // 3. a frame the MAC marked bad: no packet
+    the_request;
+    bad = 1'b1;
+    send;
+    repeat (3) @(posedge clk);
+    fail_if(packets != 1, "no packet from a bad frame");
+
+    // 4. the packet is not taken while the next frame arrives: the first packet must keep its
+    //    fields, and the second follows
+    m_frame_ready = 1'b0;
+    fork
+        begin
+            the_request;
+            send;
+            s_eth_src_mac = 48'h0A0B0C0D0E0F;
+            frame[27] = 8'h99;
+            send;
+        end
+        begin
+            repeat (120) @(negedge clk);
+            m_frame_ready = 1'b1;
+        end
+    join
+    repeat (5) @(posedge clk);
+    fail_if(packets != 3, "both packets");
+    fail_if(got_src[1] !== 48'h020000000001 || got_tpa[1] !== 32'hC0A80180, "the held packet keeps its fields");
+    fail_if(got_src[2] !== 48'h0A0B0C0D0E0F || got_tpa[2] !== 32'hC0A80199, "then the second packet");
+
+    if (errors == 0) $display("TEST PASSED");
+    else $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The two flags make the phases explicit, and each phase opens one input. The header input waits for the output to be free, the payload input never waits, and the end of the frame is the one place where the frame is judged.
+
+- **The running request** checks the kept Ethernet source and the target address; the receiver that ends the packet after byte 26 never stores the last byte of the target address.
+- **The protocol length of 16** catches the receiver that checks only `hlen`.
+- **The frame marked bad** catches the one that ignores `tuser`.
+- **Holding `m_frame_ready` low** catches the receiver that takes the next header: the second frame's source address replaces the first while the first packet waits.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+reg         s_eth_hdr_valid = 1'b0;
+wire        s_eth_hdr_ready;
+reg  [47:0] s_eth_dest_mac = 48'd0;
+reg  [47:0] s_eth_src_mac = 48'd0;
+reg  [7:0]  s_eth_payload_axis_tdata = 8'd0;
+reg         s_eth_payload_axis_tvalid = 1'b0;
+wire        s_eth_payload_axis_tready;
+reg         s_eth_payload_axis_tlast = 1'b0;
+reg         s_eth_payload_axis_tuser = 1'b0;
+wire        m_frame_valid;
+reg         m_frame_ready = 1'b1;
+wire [47:0] m_eth_dest_mac, m_eth_src_mac, m_arp_sha, m_arp_tha;
+wire [15:0] m_eth_type, m_arp_htype, m_arp_ptype, m_arp_oper;
+wire [7:0]  m_arp_hlen, m_arp_plen;
+wire [31:0] m_arp_spa, m_arp_tpa;
+wire        busy, error_header_early_termination, error_invalid_header;
+
+arp_eth_rx dut (
+    .clk(clk), .rst(rst),
+    .s_eth_hdr_valid(s_eth_hdr_valid), .s_eth_hdr_ready(s_eth_hdr_ready),
+    .s_eth_dest_mac(s_eth_dest_mac), .s_eth_src_mac(s_eth_src_mac), .s_eth_type(16'h0806),
+    .s_eth_payload_axis_tdata(s_eth_payload_axis_tdata), .s_eth_payload_axis_tvalid(s_eth_payload_axis_tvalid),
+    .s_eth_payload_axis_tready(s_eth_payload_axis_tready), .s_eth_payload_axis_tlast(s_eth_payload_axis_tlast),
+    .s_eth_payload_axis_tuser(s_eth_payload_axis_tuser),
+    .m_frame_valid(m_frame_valid), .m_frame_ready(m_frame_ready),
+    .m_eth_dest_mac(m_eth_dest_mac), .m_eth_src_mac(m_eth_src_mac), .m_eth_type(m_eth_type),
+    .m_arp_htype(m_arp_htype), .m_arp_ptype(m_arp_ptype), .m_arp_hlen(m_arp_hlen), .m_arp_plen(m_arp_plen),
+    .m_arp_oper(m_arp_oper), .m_arp_sha(m_arp_sha), .m_arp_spa(m_arp_spa), .m_arp_tha(m_arp_tha), .m_arp_tpa(m_arp_tpa),
+    .busy(busy), .error_header_early_termination(error_header_early_termination),
+    .error_invalid_header(error_invalid_header)
+);
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer seed = 702;
+integer i, k, len;
+reg     gaps = 1'b0, random_ready = 1'b0;
+reg     bad;
+reg [7:0] frame [0:63];
+
+// what must come out: packets ({dest, src, 28 bytes}) in order, and counts of the two errors
+reg [319:0] exp [0:1023];
+integer     exp_wr = 0, exp_rd = 0;
+integer     exp_early = 0, exp_invalid = 0, got_early = 0, got_invalid = 0;
+
+task send;      // the Ethernet header, then frame[0..len-1]; the last byte has tuser = bad
+    begin
+        if (len < 28) exp_early = exp_early + 1;
+        else if (frame[4] != 8'd6 || frame[5] != 8'd4) exp_invalid = exp_invalid + 1;
+        else if (!bad) begin
+            exp[exp_wr][319:224] = {s_eth_dest_mac, s_eth_src_mac};
+            for (k = 0; k < 28; k = k + 1) exp[exp_wr][223 - 8 * k -: 8] = frame[k];
+            exp_wr = exp_wr + 1;
+        end
+        @(negedge clk);
+        s_eth_hdr_valid = 1'b1;
+        @(posedge clk);
+        while (!s_eth_hdr_ready) @(posedge clk);
+        @(negedge clk);
+        s_eth_hdr_valid = 1'b0;
+        for (k = 0; k < len; k = k + 1) begin
+            while (gaps && ($unsigned($random(seed)) % 4 == 0)) begin
+                s_eth_payload_axis_tvalid = 1'b0;
+                @(negedge clk);
+            end
+            s_eth_payload_axis_tvalid = 1'b1;
+            s_eth_payload_axis_tdata = frame[k];
+            s_eth_payload_axis_tlast = (k == len - 1);
+            s_eth_payload_axis_tuser = bad && (k == len - 1);
+            @(posedge clk);
+            while (!s_eth_payload_axis_tready) @(posedge clk);
+            @(negedge clk);
+        end
+        s_eth_payload_axis_tvalid = 1'b0;
+        s_eth_payload_axis_tlast = 1'b0;
+        s_eth_payload_axis_tuser = 1'b0;
+    end
+endtask
+
+task running_request;  // who has 192.168.1.128? tell 192.168.1.100, padded to 46 bytes
+    reg [223:0] p;
+    begin
+        p = 224'h0001_0800_06_04_0001_020000000001_C0A80164_000000000000_C0A80180;
+        for (k = 0; k < 28; k = k + 1) frame[k] = p[223 - 8 * k -: 8];
+        for (k = 28; k < 46; k = k + 1) frame[k] = 8'h00;
+        len = 46;
+        s_eth_dest_mac = 48'hFFFFFFFFFFFF;
+        s_eth_src_mac = 48'h020000000001;
+        bad = 1'b0;
+    end
+endtask
+
+always @(posedge clk) begin
+    if (!rst) begin
+        if (m_frame_valid && m_frame_ready) begin
+            if (exp_rd >= exp_wr) begin
+                errors = errors + 1;
+                if (errors <= 6) $display("t=%0d ns: a packet came out that should not have", $time);
+            end else begin
+                if ({m_eth_dest_mac, m_eth_src_mac, m_arp_htype, m_arp_ptype, m_arp_hlen, m_arp_plen, m_arp_oper,
+                     m_arp_sha, m_arp_spa, m_arp_tha, m_arp_tpa} !== exp[exp_rd] || m_eth_type !== 16'h0806) begin
+                    errors = errors + 1;
+                    if (errors <= 6)
+                        $display("t=%0d ns: packet %0d is %h, expected %h", $time, exp_rd,
+                                 {m_eth_dest_mac, m_eth_src_mac, m_arp_htype, m_arp_ptype, m_arp_hlen, m_arp_plen,
+                                  m_arp_oper, m_arp_sha, m_arp_spa, m_arp_tha, m_arp_tpa}, exp[exp_rd]);
+                end
+                exp_rd = exp_rd + 1;
+            end
+        end
+        if (error_header_early_termination) got_early = got_early + 1;
+        if (error_invalid_header) got_invalid = got_invalid + 1;
+    end
+end
+
+always @(negedge clk) begin
+    if (random_ready) m_frame_ready = ($unsigned($random(seed)) % 3) == 0;
+end
+
+task check_counts;
+    begin
+        if (exp_rd != exp_wr || got_early != exp_early || got_invalid != exp_invalid) begin
+            errors = errors + 1;
+            $display("t=%0d ns: packets %0d of %0d, cut short %0d of %0d, wrong lengths %0d of %0d", $time,
+                     exp_rd, exp_wr, got_early, exp_early, got_invalid, exp_invalid);
+        end
+    end
+endtask
+
+initial begin
+    #2000000;
+    $display("t=%0d ns: the module stopped taking frames", $time);
+    $display("TEST FAILED: timed out");
+    $finish;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (4) @(posedge clk);
+    @(negedge clk) rst = 1'b0;
+
+    // the running request, padded; then without padding
+    running_request; send;
+    running_request; len = 28; send;
+    // cut short at 27 bytes; a protocol address length of 16; a hardware length of 8; marked bad
+    running_request; len = 27; send;
+    running_request; frame[5] = 8'd16; send;
+    running_request; frame[4] = 8'd8; send;
+    running_request; bad = 1'b1; send;
+    repeat (10) @(posedge clk);
+    check_counts;
+
+    // the packet is not taken for a while, as the next frame arrives
+    m_frame_ready = 1'b0;
+    fork
+        begin
+            running_request; send;
+            running_request; s_eth_src_mac = 48'h0A0B0C0D0E0F; frame[17] = 8'h99; send;
+        end
+        begin
+            repeat (150) @(negedge clk);
+            m_frame_ready = 1'b1;
+        end
+    join
+    repeat (10) @(posedge clk);
+    check_counts;
+
+    // random frames of every length, random gaps, and a slow consumer
+    $dumpoff;
+    gaps = 1'b1;
+    random_ready = 1'b1;
+    for (i = 0; i < 300; i = i + 1) begin
+        len = ($unsigned($random(seed)) % 5 == 0) ? 1 + $unsigned($random(seed)) % 27 : 28 + $unsigned($random(seed)) % 30;
+        for (k = 0; k < len; k = k + 1) frame[k] = $random(seed);
+        frame[4] = ($unsigned($random(seed)) % 8 == 0) ? 8'd8 : 8'd6;
+        frame[5] = ($unsigned($random(seed)) % 8 == 0) ? 8'd16 : 8'd4;
+        s_eth_dest_mac = {$random(seed), $random(seed)};
+        s_eth_src_mac = {$random(seed), $random(seed)};
+        bad = ($unsigned($random(seed)) % 8) == 0;
+        send;
+    end
+    random_ready = 1'b0;
+    m_frame_ready = 1'b1;
+    repeat (20) @(posedge clk);
+    check_counts;
+
+    if (errors == 0) $display("TEST PASSED");
+    else $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ mutant The protocol address length is not checked
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arp_eth_rx (
+    input  wire        clk,
+    input  wire        rst,
+
+    // an ARP frame from the Ethernet frame layer
+    input  wire        s_eth_hdr_valid,
+    output wire        s_eth_hdr_ready,
+    input  wire [47:0] s_eth_dest_mac,
+    input  wire [47:0] s_eth_src_mac,
+    input  wire [15:0] s_eth_type,
+    input  wire [7:0]  s_eth_payload_axis_tdata,
+    input  wire        s_eth_payload_axis_tvalid,
+    output wire        s_eth_payload_axis_tready,
+    input  wire        s_eth_payload_axis_tlast,
+    input  wire        s_eth_payload_axis_tuser,
+
+    // the whole packet as fields, one handshake per frame
+    output wire        m_frame_valid,
+    input  wire        m_frame_ready,
+    output wire [47:0] m_eth_dest_mac,
+    output wire [47:0] m_eth_src_mac,
+    output wire [15:0] m_eth_type,
+    output wire [15:0] m_arp_htype,
+    output wire [15:0] m_arp_ptype,
+    output wire [7:0]  m_arp_hlen,
+    output wire [7:0]  m_arp_plen,
+    output wire [15:0] m_arp_oper,
+    output wire [47:0] m_arp_sha,
+    output wire [31:0] m_arp_spa,
+    output wire [47:0] m_arp_tha,
+    output wire [31:0] m_arp_tpa,
+
+    output wire        busy,
+    output wire        error_header_early_termination,
+    output wire        error_invalid_header
+);
+
+reg store_eth_hdr;
+
+reg read_eth_header_reg = 1'b1, read_eth_header_next;
+reg read_arp_header_reg = 1'b0, read_arp_header_next;
+reg [4:0] ptr_reg = 5'd0, ptr_next;
+
+reg s_eth_hdr_ready_reg = 1'b0, s_eth_hdr_ready_next;
+reg s_eth_payload_axis_tready_reg = 1'b0, s_eth_payload_axis_tready_next;
+
+reg m_frame_valid_reg = 1'b0, m_frame_valid_next;
+reg [47:0] m_eth_dest_mac_reg = 48'd0;
+reg [47:0] m_eth_src_mac_reg = 48'd0;
+reg [15:0] m_eth_type_reg = 16'd0;
+reg [15:0] m_arp_htype_reg = 16'd0, m_arp_htype_next;
+reg [15:0] m_arp_ptype_reg = 16'd0, m_arp_ptype_next;
+reg [7:0]  m_arp_hlen_reg = 8'd0, m_arp_hlen_next;
+reg [7:0]  m_arp_plen_reg = 8'd0, m_arp_plen_next;
+reg [15:0] m_arp_oper_reg = 16'd0, m_arp_oper_next;
+reg [47:0] m_arp_sha_reg = 48'd0, m_arp_sha_next;
+reg [31:0] m_arp_spa_reg = 32'd0, m_arp_spa_next;
+reg [47:0] m_arp_tha_reg = 48'd0, m_arp_tha_next;
+reg [31:0] m_arp_tpa_reg = 32'd0, m_arp_tpa_next;
+
+reg busy_reg = 1'b0;
+reg error_header_early_termination_reg = 1'b0, error_header_early_termination_next;
+reg error_invalid_header_reg = 1'b0, error_invalid_header_next;
+
+assign s_eth_hdr_ready = s_eth_hdr_ready_reg;
+assign s_eth_payload_axis_tready = s_eth_payload_axis_tready_reg;
+
+assign m_frame_valid = m_frame_valid_reg;
+assign m_eth_dest_mac = m_eth_dest_mac_reg;
+assign m_eth_src_mac = m_eth_src_mac_reg;
+assign m_eth_type = m_eth_type_reg;
+assign m_arp_htype = m_arp_htype_reg;
+assign m_arp_ptype = m_arp_ptype_reg;
+assign m_arp_hlen = m_arp_hlen_reg;
+assign m_arp_plen = m_arp_plen_reg;
+assign m_arp_oper = m_arp_oper_reg;
+assign m_arp_sha = m_arp_sha_reg;
+assign m_arp_spa = m_arp_spa_reg;
+assign m_arp_tha = m_arp_tha_reg;
+assign m_arp_tpa = m_arp_tpa_reg;
+
+assign busy = busy_reg;
+assign error_header_early_termination = error_header_early_termination_reg;
+assign error_invalid_header = error_invalid_header_reg;
+
+always @* begin
+    read_eth_header_next = read_eth_header_reg;
+    read_arp_header_next = read_arp_header_reg;
+    ptr_next = ptr_reg;
+
+    s_eth_hdr_ready_next = 1'b0;
+    s_eth_payload_axis_tready_next = 1'b0;
+
+    store_eth_hdr = 1'b0;
+
+    m_frame_valid_next = m_frame_valid_reg && !m_frame_ready;
+
+    m_arp_htype_next = m_arp_htype_reg;
+    m_arp_ptype_next = m_arp_ptype_reg;
+    m_arp_hlen_next = m_arp_hlen_reg;
+    m_arp_plen_next = m_arp_plen_reg;
+    m_arp_oper_next = m_arp_oper_reg;
+    m_arp_sha_next = m_arp_sha_reg;
+    m_arp_spa_next = m_arp_spa_reg;
+    m_arp_tha_next = m_arp_tha_reg;
+    m_arp_tpa_next = m_arp_tpa_reg;
+
+    error_header_early_termination_next = 1'b0;
+    error_invalid_header_next = 1'b0;
+
+    if (s_eth_hdr_ready && s_eth_hdr_valid) begin
+        if (read_eth_header_reg) begin
+            // the Ethernet header: keep it, and read the ARP packet that follows
+            store_eth_hdr = 1'b1;
+            ptr_next = 5'd0;
+            read_eth_header_next = 1'b0;
+            read_arp_header_next = 1'b1;
+        end
+    end
+
+    if (s_eth_payload_axis_tready && s_eth_payload_axis_tvalid) begin
+        if (read_arp_header_reg) begin
+            // one of the 28 bytes of the ARP packet
+            ptr_next = ptr_reg + 5'd1;
+            case (ptr_reg)
+                5'd0:  m_arp_htype_next[15:8] = s_eth_payload_axis_tdata;
+                5'd1:  m_arp_htype_next[7:0]  = s_eth_payload_axis_tdata;
+                5'd2:  m_arp_ptype_next[15:8] = s_eth_payload_axis_tdata;
+                5'd3:  m_arp_ptype_next[7:0]  = s_eth_payload_axis_tdata;
+                5'd4:  m_arp_hlen_next        = s_eth_payload_axis_tdata;
+                5'd5:  m_arp_plen_next        = s_eth_payload_axis_tdata;
+                5'd6:  m_arp_oper_next[15:8]  = s_eth_payload_axis_tdata;
+                5'd7:  m_arp_oper_next[7:0]   = s_eth_payload_axis_tdata;
+                5'd8:  m_arp_sha_next[47:40]  = s_eth_payload_axis_tdata;
+                5'd9:  m_arp_sha_next[39:32]  = s_eth_payload_axis_tdata;
+                5'd10: m_arp_sha_next[31:24]  = s_eth_payload_axis_tdata;
+                5'd11: m_arp_sha_next[23:16]  = s_eth_payload_axis_tdata;
+                5'd12: m_arp_sha_next[15:8]   = s_eth_payload_axis_tdata;
+                5'd13: m_arp_sha_next[7:0]    = s_eth_payload_axis_tdata;
+                5'd14: m_arp_spa_next[31:24]  = s_eth_payload_axis_tdata;
+                5'd15: m_arp_spa_next[23:16]  = s_eth_payload_axis_tdata;
+                5'd16: m_arp_spa_next[15:8]   = s_eth_payload_axis_tdata;
+                5'd17: m_arp_spa_next[7:0]    = s_eth_payload_axis_tdata;
+                5'd18: m_arp_tha_next[47:40]  = s_eth_payload_axis_tdata;
+                5'd19: m_arp_tha_next[39:32]  = s_eth_payload_axis_tdata;
+                5'd20: m_arp_tha_next[31:24]  = s_eth_payload_axis_tdata;
+                5'd21: m_arp_tha_next[23:16]  = s_eth_payload_axis_tdata;
+                5'd22: m_arp_tha_next[15:8]   = s_eth_payload_axis_tdata;
+                5'd23: m_arp_tha_next[7:0]    = s_eth_payload_axis_tdata;
+                5'd24: m_arp_tpa_next[31:24]  = s_eth_payload_axis_tdata;
+                5'd25: m_arp_tpa_next[23:16]  = s_eth_payload_axis_tdata;
+                5'd26: m_arp_tpa_next[15:8]   = s_eth_payload_axis_tdata;
+                5'd27: m_arp_tpa_next[7:0]    = s_eth_payload_axis_tdata;
+                default: ;
+            endcase
+            if (ptr_reg == 5'd27) begin
+                // the packet is complete; any padding after it is taken and ignored
+                read_arp_header_next = 1'b0;
+            end
+        end
+
+        if (s_eth_payload_axis_tlast) begin
+            if (read_arp_header_next) begin
+                // the frame ended inside the packet
+                error_header_early_termination_next = 1'b1;
+            end else if (m_arp_hlen_next != 4'd6) begin
+                // not an Ethernet address and an IPv4 address
+                error_invalid_header_next = 1'b1;
+            end else begin
+                // a whole packet: hand it on, unless the MAC marked the frame bad
+                m_frame_valid_next = !s_eth_payload_axis_tuser;
+            end
+            ptr_next = 5'd0;
+            read_eth_header_next = 1'b1;
+            read_arp_header_next = 1'b0;
+        end
+    end
+
+    if (read_eth_header_next) begin
+        // a new header only once the last packet was taken
+        s_eth_hdr_ready_next = !m_frame_valid_next;
+    end else begin
+        s_eth_payload_axis_tready_next = 1'b1;
+    end
+end
+
+always @(posedge clk) begin
+    read_eth_header_reg <= read_eth_header_next;
+    read_arp_header_reg <= read_arp_header_next;
+    ptr_reg <= ptr_next;
+
+    s_eth_hdr_ready_reg <= s_eth_hdr_ready_next;
+    s_eth_payload_axis_tready_reg <= s_eth_payload_axis_tready_next;
+
+    m_frame_valid_reg <= m_frame_valid_next;
+
+    m_arp_htype_reg <= m_arp_htype_next;
+    m_arp_ptype_reg <= m_arp_ptype_next;
+    m_arp_hlen_reg <= m_arp_hlen_next;
+    m_arp_plen_reg <= m_arp_plen_next;
+    m_arp_oper_reg <= m_arp_oper_next;
+    m_arp_sha_reg <= m_arp_sha_next;
+    m_arp_spa_reg <= m_arp_spa_next;
+    m_arp_tha_reg <= m_arp_tha_next;
+    m_arp_tpa_reg <= m_arp_tpa_next;
+
+    error_header_early_termination_reg <= error_header_early_termination_next;
+    error_invalid_header_reg <= error_invalid_header_next;
+
+    busy_reg <= read_arp_header_next;
+
+    if (store_eth_hdr) begin
+        m_eth_dest_mac_reg <= s_eth_dest_mac;
+        m_eth_src_mac_reg <= s_eth_src_mac;
+        m_eth_type_reg <= s_eth_type;
+    end
+
+    // as in the real file, s_eth_hdr_ready_reg is left out of the reset
+    if (rst) begin
+        read_eth_header_reg <= 1'b1;
+        read_arp_header_reg <= 1'b0;
+        ptr_reg <= 5'd0;
+        s_eth_payload_axis_tready_reg <= 1'b0;
+        m_frame_valid_reg <= 1'b0;
+        busy_reg <= 1'b0;
+        error_header_early_termination_reg <= 1'b0;
+        error_invalid_header_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Packets from frames marked bad are handed on
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arp_eth_rx (
+    input  wire        clk,
+    input  wire        rst,
+
+    // an ARP frame from the Ethernet frame layer
+    input  wire        s_eth_hdr_valid,
+    output wire        s_eth_hdr_ready,
+    input  wire [47:0] s_eth_dest_mac,
+    input  wire [47:0] s_eth_src_mac,
+    input  wire [15:0] s_eth_type,
+    input  wire [7:0]  s_eth_payload_axis_tdata,
+    input  wire        s_eth_payload_axis_tvalid,
+    output wire        s_eth_payload_axis_tready,
+    input  wire        s_eth_payload_axis_tlast,
+    input  wire        s_eth_payload_axis_tuser,
+
+    // the whole packet as fields, one handshake per frame
+    output wire        m_frame_valid,
+    input  wire        m_frame_ready,
+    output wire [47:0] m_eth_dest_mac,
+    output wire [47:0] m_eth_src_mac,
+    output wire [15:0] m_eth_type,
+    output wire [15:0] m_arp_htype,
+    output wire [15:0] m_arp_ptype,
+    output wire [7:0]  m_arp_hlen,
+    output wire [7:0]  m_arp_plen,
+    output wire [15:0] m_arp_oper,
+    output wire [47:0] m_arp_sha,
+    output wire [31:0] m_arp_spa,
+    output wire [47:0] m_arp_tha,
+    output wire [31:0] m_arp_tpa,
+
+    output wire        busy,
+    output wire        error_header_early_termination,
+    output wire        error_invalid_header
+);
+
+reg store_eth_hdr;
+
+reg read_eth_header_reg = 1'b1, read_eth_header_next;
+reg read_arp_header_reg = 1'b0, read_arp_header_next;
+reg [4:0] ptr_reg = 5'd0, ptr_next;
+
+reg s_eth_hdr_ready_reg = 1'b0, s_eth_hdr_ready_next;
+reg s_eth_payload_axis_tready_reg = 1'b0, s_eth_payload_axis_tready_next;
+
+reg m_frame_valid_reg = 1'b0, m_frame_valid_next;
+reg [47:0] m_eth_dest_mac_reg = 48'd0;
+reg [47:0] m_eth_src_mac_reg = 48'd0;
+reg [15:0] m_eth_type_reg = 16'd0;
+reg [15:0] m_arp_htype_reg = 16'd0, m_arp_htype_next;
+reg [15:0] m_arp_ptype_reg = 16'd0, m_arp_ptype_next;
+reg [7:0]  m_arp_hlen_reg = 8'd0, m_arp_hlen_next;
+reg [7:0]  m_arp_plen_reg = 8'd0, m_arp_plen_next;
+reg [15:0] m_arp_oper_reg = 16'd0, m_arp_oper_next;
+reg [47:0] m_arp_sha_reg = 48'd0, m_arp_sha_next;
+reg [31:0] m_arp_spa_reg = 32'd0, m_arp_spa_next;
+reg [47:0] m_arp_tha_reg = 48'd0, m_arp_tha_next;
+reg [31:0] m_arp_tpa_reg = 32'd0, m_arp_tpa_next;
+
+reg busy_reg = 1'b0;
+reg error_header_early_termination_reg = 1'b0, error_header_early_termination_next;
+reg error_invalid_header_reg = 1'b0, error_invalid_header_next;
+
+assign s_eth_hdr_ready = s_eth_hdr_ready_reg;
+assign s_eth_payload_axis_tready = s_eth_payload_axis_tready_reg;
+
+assign m_frame_valid = m_frame_valid_reg;
+assign m_eth_dest_mac = m_eth_dest_mac_reg;
+assign m_eth_src_mac = m_eth_src_mac_reg;
+assign m_eth_type = m_eth_type_reg;
+assign m_arp_htype = m_arp_htype_reg;
+assign m_arp_ptype = m_arp_ptype_reg;
+assign m_arp_hlen = m_arp_hlen_reg;
+assign m_arp_plen = m_arp_plen_reg;
+assign m_arp_oper = m_arp_oper_reg;
+assign m_arp_sha = m_arp_sha_reg;
+assign m_arp_spa = m_arp_spa_reg;
+assign m_arp_tha = m_arp_tha_reg;
+assign m_arp_tpa = m_arp_tpa_reg;
+
+assign busy = busy_reg;
+assign error_header_early_termination = error_header_early_termination_reg;
+assign error_invalid_header = error_invalid_header_reg;
+
+always @* begin
+    read_eth_header_next = read_eth_header_reg;
+    read_arp_header_next = read_arp_header_reg;
+    ptr_next = ptr_reg;
+
+    s_eth_hdr_ready_next = 1'b0;
+    s_eth_payload_axis_tready_next = 1'b0;
+
+    store_eth_hdr = 1'b0;
+
+    m_frame_valid_next = m_frame_valid_reg && !m_frame_ready;
+
+    m_arp_htype_next = m_arp_htype_reg;
+    m_arp_ptype_next = m_arp_ptype_reg;
+    m_arp_hlen_next = m_arp_hlen_reg;
+    m_arp_plen_next = m_arp_plen_reg;
+    m_arp_oper_next = m_arp_oper_reg;
+    m_arp_sha_next = m_arp_sha_reg;
+    m_arp_spa_next = m_arp_spa_reg;
+    m_arp_tha_next = m_arp_tha_reg;
+    m_arp_tpa_next = m_arp_tpa_reg;
+
+    error_header_early_termination_next = 1'b0;
+    error_invalid_header_next = 1'b0;
+
+    if (s_eth_hdr_ready && s_eth_hdr_valid) begin
+        if (read_eth_header_reg) begin
+            // the Ethernet header: keep it, and read the ARP packet that follows
+            store_eth_hdr = 1'b1;
+            ptr_next = 5'd0;
+            read_eth_header_next = 1'b0;
+            read_arp_header_next = 1'b1;
+        end
+    end
+
+    if (s_eth_payload_axis_tready && s_eth_payload_axis_tvalid) begin
+        if (read_arp_header_reg) begin
+            // one of the 28 bytes of the ARP packet
+            ptr_next = ptr_reg + 5'd1;
+            case (ptr_reg)
+                5'd0:  m_arp_htype_next[15:8] = s_eth_payload_axis_tdata;
+                5'd1:  m_arp_htype_next[7:0]  = s_eth_payload_axis_tdata;
+                5'd2:  m_arp_ptype_next[15:8] = s_eth_payload_axis_tdata;
+                5'd3:  m_arp_ptype_next[7:0]  = s_eth_payload_axis_tdata;
+                5'd4:  m_arp_hlen_next        = s_eth_payload_axis_tdata;
+                5'd5:  m_arp_plen_next        = s_eth_payload_axis_tdata;
+                5'd6:  m_arp_oper_next[15:8]  = s_eth_payload_axis_tdata;
+                5'd7:  m_arp_oper_next[7:0]   = s_eth_payload_axis_tdata;
+                5'd8:  m_arp_sha_next[47:40]  = s_eth_payload_axis_tdata;
+                5'd9:  m_arp_sha_next[39:32]  = s_eth_payload_axis_tdata;
+                5'd10: m_arp_sha_next[31:24]  = s_eth_payload_axis_tdata;
+                5'd11: m_arp_sha_next[23:16]  = s_eth_payload_axis_tdata;
+                5'd12: m_arp_sha_next[15:8]   = s_eth_payload_axis_tdata;
+                5'd13: m_arp_sha_next[7:0]    = s_eth_payload_axis_tdata;
+                5'd14: m_arp_spa_next[31:24]  = s_eth_payload_axis_tdata;
+                5'd15: m_arp_spa_next[23:16]  = s_eth_payload_axis_tdata;
+                5'd16: m_arp_spa_next[15:8]   = s_eth_payload_axis_tdata;
+                5'd17: m_arp_spa_next[7:0]    = s_eth_payload_axis_tdata;
+                5'd18: m_arp_tha_next[47:40]  = s_eth_payload_axis_tdata;
+                5'd19: m_arp_tha_next[39:32]  = s_eth_payload_axis_tdata;
+                5'd20: m_arp_tha_next[31:24]  = s_eth_payload_axis_tdata;
+                5'd21: m_arp_tha_next[23:16]  = s_eth_payload_axis_tdata;
+                5'd22: m_arp_tha_next[15:8]   = s_eth_payload_axis_tdata;
+                5'd23: m_arp_tha_next[7:0]    = s_eth_payload_axis_tdata;
+                5'd24: m_arp_tpa_next[31:24]  = s_eth_payload_axis_tdata;
+                5'd25: m_arp_tpa_next[23:16]  = s_eth_payload_axis_tdata;
+                5'd26: m_arp_tpa_next[15:8]   = s_eth_payload_axis_tdata;
+                5'd27: m_arp_tpa_next[7:0]    = s_eth_payload_axis_tdata;
+                default: ;
+            endcase
+            if (ptr_reg == 5'd27) begin
+                // the packet is complete; any padding after it is taken and ignored
+                read_arp_header_next = 1'b0;
+            end
+        end
+
+        if (s_eth_payload_axis_tlast) begin
+            if (read_arp_header_next) begin
+                // the frame ended inside the packet
+                error_header_early_termination_next = 1'b1;
+            end else if (m_arp_hlen_next != 4'd6 || m_arp_plen_next != 4'd4) begin
+                // not an Ethernet address and an IPv4 address
+                error_invalid_header_next = 1'b1;
+            end else begin
+                // a whole packet: hand it on, unless the MAC marked the frame bad
+                m_frame_valid_next = 1'b1;
+            end
+            ptr_next = 5'd0;
+            read_eth_header_next = 1'b1;
+            read_arp_header_next = 1'b0;
+        end
+    end
+
+    if (read_eth_header_next) begin
+        // a new header only once the last packet was taken
+        s_eth_hdr_ready_next = !m_frame_valid_next;
+    end else begin
+        s_eth_payload_axis_tready_next = 1'b1;
+    end
+end
+
+always @(posedge clk) begin
+    read_eth_header_reg <= read_eth_header_next;
+    read_arp_header_reg <= read_arp_header_next;
+    ptr_reg <= ptr_next;
+
+    s_eth_hdr_ready_reg <= s_eth_hdr_ready_next;
+    s_eth_payload_axis_tready_reg <= s_eth_payload_axis_tready_next;
+
+    m_frame_valid_reg <= m_frame_valid_next;
+
+    m_arp_htype_reg <= m_arp_htype_next;
+    m_arp_ptype_reg <= m_arp_ptype_next;
+    m_arp_hlen_reg <= m_arp_hlen_next;
+    m_arp_plen_reg <= m_arp_plen_next;
+    m_arp_oper_reg <= m_arp_oper_next;
+    m_arp_sha_reg <= m_arp_sha_next;
+    m_arp_spa_reg <= m_arp_spa_next;
+    m_arp_tha_reg <= m_arp_tha_next;
+    m_arp_tpa_reg <= m_arp_tpa_next;
+
+    error_header_early_termination_reg <= error_header_early_termination_next;
+    error_invalid_header_reg <= error_invalid_header_next;
+
+    busy_reg <= read_arp_header_next;
+
+    if (store_eth_hdr) begin
+        m_eth_dest_mac_reg <= s_eth_dest_mac;
+        m_eth_src_mac_reg <= s_eth_src_mac;
+        m_eth_type_reg <= s_eth_type;
+    end
+
+    // as in the real file, s_eth_hdr_ready_reg is left out of the reset
+    if (rst) begin
+        read_eth_header_reg <= 1'b1;
+        read_arp_header_reg <= 1'b0;
+        ptr_reg <= 5'd0;
+        s_eth_payload_axis_tready_reg <= 1'b0;
+        m_frame_valid_reg <= 1'b0;
+        busy_reg <= 1'b0;
+        error_header_early_termination_reg <= 1'b0;
+        error_invalid_header_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The next header is taken while a packet waits to be taken
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arp_eth_rx (
+    input  wire        clk,
+    input  wire        rst,
+
+    // an ARP frame from the Ethernet frame layer
+    input  wire        s_eth_hdr_valid,
+    output wire        s_eth_hdr_ready,
+    input  wire [47:0] s_eth_dest_mac,
+    input  wire [47:0] s_eth_src_mac,
+    input  wire [15:0] s_eth_type,
+    input  wire [7:0]  s_eth_payload_axis_tdata,
+    input  wire        s_eth_payload_axis_tvalid,
+    output wire        s_eth_payload_axis_tready,
+    input  wire        s_eth_payload_axis_tlast,
+    input  wire        s_eth_payload_axis_tuser,
+
+    // the whole packet as fields, one handshake per frame
+    output wire        m_frame_valid,
+    input  wire        m_frame_ready,
+    output wire [47:0] m_eth_dest_mac,
+    output wire [47:0] m_eth_src_mac,
+    output wire [15:0] m_eth_type,
+    output wire [15:0] m_arp_htype,
+    output wire [15:0] m_arp_ptype,
+    output wire [7:0]  m_arp_hlen,
+    output wire [7:0]  m_arp_plen,
+    output wire [15:0] m_arp_oper,
+    output wire [47:0] m_arp_sha,
+    output wire [31:0] m_arp_spa,
+    output wire [47:0] m_arp_tha,
+    output wire [31:0] m_arp_tpa,
+
+    output wire        busy,
+    output wire        error_header_early_termination,
+    output wire        error_invalid_header
+);
+
+reg store_eth_hdr;
+
+reg read_eth_header_reg = 1'b1, read_eth_header_next;
+reg read_arp_header_reg = 1'b0, read_arp_header_next;
+reg [4:0] ptr_reg = 5'd0, ptr_next;
+
+reg s_eth_hdr_ready_reg = 1'b0, s_eth_hdr_ready_next;
+reg s_eth_payload_axis_tready_reg = 1'b0, s_eth_payload_axis_tready_next;
+
+reg m_frame_valid_reg = 1'b0, m_frame_valid_next;
+reg [47:0] m_eth_dest_mac_reg = 48'd0;
+reg [47:0] m_eth_src_mac_reg = 48'd0;
+reg [15:0] m_eth_type_reg = 16'd0;
+reg [15:0] m_arp_htype_reg = 16'd0, m_arp_htype_next;
+reg [15:0] m_arp_ptype_reg = 16'd0, m_arp_ptype_next;
+reg [7:0]  m_arp_hlen_reg = 8'd0, m_arp_hlen_next;
+reg [7:0]  m_arp_plen_reg = 8'd0, m_arp_plen_next;
+reg [15:0] m_arp_oper_reg = 16'd0, m_arp_oper_next;
+reg [47:0] m_arp_sha_reg = 48'd0, m_arp_sha_next;
+reg [31:0] m_arp_spa_reg = 32'd0, m_arp_spa_next;
+reg [47:0] m_arp_tha_reg = 48'd0, m_arp_tha_next;
+reg [31:0] m_arp_tpa_reg = 32'd0, m_arp_tpa_next;
+
+reg busy_reg = 1'b0;
+reg error_header_early_termination_reg = 1'b0, error_header_early_termination_next;
+reg error_invalid_header_reg = 1'b0, error_invalid_header_next;
+
+assign s_eth_hdr_ready = s_eth_hdr_ready_reg;
+assign s_eth_payload_axis_tready = s_eth_payload_axis_tready_reg;
+
+assign m_frame_valid = m_frame_valid_reg;
+assign m_eth_dest_mac = m_eth_dest_mac_reg;
+assign m_eth_src_mac = m_eth_src_mac_reg;
+assign m_eth_type = m_eth_type_reg;
+assign m_arp_htype = m_arp_htype_reg;
+assign m_arp_ptype = m_arp_ptype_reg;
+assign m_arp_hlen = m_arp_hlen_reg;
+assign m_arp_plen = m_arp_plen_reg;
+assign m_arp_oper = m_arp_oper_reg;
+assign m_arp_sha = m_arp_sha_reg;
+assign m_arp_spa = m_arp_spa_reg;
+assign m_arp_tha = m_arp_tha_reg;
+assign m_arp_tpa = m_arp_tpa_reg;
+
+assign busy = busy_reg;
+assign error_header_early_termination = error_header_early_termination_reg;
+assign error_invalid_header = error_invalid_header_reg;
+
+always @* begin
+    read_eth_header_next = read_eth_header_reg;
+    read_arp_header_next = read_arp_header_reg;
+    ptr_next = ptr_reg;
+
+    s_eth_hdr_ready_next = 1'b0;
+    s_eth_payload_axis_tready_next = 1'b0;
+
+    store_eth_hdr = 1'b0;
+
+    m_frame_valid_next = m_frame_valid_reg && !m_frame_ready;
+
+    m_arp_htype_next = m_arp_htype_reg;
+    m_arp_ptype_next = m_arp_ptype_reg;
+    m_arp_hlen_next = m_arp_hlen_reg;
+    m_arp_plen_next = m_arp_plen_reg;
+    m_arp_oper_next = m_arp_oper_reg;
+    m_arp_sha_next = m_arp_sha_reg;
+    m_arp_spa_next = m_arp_spa_reg;
+    m_arp_tha_next = m_arp_tha_reg;
+    m_arp_tpa_next = m_arp_tpa_reg;
+
+    error_header_early_termination_next = 1'b0;
+    error_invalid_header_next = 1'b0;
+
+    if (s_eth_hdr_ready && s_eth_hdr_valid) begin
+        if (read_eth_header_reg) begin
+            // the Ethernet header: keep it, and read the ARP packet that follows
+            store_eth_hdr = 1'b1;
+            ptr_next = 5'd0;
+            read_eth_header_next = 1'b0;
+            read_arp_header_next = 1'b1;
+        end
+    end
+
+    if (s_eth_payload_axis_tready && s_eth_payload_axis_tvalid) begin
+        if (read_arp_header_reg) begin
+            // one of the 28 bytes of the ARP packet
+            ptr_next = ptr_reg + 5'd1;
+            case (ptr_reg)
+                5'd0:  m_arp_htype_next[15:8] = s_eth_payload_axis_tdata;
+                5'd1:  m_arp_htype_next[7:0]  = s_eth_payload_axis_tdata;
+                5'd2:  m_arp_ptype_next[15:8] = s_eth_payload_axis_tdata;
+                5'd3:  m_arp_ptype_next[7:0]  = s_eth_payload_axis_tdata;
+                5'd4:  m_arp_hlen_next        = s_eth_payload_axis_tdata;
+                5'd5:  m_arp_plen_next        = s_eth_payload_axis_tdata;
+                5'd6:  m_arp_oper_next[15:8]  = s_eth_payload_axis_tdata;
+                5'd7:  m_arp_oper_next[7:0]   = s_eth_payload_axis_tdata;
+                5'd8:  m_arp_sha_next[47:40]  = s_eth_payload_axis_tdata;
+                5'd9:  m_arp_sha_next[39:32]  = s_eth_payload_axis_tdata;
+                5'd10: m_arp_sha_next[31:24]  = s_eth_payload_axis_tdata;
+                5'd11: m_arp_sha_next[23:16]  = s_eth_payload_axis_tdata;
+                5'd12: m_arp_sha_next[15:8]   = s_eth_payload_axis_tdata;
+                5'd13: m_arp_sha_next[7:0]    = s_eth_payload_axis_tdata;
+                5'd14: m_arp_spa_next[31:24]  = s_eth_payload_axis_tdata;
+                5'd15: m_arp_spa_next[23:16]  = s_eth_payload_axis_tdata;
+                5'd16: m_arp_spa_next[15:8]   = s_eth_payload_axis_tdata;
+                5'd17: m_arp_spa_next[7:0]    = s_eth_payload_axis_tdata;
+                5'd18: m_arp_tha_next[47:40]  = s_eth_payload_axis_tdata;
+                5'd19: m_arp_tha_next[39:32]  = s_eth_payload_axis_tdata;
+                5'd20: m_arp_tha_next[31:24]  = s_eth_payload_axis_tdata;
+                5'd21: m_arp_tha_next[23:16]  = s_eth_payload_axis_tdata;
+                5'd22: m_arp_tha_next[15:8]   = s_eth_payload_axis_tdata;
+                5'd23: m_arp_tha_next[7:0]    = s_eth_payload_axis_tdata;
+                5'd24: m_arp_tpa_next[31:24]  = s_eth_payload_axis_tdata;
+                5'd25: m_arp_tpa_next[23:16]  = s_eth_payload_axis_tdata;
+                5'd26: m_arp_tpa_next[15:8]   = s_eth_payload_axis_tdata;
+                5'd27: m_arp_tpa_next[7:0]    = s_eth_payload_axis_tdata;
+                default: ;
+            endcase
+            if (ptr_reg == 5'd27) begin
+                // the packet is complete; any padding after it is taken and ignored
+                read_arp_header_next = 1'b0;
+            end
+        end
+
+        if (s_eth_payload_axis_tlast) begin
+            if (read_arp_header_next) begin
+                // the frame ended inside the packet
+                error_header_early_termination_next = 1'b1;
+            end else if (m_arp_hlen_next != 4'd6 || m_arp_plen_next != 4'd4) begin
+                // not an Ethernet address and an IPv4 address
+                error_invalid_header_next = 1'b1;
+            end else begin
+                // a whole packet: hand it on, unless the MAC marked the frame bad
+                m_frame_valid_next = !s_eth_payload_axis_tuser;
+            end
+            ptr_next = 5'd0;
+            read_eth_header_next = 1'b1;
+            read_arp_header_next = 1'b0;
+        end
+    end
+
+    if (read_eth_header_next) begin
+        // a new header only once the last packet was taken
+        s_eth_hdr_ready_next = 1'b1;
+    end else begin
+        s_eth_payload_axis_tready_next = 1'b1;
+    end
+end
+
+always @(posedge clk) begin
+    read_eth_header_reg <= read_eth_header_next;
+    read_arp_header_reg <= read_arp_header_next;
+    ptr_reg <= ptr_next;
+
+    s_eth_hdr_ready_reg <= s_eth_hdr_ready_next;
+    s_eth_payload_axis_tready_reg <= s_eth_payload_axis_tready_next;
+
+    m_frame_valid_reg <= m_frame_valid_next;
+
+    m_arp_htype_reg <= m_arp_htype_next;
+    m_arp_ptype_reg <= m_arp_ptype_next;
+    m_arp_hlen_reg <= m_arp_hlen_next;
+    m_arp_plen_reg <= m_arp_plen_next;
+    m_arp_oper_reg <= m_arp_oper_next;
+    m_arp_sha_reg <= m_arp_sha_next;
+    m_arp_spa_reg <= m_arp_spa_next;
+    m_arp_tha_reg <= m_arp_tha_next;
+    m_arp_tpa_reg <= m_arp_tpa_next;
+
+    error_header_early_termination_reg <= error_header_early_termination_next;
+    error_invalid_header_reg <= error_invalid_header_next;
+
+    busy_reg <= read_arp_header_next;
+
+    if (store_eth_hdr) begin
+        m_eth_dest_mac_reg <= s_eth_dest_mac;
+        m_eth_src_mac_reg <= s_eth_src_mac;
+        m_eth_type_reg <= s_eth_type;
+    end
+
+    // as in the real file, s_eth_hdr_ready_reg is left out of the reset
+    if (rst) begin
+        read_eth_header_reg <= 1'b1;
+        read_arp_header_reg <= 1'b0;
+        ptr_reg <= 5'd0;
+        s_eth_payload_axis_tready_reg <= 1'b0;
+        m_frame_valid_reg <= 1'b0;
+        busy_reg <= 1'b0;
+        error_header_early_termination_reg <= 1'b0;
+        error_invalid_header_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The packet ends after byte 26, so the last byte of the target address is never read
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module arp_eth_rx (
+    input  wire        clk,
+    input  wire        rst,
+
+    // an ARP frame from the Ethernet frame layer
+    input  wire        s_eth_hdr_valid,
+    output wire        s_eth_hdr_ready,
+    input  wire [47:0] s_eth_dest_mac,
+    input  wire [47:0] s_eth_src_mac,
+    input  wire [15:0] s_eth_type,
+    input  wire [7:0]  s_eth_payload_axis_tdata,
+    input  wire        s_eth_payload_axis_tvalid,
+    output wire        s_eth_payload_axis_tready,
+    input  wire        s_eth_payload_axis_tlast,
+    input  wire        s_eth_payload_axis_tuser,
+
+    // the whole packet as fields, one handshake per frame
+    output wire        m_frame_valid,
+    input  wire        m_frame_ready,
+    output wire [47:0] m_eth_dest_mac,
+    output wire [47:0] m_eth_src_mac,
+    output wire [15:0] m_eth_type,
+    output wire [15:0] m_arp_htype,
+    output wire [15:0] m_arp_ptype,
+    output wire [7:0]  m_arp_hlen,
+    output wire [7:0]  m_arp_plen,
+    output wire [15:0] m_arp_oper,
+    output wire [47:0] m_arp_sha,
+    output wire [31:0] m_arp_spa,
+    output wire [47:0] m_arp_tha,
+    output wire [31:0] m_arp_tpa,
+
+    output wire        busy,
+    output wire        error_header_early_termination,
+    output wire        error_invalid_header
+);
+
+reg store_eth_hdr;
+
+reg read_eth_header_reg = 1'b1, read_eth_header_next;
+reg read_arp_header_reg = 1'b0, read_arp_header_next;
+reg [4:0] ptr_reg = 5'd0, ptr_next;
+
+reg s_eth_hdr_ready_reg = 1'b0, s_eth_hdr_ready_next;
+reg s_eth_payload_axis_tready_reg = 1'b0, s_eth_payload_axis_tready_next;
+
+reg m_frame_valid_reg = 1'b0, m_frame_valid_next;
+reg [47:0] m_eth_dest_mac_reg = 48'd0;
+reg [47:0] m_eth_src_mac_reg = 48'd0;
+reg [15:0] m_eth_type_reg = 16'd0;
+reg [15:0] m_arp_htype_reg = 16'd0, m_arp_htype_next;
+reg [15:0] m_arp_ptype_reg = 16'd0, m_arp_ptype_next;
+reg [7:0]  m_arp_hlen_reg = 8'd0, m_arp_hlen_next;
+reg [7:0]  m_arp_plen_reg = 8'd0, m_arp_plen_next;
+reg [15:0] m_arp_oper_reg = 16'd0, m_arp_oper_next;
+reg [47:0] m_arp_sha_reg = 48'd0, m_arp_sha_next;
+reg [31:0] m_arp_spa_reg = 32'd0, m_arp_spa_next;
+reg [47:0] m_arp_tha_reg = 48'd0, m_arp_tha_next;
+reg [31:0] m_arp_tpa_reg = 32'd0, m_arp_tpa_next;
+
+reg busy_reg = 1'b0;
+reg error_header_early_termination_reg = 1'b0, error_header_early_termination_next;
+reg error_invalid_header_reg = 1'b0, error_invalid_header_next;
+
+assign s_eth_hdr_ready = s_eth_hdr_ready_reg;
+assign s_eth_payload_axis_tready = s_eth_payload_axis_tready_reg;
+
+assign m_frame_valid = m_frame_valid_reg;
+assign m_eth_dest_mac = m_eth_dest_mac_reg;
+assign m_eth_src_mac = m_eth_src_mac_reg;
+assign m_eth_type = m_eth_type_reg;
+assign m_arp_htype = m_arp_htype_reg;
+assign m_arp_ptype = m_arp_ptype_reg;
+assign m_arp_hlen = m_arp_hlen_reg;
+assign m_arp_plen = m_arp_plen_reg;
+assign m_arp_oper = m_arp_oper_reg;
+assign m_arp_sha = m_arp_sha_reg;
+assign m_arp_spa = m_arp_spa_reg;
+assign m_arp_tha = m_arp_tha_reg;
+assign m_arp_tpa = m_arp_tpa_reg;
+
+assign busy = busy_reg;
+assign error_header_early_termination = error_header_early_termination_reg;
+assign error_invalid_header = error_invalid_header_reg;
+
+always @* begin
+    read_eth_header_next = read_eth_header_reg;
+    read_arp_header_next = read_arp_header_reg;
+    ptr_next = ptr_reg;
+
+    s_eth_hdr_ready_next = 1'b0;
+    s_eth_payload_axis_tready_next = 1'b0;
+
+    store_eth_hdr = 1'b0;
+
+    m_frame_valid_next = m_frame_valid_reg && !m_frame_ready;
+
+    m_arp_htype_next = m_arp_htype_reg;
+    m_arp_ptype_next = m_arp_ptype_reg;
+    m_arp_hlen_next = m_arp_hlen_reg;
+    m_arp_plen_next = m_arp_plen_reg;
+    m_arp_oper_next = m_arp_oper_reg;
+    m_arp_sha_next = m_arp_sha_reg;
+    m_arp_spa_next = m_arp_spa_reg;
+    m_arp_tha_next = m_arp_tha_reg;
+    m_arp_tpa_next = m_arp_tpa_reg;
+
+    error_header_early_termination_next = 1'b0;
+    error_invalid_header_next = 1'b0;
+
+    if (s_eth_hdr_ready && s_eth_hdr_valid) begin
+        if (read_eth_header_reg) begin
+            // the Ethernet header: keep it, and read the ARP packet that follows
+            store_eth_hdr = 1'b1;
+            ptr_next = 5'd0;
+            read_eth_header_next = 1'b0;
+            read_arp_header_next = 1'b1;
+        end
+    end
+
+    if (s_eth_payload_axis_tready && s_eth_payload_axis_tvalid) begin
+        if (read_arp_header_reg) begin
+            // one of the 28 bytes of the ARP packet
+            ptr_next = ptr_reg + 5'd1;
+            case (ptr_reg)
+                5'd0:  m_arp_htype_next[15:8] = s_eth_payload_axis_tdata;
+                5'd1:  m_arp_htype_next[7:0]  = s_eth_payload_axis_tdata;
+                5'd2:  m_arp_ptype_next[15:8] = s_eth_payload_axis_tdata;
+                5'd3:  m_arp_ptype_next[7:0]  = s_eth_payload_axis_tdata;
+                5'd4:  m_arp_hlen_next        = s_eth_payload_axis_tdata;
+                5'd5:  m_arp_plen_next        = s_eth_payload_axis_tdata;
+                5'd6:  m_arp_oper_next[15:8]  = s_eth_payload_axis_tdata;
+                5'd7:  m_arp_oper_next[7:0]   = s_eth_payload_axis_tdata;
+                5'd8:  m_arp_sha_next[47:40]  = s_eth_payload_axis_tdata;
+                5'd9:  m_arp_sha_next[39:32]  = s_eth_payload_axis_tdata;
+                5'd10: m_arp_sha_next[31:24]  = s_eth_payload_axis_tdata;
+                5'd11: m_arp_sha_next[23:16]  = s_eth_payload_axis_tdata;
+                5'd12: m_arp_sha_next[15:8]   = s_eth_payload_axis_tdata;
+                5'd13: m_arp_sha_next[7:0]    = s_eth_payload_axis_tdata;
+                5'd14: m_arp_spa_next[31:24]  = s_eth_payload_axis_tdata;
+                5'd15: m_arp_spa_next[23:16]  = s_eth_payload_axis_tdata;
+                5'd16: m_arp_spa_next[15:8]   = s_eth_payload_axis_tdata;
+                5'd17: m_arp_spa_next[7:0]    = s_eth_payload_axis_tdata;
+                5'd18: m_arp_tha_next[47:40]  = s_eth_payload_axis_tdata;
+                5'd19: m_arp_tha_next[39:32]  = s_eth_payload_axis_tdata;
+                5'd20: m_arp_tha_next[31:24]  = s_eth_payload_axis_tdata;
+                5'd21: m_arp_tha_next[23:16]  = s_eth_payload_axis_tdata;
+                5'd22: m_arp_tha_next[15:8]   = s_eth_payload_axis_tdata;
+                5'd23: m_arp_tha_next[7:0]    = s_eth_payload_axis_tdata;
+                5'd24: m_arp_tpa_next[31:24]  = s_eth_payload_axis_tdata;
+                5'd25: m_arp_tpa_next[23:16]  = s_eth_payload_axis_tdata;
+                5'd26: m_arp_tpa_next[15:8]   = s_eth_payload_axis_tdata;
+                5'd27: m_arp_tpa_next[7:0]    = s_eth_payload_axis_tdata;
+                default: ;
+            endcase
+            if (ptr_reg == 5'd26) begin
+                // the packet is complete; any padding after it is taken and ignored
+                read_arp_header_next = 1'b0;
+            end
+        end
+
+        if (s_eth_payload_axis_tlast) begin
+            if (read_arp_header_next) begin
+                // the frame ended inside the packet
+                error_header_early_termination_next = 1'b1;
+            end else if (m_arp_hlen_next != 4'd6 || m_arp_plen_next != 4'd4) begin
+                // not an Ethernet address and an IPv4 address
+                error_invalid_header_next = 1'b1;
+            end else begin
+                // a whole packet: hand it on, unless the MAC marked the frame bad
+                m_frame_valid_next = !s_eth_payload_axis_tuser;
+            end
+            ptr_next = 5'd0;
+            read_eth_header_next = 1'b1;
+            read_arp_header_next = 1'b0;
+        end
+    end
+
+    if (read_eth_header_next) begin
+        // a new header only once the last packet was taken
+        s_eth_hdr_ready_next = !m_frame_valid_next;
+    end else begin
+        s_eth_payload_axis_tready_next = 1'b1;
+    end
+end
+
+always @(posedge clk) begin
+    read_eth_header_reg <= read_eth_header_next;
+    read_arp_header_reg <= read_arp_header_next;
+    ptr_reg <= ptr_next;
+
+    s_eth_hdr_ready_reg <= s_eth_hdr_ready_next;
+    s_eth_payload_axis_tready_reg <= s_eth_payload_axis_tready_next;
+
+    m_frame_valid_reg <= m_frame_valid_next;
+
+    m_arp_htype_reg <= m_arp_htype_next;
+    m_arp_ptype_reg <= m_arp_ptype_next;
+    m_arp_hlen_reg <= m_arp_hlen_next;
+    m_arp_plen_reg <= m_arp_plen_next;
+    m_arp_oper_reg <= m_arp_oper_next;
+    m_arp_sha_reg <= m_arp_sha_next;
+    m_arp_spa_reg <= m_arp_spa_next;
+    m_arp_tha_reg <= m_arp_tha_next;
+    m_arp_tpa_reg <= m_arp_tpa_next;
+
+    error_header_early_termination_reg <= error_header_early_termination_next;
+    error_invalid_header_reg <= error_invalid_header_next;
+
+    busy_reg <= read_arp_header_next;
+
+    if (store_eth_hdr) begin
+        m_eth_dest_mac_reg <= s_eth_dest_mac;
+        m_eth_src_mac_reg <= s_eth_src_mac;
+        m_eth_type_reg <= s_eth_type;
+    end
+
+    // as in the real file, s_eth_hdr_ready_reg is left out of the reset
+    if (rst) begin
+        read_eth_header_reg <= 1'b1;
+        read_arp_header_reg <= 1'b0;
+        ptr_reg <= 5'd0;
+        s_eth_payload_axis_tready_reg <= 1'b0;
+        m_frame_valid_reg <= 1'b0;
+        busy_reg <= 1'b0;
+        error_header_early_termination_reg <= 1'b0;
+        error_invalid_header_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+Three pieces: the header handshake before the payload block, the end of the frame inside it after the `case`, and the ready signals at the very end of the combinational block.
+
+@@ hint
+The ready signals use the `_next` values: `if (read_eth_header_next) s_eth_hdr_ready_next = !m_frame_valid_next; else s_eth_payload_axis_tready_next = 1'b1;`.
+
+For the testbench: release `m_frame_ready` only after the second frame's header is waiting, so that a receiver that takes it too early shows it.
+
+@@ hint
+```verilog
+if (s_eth_payload_axis_tlast) begin
+    if (read_arp_header_next) begin
+        error_header_early_termination_next = 1'b1;
+    end else if (m_arp_hlen_next != 4'd6 || m_arp_plen_next != 4'd4) begin
+        error_invalid_header_next = 1'b1;
+    end else begin
+        m_frame_valid_next = !s_eth_payload_axis_tuser;
+    end
+    ptr_next = 5'd0;
+    read_eth_header_next = 1'b1;
+    read_arp_header_next = 1'b0;
+end
+```

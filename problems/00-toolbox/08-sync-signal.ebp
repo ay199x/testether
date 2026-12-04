@@ -1,0 +1,521 @@
+@@ meta
+title: Crossing clocks: the two-flop synchronizer
+top: sync_signal
+clock: clk
+source: example/Arty/fpga/rtl/sync_signal.v; the Arty design passes its UART receive pin through it, with N = 2, before any logic looks at it.
+
+@@ lesson
+## Two clocks that do not agree
+
+So far every signal in your designs has been timed by one clock. Ethernet does not allow that. The PHY chip sends you received bytes on a clock it recovers from the cable, while your logic runs on a clock from a crystal on the board. Both are nominally 125 MHz, and they are never exactly the same: they drift past each other, so the edges of one land at every possible point in the cycle of the other.
+
+A signal that is steady in one clock **domain** therefore changes at arbitrary moments as seen from another. Usually that does no harm. Sometimes it changes just as a flip-flop in the other domain samples it.
+
+## What a flip-flop does with a late input
+
+A flip-flop needs its input to stand still for a short time before the clock edge, the **setup time**, and a short time after it, the **hold time**. Break that rule and the flip-flop may not decide at once. Its output can hover between 0 and 1, or wobble, for a while before it settles to one or the other. This is **metastability**. How long it lasts has no fixed limit; the chance that it lasts longer than a time t falls off exponentially with t.
+
+The danger is not the wrong value. A late input was going to be read either as old or new, and either is fine. The danger is an undecided value spreading into logic that reads it, where two gates may see two different answers in the same cycle.
+
+## The cure: two flip-flops in a row
+
+Give the first flip-flop a whole clock period to make up its mind before anything else looks at it:
+
+```verilog
+reg sync1_reg, sync2_reg;
+
+always @(posedge clk) begin
+    sync1_reg <= in;          // may go metastable
+    sync2_reg <= sync1_reg;   // almost always sees a settled value
+end
+
+assign out = sync2_reg;
+```
+
+The second flip-flop samples `sync1_reg` one cycle later. If the first one went metastable, it has 8 ns to settle, and the chance that it has not is tiny. Here the input changes right at a clock edge, and the first stage is drawn as `x` for the cycle in which it might be undecided:
+
+```wave
+clk    pppppp
+in     0.1...
+sync1  0.x1..
+sync2  0...1.
+out    0...1.
+```
+
+In this picture the first stage settled to 0, the late answer, so the 1 reached `out` one cycle later than it could have. Had it settled to 1, `out` would rise a cycle sooner. Either way `out` itself never wavers.
+
+## How safe is safe?
+
+Each extra stage gives the signal another full period to settle, and multiplies the time between failures by an enormous factor. With two stages at 125 MHz the expected time between failures is usually far longer than the age of the universe; at higher clock rates or with slow flip-flops designers use three. That is why the real module takes the depth as a parameter `N` and keeps the stages in an array:
+
+```verilog
+reg [WIDTH-1:0] sync_reg [N-1:0];
+
+always @(posedge clk) begin
+    sync_reg[0] <= in;
+    for (k = 1; k < N; k = k + 1)
+        sync_reg[k] <= sync_reg[k-1];
+end
+```
+
+The loop is the shift from the lesson on loops: it unrolls into N registers in a row. Like the memory in the last lesson, it has no reset. After N edges the stages hold real samples whatever they started with.
+
+> **Key insight:** a synchronizer does not make the value right. It makes it *decided* before anyone reads it. The price is N cycles of delay.
+
+## Where it stops working
+
+Now synchronize an 8-bit counter from the other domain with eight such chains, and watch it step from `0111` to `1000`. Four bits change at once. Each bit's synchronizer may resolve on a different side of the edge, so for one cycle you can read `1111`, `0000`, or any mix of old and new bits:
+
+```verilog
+sync_signal #(.WIDTH(8)) sync_count (.clk(clk_b), .in(count_a), .out(count_b));
+// count_b can show values count_a never had
+```
+
+A synchronizer is safe for signals where only one bit changes at a time: a single control line, or a counter in **Gray code**, which changes one bit per step. That is exactly how the asynchronous FIFOs in the next stage pass their pointers across.
+
+## What a simulation can show
+
+A simulator never goes metastable: when an input changes exactly at a clock edge it picks an order and moves on. So a testbench cannot prove a synchronizer safe. That is done by design rules and by the timing tools. What a testbench can check is everything else: the delay is exactly N edges, every bit gets through, and nothing reaches `out` early.
+
+It still needs a second clock, because the input comes from somewhere else. One rule keeps the testbench honest: never change `in` at the same instant as a rising edge of `clk`, or the result depends on which the simulator does first. Change it on integer nanoseconds that are never a rising edge:
+
+```verilog
+// clk rises at 4, 12, 20, ... ns: change in on any other whole nanosecond
+always begin
+    #($unsigned($random(seed)) % 20 + 1);
+    if ($time % 8 == 4) #1;
+    in = $random(seed);
+end
+```
+
+Then keep your own copy of what `in` was at each rising edge, and expect `out` to show the copy from N edges ago:
+
+```verilog
+always @(posedge clk) begin
+    seen[edges] = in;     // what in was at this edge
+    edges = edges + 1;
+end
+// on the next falling edge, a chain of N stages must show seen[edges - N]
+```
+
+**The plan for your testbench.** The random version above is thorough; a directed one is shorter and enough. From the shell: one clock, two synchronizers 8 bits wide with `N = 2` and `N = 3`, and a `measure` task built on this snippet:
+
+```verilog
+@(negedge clk);
+#1 in = new_value;          // well away from any rising edge
+repeat (N - 1) begin
+    @(negedge clk);         // one more rising edge has gone by
+    if (out !== old_value) errors = errors + 1;
+end
+@(negedge clk);             // the N-th rising edge
+if (out !== new_value) errors = errors + 1;
+```
+
+`repeat (n)` runs its body `n` times, and `repeat (4) @(negedge clk);` lets four clocks go by. Start that way, then measure `FF`, `00`, and single bits high and low. Look at both outputs after every edge: one of them changes at its own `N`-th edge.
+
+> **In the real code:** `sync_signal.v` in the example designs is this module, with the same names. It carries no attribute; the examples cut the timing into it with `set_false_path` on the pins that feed it. Synchronizers written inside a larger module, as in `axis_async_fifo.v`, mark each stage `(* SHREG_EXTRACT = "NO" *)`.
+
+## Summary
+
+- A signal from another clock domain can change at any moment, including during a flip-flop's setup or hold time.
+- That can leave the flip-flop metastable: undecided for an unbounded time.
+- Two or more flip-flops in a row give it time to settle before logic reads it.
+- Synchronize single bits or Gray codes only, never a binary value with several changing bits.
+- A testbench checks the delay and every bit; it cannot show metastability.
+
+:::quiz
+Why is a synchronizer safe for one control line but not for an 8-bit binary counter?
+:::answer
+When one bit changes, the worst case is that it arrives a cycle late. When several bits change together, each can arrive in a different cycle, so the receiver can see a value that is neither the old count nor the new one.
+:::
+
+:::quiz
+`N = 3`. How many rising edges of `clk` after `in` changes does `out` show the new value, at the earliest?
+:::answer
+Three: one edge for each stage, if the change came just before an edge and was seen there. If the first stage resolved to the old value, it is four.
+:::
+
+@@ task
+Build `sync_signal`, as in verilog-ethernet: a chain of `N` registers clocked by `clk`.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `WIDTH` | 1 | number of independent signals, 1 or more |
+| `N` | 2 | number of register stages, 2 or more |
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk` | input | 1 | the clock of the receiving domain |
+| `in` | input | `WIDTH` | signals from another clock domain |
+| `out` | output | `WIDTH` | the same signals, safe to use in `clk`'s domain |
+
+1. Every bit of `in` passes through its own chain of `N` registers.
+2. `out` is the last register of the chain: after a rising edge, `out` equals the value `in` had at the rising edge `N` edges earlier (counting that edge as the first).
+3. There is no reset, and nothing reaches `out` without going through all `N` registers.
+
+Why this module: the MAC's receive side runs on the PHY's clock. Every status bit it reports to your logic, and every pointer of the asynchronous FIFOs, crosses through this module.
+
+## The testbench
+
+Your part of the design is only nine lines, so the weight of this problem is on the testbench. Module `tb`. Use a second clock or random timing for `in`, never changing it on a rising edge of `clk`. Test at least two values of `N` and a width above 1. The planted bugs are:
+
+- a synchronizer with one register, whatever `N` says
+- a chain that is one register too long
+- a synchronizer that only passes bit 0 through the chain; the other bits go straight to `out`
+- a chain of two registers, whatever `N` says
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module sync_signal #(
+    parameter WIDTH = 1,
+    parameter N     = 2
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] in,
+    output wire [WIDTH-1:0] out
+);
+
+// Your code here: N registers in a row, kept in an array, and out from the last one.
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module sync_signal #(
+    parameter WIDTH = 1,
+    parameter N     = 2
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] in,
+    output wire [WIDTH-1:0] out
+);
+
+reg [WIDTH-1:0] sync_reg [N-1:0];
+
+assign out = sync_reg[N-1];
+
+integer k;
+
+always @(posedge clk) begin
+    sync_reg[0] <= in;
+    for (k = 1; k < N; k = k + 1) begin
+        sync_reg[k] <= sync_reg[k-1];
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk = 1'b0;
+reg  [7:0] in  = 8'h00;
+wire [7:0] out2;
+wire [7:0] out3;
+
+integer errors = 0;
+integer edges;
+
+// two depths, both 8 bits wide: the depth must follow N, and every bit must wait
+sync_signal #(.WIDTH(8), .N(2)) dut2 (.clk(clk), .in(in), .out(out2));
+sync_signal #(.WIDTH(8), .N(3)) dut3 (.clk(clk), .in(in), .out(out3));
+
+always #4 clk = ~clk;
+
+// change in just after a falling edge, then look after each of the next three rising edges:
+// every output shows the old value, all of it, until its own N-th edge, and the new value from then on
+task measure;
+    input [7:0] value;
+    reg   [7:0] old;
+    begin
+        @(negedge clk);
+        old = in;
+        #1 in = value;
+        for (edges = 1; edges <= 3; edges = edges + 1) begin
+            @(posedge clk);
+            #1;
+            if (out2 !== (edges < 2 ? old : value)) begin
+                $display("t=%0d ns: N=2 output is %h after %0d edges, expected %h", $time, out2, edges,
+                         edges < 2 ? old : value);
+                errors = errors + 1;
+            end
+            if (out3 !== (edges < 3 ? old : value)) begin
+                $display("t=%0d ns: N=3 output is %h after %0d edges, expected %h", $time, out3, edges,
+                         edges < 3 ? old : value);
+                errors = errors + 1;
+            end
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (4) @(negedge clk);
+
+    // all eight bits at once, then single bits high and low
+    measure(8'hFF);
+    measure(8'h00);
+    measure(8'h80);
+    measure(8'h01);
+    measure(8'h5A);
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The array and the loop are the whole module: `sync_reg[0]` takes `in`, each later stage takes the one before it, and `out` is the last. Every bit of a wide `in` goes through the same chain because the registers are `WIDTH` bits wide. There is no reset, as in the real file: after `N` edges every stage holds a real sample.
+
+The model testbench changes `in` 1 ns after a falling edge, far from any rising edge, and looks at both outputs after each of the next three rising edges. Each output must show the old value, every bit of it, until its own `N`-th edge, and the new value from then on. Two instances, both 8 bits wide:
+
+- **`N = 2` still old after one edge** catches the chain with one register.
+- **`N = 2` new after two edges, `N = 3` new after three** catch the chain that is one register too long.
+- **`N = 3` still old after two edges** catches the chain hard-wired to two registers.
+- **The whole old value after the first edge, in an 8-bit instance,** catches the synchronizer that lets bits 1 to 7 through at once: the first change, `00` to `FF`, shows up as `FE`.
+
+> **For advanced readers:** Vivado should be told that the first stage receives an asynchronous signal, so it places the stages close together and does not try to time the path into them. The verilog-ethernet examples do it with `set_false_path` on the pins that feed `sync_signal`; the library's constraint scripts for `sync_reset` and `axis_async_fifo` also set `ASYNC_REG` on the stages, which they find by name.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk = 1'b0;
+reg  [7:0] in  = 8'h00;
+wire [0:0] out_a;
+wire [7:0] out_b;
+wire [4:0] out_c;
+
+integer errors = 0;
+integer checks = 0;
+integer edges  = 0;
+integer i;
+integer seed = 8;
+
+// the smallest legal synchronizer, a wide one with three stages, and a deep one
+sync_signal #(.WIDTH(1), .N(2)) dut_a (.clk(clk), .in(in[0:0]), .out(out_a));
+sync_signal #(.WIDTH(8), .N(3)) dut_b (.clk(clk), .in(in),      .out(out_b));
+sync_signal #(.WIDTH(5), .N(5)) dut_c (.clk(clk), .in(in[4:0]), .out(out_c));
+
+always #4 clk = ~clk;
+
+// model: the value of in at every rising edge, kept by edge number
+reg [7:0] seen [0:8191];
+
+always @(posedge clk) begin
+    seen[edges] = in;
+    edges = edges + 1;
+end
+
+// expected output of a chain of n stages after the latest edge
+function [7:0] past;
+    input integer n;
+    begin
+        past = (edges >= n) ? seen[edges - n] : 8'hxx;
+    end
+endfunction
+
+reg [7:0] exp_a, exp_b, exp_c;
+
+always @(negedge clk) begin
+    exp_a = past(2);
+    exp_b = past(3);
+    exp_c = past(5);
+    if (edges >= 5) begin
+        checks = checks + 1;
+        if (out_a !== exp_a[0] || out_b !== exp_b || out_c !== exp_c[4:0]) begin
+            if (errors < 6)
+                $display("t=%0d ns: after edge %0d: out = %b / %h / %h, expected %b / %h / %h",
+                         $time, edges, out_a, out_b, out_c, exp_a[0], exp_b, exp_c[4:0]);
+            errors = errors + 1;
+        end
+    end
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    // directed: hold a value until every chain is full of it
+    in = 8'h00;
+    repeat (8) @(negedge clk);
+
+    // directed: single changes, each held long enough to come out of every chain
+    for (i = 0; i < 12; i = i + 1) begin
+        #1 in = (i % 2) ? 8'h00 : (8'h01 << (i % 8)) | 8'h01;
+        repeat (7) @(negedge clk);
+    end
+    #1 in = 8'hFF;
+    repeat (7) @(negedge clk);
+    #1 in = 8'h00;
+    repeat (7) @(negedge clk);
+
+    // random: in changes at random whole nanoseconds, never on a rising edge of clk
+    for (i = 0; i < 1500; i = i + 1) begin
+        #($unsigned($random(seed)) % 13 + 1);
+        if ($time % 8 == 4) #1;
+        in = $random(seed);
+    end
+    repeat (8) @(negedge clk);
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches in %0d checks", errors, checks);
+    $finish;
+end
+
+endmodule
+
+@@ mutant One register only, whatever N says
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module sync_signal #(
+    parameter WIDTH = 1,
+    parameter N     = 2
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] in,
+    output wire [WIDTH-1:0] out
+);
+
+reg [WIDTH-1:0] sync_reg;
+
+assign out = sync_reg;
+
+always @(posedge clk) begin
+    sync_reg <= in;
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The chain is one register too long: out comes after N + 1 edges
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module sync_signal #(
+    parameter WIDTH = 1,
+    parameter N     = 2
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] in,
+    output wire [WIDTH-1:0] out
+);
+
+reg [WIDTH-1:0] sync_reg [N:0];
+
+assign out = sync_reg[N];
+
+integer k;
+
+always @(posedge clk) begin
+    sync_reg[0] <= in;
+    for (k = 1; k <= N; k = k + 1) begin
+        sync_reg[k] <= sync_reg[k-1];
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Only bit 0 goes through the chain; the other bits pass straight to out
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module sync_signal #(
+    parameter WIDTH = 1,
+    parameter N     = 2
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] in,
+    output wire [WIDTH-1:0] out
+);
+
+reg [WIDTH-1:0] sync_reg [N-1:0];
+
+localparam [WIDTH-1:0] BIT0 = 1;
+
+assign out = (in & ~BIT0) | (sync_reg[N-1] & BIT0);
+
+integer k;
+
+always @(posedge clk) begin
+    sync_reg[0] <= in;
+    for (k = 1; k < N; k = k + 1) begin
+        sync_reg[k] <= sync_reg[k-1];
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Only right when N is 2: two registers are hard-wired
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module sync_signal #(
+    parameter WIDTH = 1,
+    parameter N     = 2
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] in,
+    output wire [WIDTH-1:0] out
+);
+
+reg [WIDTH-1:0] sync1_reg;
+reg [WIDTH-1:0] sync2_reg;
+
+assign out = sync2_reg;
+
+always @(posedge clk) begin
+    sync1_reg <= in;
+    sync2_reg <= sync1_reg;
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+An array of `N` registers, each `WIDTH` bits wide, and a `for` loop that shifts them along on every rising edge.
+
+@@ hint
+Declare `reg [WIDTH-1:0] sync_reg [N-1:0];`, load stage 0 from `in`, load stage `k` from stage `k-1`, and take `out` from stage `N-1`. For the testbench: change `in` a nanosecond after a falling edge, then count rising edges until the output shows the change. Use two instances with different `N`, and a width above 1 so that every bit is checked.
+
+@@ hint
+```verilog
+always @(posedge clk) begin
+    sync_reg[0] <= in;
+    for (k = 1; k < N; k = k + 1)
+        sync_reg[k] <= sync_reg[k-1];
+end
+assign out = sync_reg[N-1];
+```

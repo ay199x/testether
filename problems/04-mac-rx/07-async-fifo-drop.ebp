@@ -1,0 +1,1799 @@
+@@ meta
+title: A FIFO that drops instead of waiting
+top: axis_async_fifo
+clock: s_clk m_clk
+time_limit: 2ms
+source: lib/axis/rtl/axis_async_fifo.v: drop_frame_reg, full_wr, the s_axis_tready expression and the s_status_* registers; eth_mac_1g_fifo.v sets RX_DROP_WHEN_FULL because the receiver cannot wait.
+
+@@ lesson
+## A FIFO that must never say no
+
+The MAC's receiver delivers frames on `rx_clk` with no `tready`, and some of them are bad. Stage 1 left you exactly the thing to put behind it: `axis_async_fifo` with `FRAME_FIFO`, which crosses from one clock to another and forgets a frame whose last byte has `tuser` high. It nearly fits. The trouble is what it does when it fills up: it lowers `s_axis_tready` and waits.
+
+The receiver cannot wait. Its bytes come off the cable at 125 MHz, and a `tready` that falls is simply not connected to anything. So when the logic behind the FIFO stops reading for long enough, the FIFO fills, and from then on bytes arrive that are not stored. Some of a frame's bytes vanish from its middle. If the byte with `tlast` vanishes too, the next frame's bytes are written straight after the first part of this one, and at the next frame's `tlast` the whole thing is committed as one frame. Its `tuser` is low, because the next frame was good, so a frame made of two halves comes out as a good one.
+
+## Dropping the whole frame
+
+A frame with a missing byte is worth nothing, so the cure is to throw away the whole frame, cleanly, the way a bad frame is thrown away. The FIFO keeps `s_axis_tready` high and takes every byte. When it meets a byte it cannot store, it remembers, in **`drop_frame_reg`**, that the frame is lost. It swallows the frame's remaining bytes without writing them, and at `tlast` it returns `wr_ptr_reg` to `wr_ptr_commit_reg`, removing the part it did store:
+
+```verilog
+if (write && FRAME_FIFO && ((full && DROP_WHEN_FULL) || (full_wr && DROP_OVERSIZE_FRAME) || drop_frame_reg)) begin
+    drop_frame_reg <= 1'b1;
+    if (s_axis_tlast) begin
+        wr_ptr_reg <= wr_ptr_commit_reg;
+        wr_ptr_gray_reg <= bin2gray(wr_ptr_commit_reg);
+        drop_frame_reg <= 1'b0;
+        overflow_reg <= 1'b1;
+    end
+end else if (write) begin
+    // store the byte, and commit or forget at tlast, as before
+```
+
+The next frame starts with an empty `drop_frame_reg` and a write pointer back at the last good frame. Nothing of the lost frame ever reaches the read side, because the read side sees only committed bytes. The new parameter **`DROP_WHEN_FULL`** chooses this behaviour; with it at 0, a full FIFO waits as before.
+
+## The frame that can never fit
+
+There is a second way to fill up, without a slow reader. A frame FIFO commits a frame only at its `tlast`, and the read side sees nothing before that. A frame longer than the whole FIFO can therefore never be committed. The FIFO fills with its first `DEPTH` bytes, the reader has nothing to read, and the writer waits for space forever. That is a deadlock, and the FIFO of stage 1 avoided it only because its task promised frames of at most `DEPTH` bytes.
+
+The real file names the condition **`full_wr`**: the frame being written fills the whole FIFO by itself, so the write pointer is `DEPTH` past the commit pointer:
+
+```verilog
+wire full_wr = (wr_ptr_reg == (wr_ptr_commit_reg ^ {1'b1, {ADDR_WIDTH{1'b0}}}));
+```
+
+Flipping the top bit of a pointer adds `DEPTH` to it: the binary trick of the synchronous FIFOs of stage 1, here against the commit pointer rather than the read pointer. With **`DROP_OVERSIZE_FRAME`** set, a frame that reaches `full_wr` is dropped by the same branch. A frame of exactly `DEPTH` bytes still fits: its last byte is written while the frame is one byte short of `full_wr`.
+
+## What `s_axis_tready` says now
+
+`s_axis_tready` has to promise what the write side will do:
+
+```verilog
+assign s_axis_tready = FRAME_FIFO ? (!full || (full_wr && DROP_OVERSIZE_FRAME) || DROP_WHEN_FULL) : !full;
+```
+
+With `DROP_WHEN_FULL` it is always high. With `DROP_OVERSIZE_FRAME` alone, a full FIFO still waits for older frames to be read, but an oversize frame is swallowed rather than waited for. This line is the real file's, without its reset term.
+
+## Three pulses for the counters
+
+A frame that vanishes should not vanish silently. The write side reports each frame's fate with a one-cycle pulse on `s_clk`: **`s_status_good_frame`** when it is committed, **`s_status_bad_frame`** when it is forgotten for its `tuser`, **`s_status_overflow`** when it is dropped for lack of room. Each register is cleared on every edge and set where the fate is decided:
+
+```verilog
+overflow_reg <= 1'b0;                // top of the write side's clocked block
+bad_frame_reg <= 1'b0;
+good_frame_reg <= 1'b0;
+...
+if (s_axis_tuser) begin
+    ...                              // roll back, as the frame FIFO did
+    bad_frame_reg <= 1'b1;
+end else begin
+    ...                              // commit, as the frame FIFO did
+    good_frame_reg <= 1'b1;
+end
+```
+
+> **In the real code:** `lib/axis/rtl/axis_async_fifo.v` has the same `drop_frame_reg`, `full_wr`, `s_axis_tready` and status registers. It also crosses the three pulses to the read side as `m_status_*`, can mark a frame bad instead of dropping it (`MARK_WHEN_FULL`), can pass an oversize frame through when `DROP_OVERSIZE_FRAME` is 0, and drops bad frames only when `DROP_BAD_FRAME` is set; ours always drops them in frame mode, as in stage 1.
+
+## Testing the drops
+
+The scoreboard of stage 1 still works, with one change: a frame joins it only if it should survive. That is easy to decide for a frame that is too long, and for one sent while the reader is stopped and the FIFO has no room. The cleanest stories make the outcome certain: stop the reader, send a frame that fits and then one that cannot, and only then start reading.
+
+```verilog
+m_axis_tready = 1'b0;
+send_frame(12, 0);      // fits in a FIFO of 16: committed
+send_frame(12, 0);      // a few bytes of room left: dropped, every byte swallowed
+send_frame(3, 0);       // fits in the room the dropped frame gave back: committed
+m_axis_tready = 1'b1;
+```
+
+Count the pulses as well: one `s_status_good_frame` for each frame expected out, one `s_status_overflow` for each frame dropped, one `s_status_bad_frame` for each frame sent with `tuser`.
+
+**The plan for your testbench.** One instance with `DEPTH` 16, `FRAME_FIFO` 1 and `DROP_WHEN_FULL` 1, two clocks of different periods, a scoreboard of surviving frames, a reader you can stop, and pulse counters. Check on every write-side edge that `s_axis_tready` is high. Wait about forty cycles after each frame, so that every crossing has finished and the outcome of the next frame is certain. Then three stories: the three frames above, with the reader stopped; with the reader running, a frame of exactly 16 bytes, one of 17, and one of 16 again; and with the reader stopped, a frame of 10 bytes, a frame of 10 with `tuser` on its last byte that is dropped for lack of room, and 3 good bytes. At the end, check the pulse counts: six good frames, three overflows, no bad frame.
+
+## Summary
+
+- Behind a receiver, a FIFO must never lower `s_axis_tready`; with `DROP_WHEN_FULL` it drops the frame that does not fit instead.
+- `drop_frame_reg` swallows the rest of a lost frame, and at `tlast` the write pointer returns to the commit pointer.
+- `full_wr`, the write pointer `DEPTH` past the commit pointer, finds a frame that can never fit; `DROP_OVERSIZE_FRAME` drops it.
+- `s_status_good_frame`, `s_status_bad_frame` and `s_status_overflow` pulse once per frame.
+
+:::quiz
+A FIFO with `DROP_WHEN_FULL` fills up in the middle of a frame, because nobody is reading. What happens to the bytes of that frame already written, to its remaining bytes, and to the frames committed before it?
+:::answer
+The remaining bytes are swallowed: `s_axis_tready` stays high, but `drop_frame_reg` is set and nothing more is written. At the frame's `tlast` the write pointer returns to the commit pointer, which removes the bytes already written, and `s_status_overflow` pulses. The frames committed before it are untouched and come out when the reader starts again.
+:::
+
+@@ task
+Give `axis_async_fifo` the two ways of dropping a frame that the MAC's receive side needs, and status pulses. The starter is the solution of [[12-async-frame-fifo]] with the new parameters and ports in its header.
+
+## The design
+
+Module `axis_async_fifo`, with the parameters and ports of [[12-async-frame-fifo]] and these:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `DROP_OVERSIZE_FRAME` | `FRAME_FIFO` | in frame mode, drop a frame longer than `DEPTH` |
+| `DROP_WHEN_FULL` | 0 | in frame mode, drop a frame that finds the FIFO full, instead of waiting |
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `s_status_overflow` | output | 1 | one-cycle pulse on `s_clk`: a frame was dropped for lack of room |
+| `s_status_bad_frame` | output | 1 | one-cycle pulse: a frame was dropped for its `tuser` |
+| `s_status_good_frame` | output | 1 | one-cycle pulse: a frame was committed |
+
+1. With `FRAME_FIFO` 0 everything is as in [[12-async-frame-fifo]], and the status outputs stay low.
+2. `full_wr` is high when `wr_ptr_reg` equals `wr_ptr_commit_reg` with its top bit flipped.
+3. In frame mode, `s_axis_tready` is `!full || (full_wr && DROP_OVERSIZE_FRAME) || DROP_WHEN_FULL`.
+4. In frame mode, a handshake drops its byte, without writing it, when `full && DROP_WHEN_FULL`, or `full_wr && DROP_OVERSIZE_FRAME`, or `drop_frame_reg` is high. It sets `drop_frame_reg`. If the byte has `tlast`, it instead returns `wr_ptr_reg` (and its Gray copy) to `wr_ptr_commit_reg`, clears `drop_frame_reg` and pulses `s_status_overflow`.
+5. Any other handshake writes its byte as in [[12-async-frame-fifo]]. A bad frame's last byte also pulses `s_status_bad_frame`; a good frame's last byte pulses `s_status_good_frame`.
+6. The three status registers are cleared on every edge unless set, and by `s_rst` along with `drop_frame_reg`.
+
+Why this module: the receive FIFO of the next problem sits behind a receiver that cannot wait. Dropping a whole frame is the only clean thing to do with one that does not fit.
+
+## The testbench
+
+Module `tb`. With `DROP_WHEN_FULL` set, stop the reader to fill the FIFO, and send frames of exactly `DEPTH` and `DEPTH + 1` bytes with it running. Check `s_axis_tready`, every byte that comes out, and the pulse counts. The planted bugs are:
+
+- a FIFO whose `s_axis_tready` still falls when it is full, as if `DROP_WHEN_FULL` were 0
+- a FIFO that does not roll back a dropped frame, so its first bytes come out in front of the next frame
+- a FIFO whose `full_wr` comes a byte early, so a frame of exactly `DEPTH` bytes is dropped
+- a FIFO that never clears `drop_frame_reg`, so every frame after a dropped one is dropped too
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_async_fifo #(
+    parameter DEPTH = 16,
+    parameter FRAME_FIFO = 0,
+    parameter DROP_OVERSIZE_FRAME = FRAME_FIFO,
+    parameter DROP_WHEN_FULL = 0
+) (
+    input  wire       s_clk,
+    input  wire       s_rst,
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    input  wire       m_clk,
+    input  wire       m_rst,
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser,
+
+    output wire       s_status_overflow,
+    output wire       s_status_bad_frame,
+    output wire       s_status_good_frame
+);
+
+localparam ADDR_WIDTH = $clog2(DEPTH);
+localparam [ADDR_WIDTH:0] FULL_MASK = 3 << (ADDR_WIDTH - 1);
+
+function [ADDR_WIDTH:0] bin2gray(input [ADDR_WIDTH:0] b);
+    bin2gray = b ^ (b >> 1);
+endfunction
+
+// write side, on s_clk
+reg  [ADDR_WIDTH:0] wr_ptr_reg = 0;
+reg  [ADDR_WIDTH:0] wr_ptr_gray_reg = 0;
+reg  [ADDR_WIDTH:0] wr_ptr_commit_reg = 0;
+reg  [ADDR_WIDTH:0] wr_ptr_sync_commit_reg = 0;  // held still while it crosses
+reg                 wr_ptr_update_valid_reg = 1'b0;  // a commit waits to be sent
+reg                 wr_ptr_update_reg = 1'b0;        // toggles to send one
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_ack_sync1_reg = 1'b0;  // the toggle, back again
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_ack_sync2_reg = 1'b0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] rd_ptr_gray_sync1_reg = 0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] rd_ptr_gray_sync2_reg = 0;
+
+// read side, on m_clk
+reg  [ADDR_WIDTH:0] rd_ptr_reg = 0;
+reg  [ADDR_WIDTH:0] rd_ptr_gray_reg = 0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] wr_ptr_commit_sync_reg = 0;
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_sync3_reg = 1'b0;
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_sync1_reg = 1'b0;
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_sync2_reg = 1'b0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] wr_ptr_gray_sync1_reg = 0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] wr_ptr_gray_sync2_reg = 0;
+
+(* ramstyle = "no_rw_check" *)
+reg [9:0] mem [(2**ADDR_WIDTH)-1:0];
+reg [9:0] m_axis_reg = 0;
+reg       m_axis_tvalid_reg = 1'b0;
+
+wire full  = (wr_ptr_gray_reg == (rd_ptr_gray_sync2_reg ^ FULL_MASK));
+wire empty = FRAME_FIFO ? (rd_ptr_reg == wr_ptr_commit_sync_reg)
+                        : (rd_ptr_gray_reg == wr_ptr_gray_sync2_reg);
+
+// Your code here: full_wr, drop_frame_reg and the three status registers; s_axis_tready
+// for DROP_WHEN_FULL and DROP_OVERSIZE_FRAME; and in the write side, the branch that drops a
+// frame. The status outputs pulse once per frame.
+wire write = s_axis_tvalid && !full;
+wire read  = !empty && (!m_axis_tvalid_reg || m_axis_tready);
+
+assign s_axis_tready = !full;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign {m_axis_tuser, m_axis_tlast, m_axis_tdata} = m_axis_reg;
+
+always @(posedge s_clk) begin
+    // send the newest commit pointer when no handshake is in progress
+    if (wr_ptr_update_valid_reg && wr_ptr_update_reg == wr_ptr_update_ack_sync2_reg) begin
+        wr_ptr_update_valid_reg <= 1'b0;
+        wr_ptr_sync_commit_reg <= wr_ptr_commit_reg;
+        wr_ptr_update_reg <= !wr_ptr_update_reg;
+    end
+
+    if (write) begin
+        mem[wr_ptr_reg[ADDR_WIDTH-1:0]] <= {s_axis_tuser, s_axis_tlast, s_axis_tdata};
+        wr_ptr_reg <= wr_ptr_reg + 1;
+        wr_ptr_gray_reg <= bin2gray(wr_ptr_reg + 1);
+        if (FRAME_FIFO && s_axis_tlast) begin
+            if (s_axis_tuser) begin
+                // bad frame: forget it
+                wr_ptr_reg <= wr_ptr_commit_reg;
+                wr_ptr_gray_reg <= bin2gray(wr_ptr_commit_reg);
+            end else begin
+                // good frame: commit it, and send the new commit pointer across
+                wr_ptr_commit_reg <= wr_ptr_reg + 1;
+                wr_ptr_update_valid_reg <= 1'b1;
+            end
+        end
+    end
+
+    if (s_rst) begin
+        wr_ptr_reg <= 0;
+        wr_ptr_gray_reg <= 0;
+        wr_ptr_commit_reg <= 0;
+        wr_ptr_sync_commit_reg <= 0;
+        wr_ptr_update_valid_reg <= 1'b0;
+        wr_ptr_update_reg <= 1'b0;
+    end
+end
+
+// each Gray pointer crosses through two registers clocked by the other side
+always @(posedge s_clk) begin
+    rd_ptr_gray_sync1_reg <= rd_ptr_gray_reg;
+    rd_ptr_gray_sync2_reg <= rd_ptr_gray_sync1_reg;
+end
+always @(posedge m_clk) begin
+    wr_ptr_gray_sync1_reg <= wr_ptr_gray_reg;
+    wr_ptr_gray_sync2_reg <= wr_ptr_gray_sync1_reg;
+end
+always @(posedge m_clk) begin
+    wr_ptr_update_sync1_reg <= wr_ptr_update_reg;
+    wr_ptr_update_sync2_reg <= wr_ptr_update_sync1_reg;
+end
+always @(posedge s_clk) begin
+    wr_ptr_update_ack_sync1_reg <= wr_ptr_update_sync3_reg;
+    wr_ptr_update_ack_sync2_reg <= wr_ptr_update_ack_sync1_reg;
+end
+
+always @(posedge m_clk) begin
+    // a new commit pointer has arrived: it has been still for a whole cycle, take it
+    wr_ptr_update_sync3_reg <= wr_ptr_update_sync2_reg;
+    if (wr_ptr_update_sync2_reg != wr_ptr_update_sync3_reg) begin
+        wr_ptr_commit_sync_reg <= wr_ptr_sync_commit_reg;
+    end
+
+    if (read) begin
+        m_axis_reg <= mem[rd_ptr_reg[ADDR_WIDTH-1:0]];
+        rd_ptr_reg <= rd_ptr_reg + 1;
+        rd_ptr_gray_reg <= bin2gray(rd_ptr_reg + 1);
+        m_axis_tvalid_reg <= 1'b1;
+    end else if (m_axis_tready) begin
+        m_axis_tvalid_reg <= 1'b0;
+    end
+
+    if (m_rst) begin
+        rd_ptr_reg <= 0;
+        rd_ptr_gray_reg <= 0;
+        wr_ptr_commit_sync_reg <= 0;
+        wr_ptr_update_sync3_reg <= 1'b0;
+        m_axis_tvalid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_async_fifo #(
+    parameter DEPTH = 16,
+    parameter FRAME_FIFO = 0,
+    parameter DROP_OVERSIZE_FRAME = FRAME_FIFO,
+    parameter DROP_WHEN_FULL = 0
+) (
+    input  wire       s_clk,
+    input  wire       s_rst,
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    input  wire       m_clk,
+    input  wire       m_rst,
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser,
+
+    output wire       s_status_overflow,
+    output wire       s_status_bad_frame,
+    output wire       s_status_good_frame
+);
+
+localparam ADDR_WIDTH = $clog2(DEPTH);
+localparam [ADDR_WIDTH:0] FULL_MASK = 3 << (ADDR_WIDTH - 1);
+
+function [ADDR_WIDTH:0] bin2gray(input [ADDR_WIDTH:0] b);
+    bin2gray = b ^ (b >> 1);
+endfunction
+
+// write side, on s_clk
+reg  [ADDR_WIDTH:0] wr_ptr_reg = 0;
+reg  [ADDR_WIDTH:0] wr_ptr_gray_reg = 0;
+reg  [ADDR_WIDTH:0] wr_ptr_commit_reg = 0;
+reg  [ADDR_WIDTH:0] wr_ptr_sync_commit_reg = 0;  // held still while it crosses
+reg                 wr_ptr_update_valid_reg = 1'b0;  // a commit waits to be sent
+reg                 wr_ptr_update_reg = 1'b0;        // toggles to send one
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_ack_sync1_reg = 1'b0;  // the toggle, back again
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_ack_sync2_reg = 1'b0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] rd_ptr_gray_sync1_reg = 0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] rd_ptr_gray_sync2_reg = 0;
+
+// read side, on m_clk
+reg  [ADDR_WIDTH:0] rd_ptr_reg = 0;
+reg  [ADDR_WIDTH:0] rd_ptr_gray_reg = 0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] wr_ptr_commit_sync_reg = 0;
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_sync3_reg = 1'b0;
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_sync1_reg = 1'b0;
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_sync2_reg = 1'b0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] wr_ptr_gray_sync1_reg = 0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] wr_ptr_gray_sync2_reg = 0;
+
+(* ramstyle = "no_rw_check" *)
+reg [9:0] mem [(2**ADDR_WIDTH)-1:0];
+reg [9:0] m_axis_reg = 0;
+reg       m_axis_tvalid_reg = 1'b0;
+
+wire full  = (wr_ptr_gray_reg == (rd_ptr_gray_sync2_reg ^ FULL_MASK));
+// the frame being written fills the whole FIFO by itself
+wire full_wr = (wr_ptr_reg == (wr_ptr_commit_reg ^ {1'b1, {ADDR_WIDTH{1'b0}}}));
+wire empty = FRAME_FIFO ? (rd_ptr_reg == wr_ptr_commit_sync_reg)
+                        : (rd_ptr_gray_reg == wr_ptr_gray_sync2_reg);
+
+reg drop_frame_reg = 1'b0;
+reg overflow_reg = 1'b0;
+reg bad_frame_reg = 1'b0;
+reg good_frame_reg = 1'b0;
+
+assign s_axis_tready = FRAME_FIFO ? (!full || (full_wr && DROP_OVERSIZE_FRAME) || DROP_WHEN_FULL) : !full;
+assign s_status_overflow = overflow_reg;
+assign s_status_bad_frame = bad_frame_reg;
+assign s_status_good_frame = good_frame_reg;
+
+wire write = s_axis_tvalid && s_axis_tready;
+wire read  = !empty && (!m_axis_tvalid_reg || m_axis_tready);
+
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign {m_axis_tuser, m_axis_tlast, m_axis_tdata} = m_axis_reg;
+
+always @(posedge s_clk) begin
+    // send the newest commit pointer when no handshake is in progress
+    if (wr_ptr_update_valid_reg && wr_ptr_update_reg == wr_ptr_update_ack_sync2_reg) begin
+        wr_ptr_update_valid_reg <= 1'b0;
+        wr_ptr_sync_commit_reg <= wr_ptr_commit_reg;
+        wr_ptr_update_reg <= !wr_ptr_update_reg;
+    end
+
+    overflow_reg <= 1'b0;
+    bad_frame_reg <= 1'b0;
+    good_frame_reg <= 1'b0;
+
+    if (write && FRAME_FIFO && ((full && DROP_WHEN_FULL) || (full_wr && DROP_OVERSIZE_FRAME) || drop_frame_reg)) begin
+        // full, too long, or already dropping: nothing is written, and at tlast the frame goes
+        drop_frame_reg <= 1'b1;
+        if (s_axis_tlast) begin
+            wr_ptr_reg <= wr_ptr_commit_reg;
+            wr_ptr_gray_reg <= bin2gray(wr_ptr_commit_reg);
+            drop_frame_reg <= 1'b0;
+            overflow_reg <= 1'b1;
+        end
+    end else if (write) begin
+        mem[wr_ptr_reg[ADDR_WIDTH-1:0]] <= {s_axis_tuser, s_axis_tlast, s_axis_tdata};
+        wr_ptr_reg <= wr_ptr_reg + 1;
+        wr_ptr_gray_reg <= bin2gray(wr_ptr_reg + 1);
+        if (FRAME_FIFO && s_axis_tlast) begin
+            if (s_axis_tuser) begin
+                // bad frame: forget it
+                wr_ptr_reg <= wr_ptr_commit_reg;
+                wr_ptr_gray_reg <= bin2gray(wr_ptr_commit_reg);
+                bad_frame_reg <= 1'b1;
+            end else begin
+                // good frame: commit it, and send the new commit pointer across
+                wr_ptr_commit_reg <= wr_ptr_reg + 1;
+                wr_ptr_update_valid_reg <= 1'b1;
+                good_frame_reg <= 1'b1;
+            end
+        end
+    end
+
+    if (s_rst) begin
+        wr_ptr_reg <= 0;
+        wr_ptr_gray_reg <= 0;
+        wr_ptr_commit_reg <= 0;
+        wr_ptr_sync_commit_reg <= 0;
+        wr_ptr_update_valid_reg <= 1'b0;
+        wr_ptr_update_reg <= 1'b0;
+        drop_frame_reg <= 1'b0;
+        overflow_reg <= 1'b0;
+        bad_frame_reg <= 1'b0;
+        good_frame_reg <= 1'b0;
+    end
+end
+
+// each Gray pointer crosses through two registers clocked by the other side
+always @(posedge s_clk) begin
+    rd_ptr_gray_sync1_reg <= rd_ptr_gray_reg;
+    rd_ptr_gray_sync2_reg <= rd_ptr_gray_sync1_reg;
+end
+always @(posedge m_clk) begin
+    wr_ptr_gray_sync1_reg <= wr_ptr_gray_reg;
+    wr_ptr_gray_sync2_reg <= wr_ptr_gray_sync1_reg;
+end
+always @(posedge m_clk) begin
+    wr_ptr_update_sync1_reg <= wr_ptr_update_reg;
+    wr_ptr_update_sync2_reg <= wr_ptr_update_sync1_reg;
+end
+always @(posedge s_clk) begin
+    wr_ptr_update_ack_sync1_reg <= wr_ptr_update_sync3_reg;
+    wr_ptr_update_ack_sync2_reg <= wr_ptr_update_ack_sync1_reg;
+end
+
+always @(posedge m_clk) begin
+    // a new commit pointer has arrived: it has been still for a whole cycle, take it
+    wr_ptr_update_sync3_reg <= wr_ptr_update_sync2_reg;
+    if (wr_ptr_update_sync2_reg != wr_ptr_update_sync3_reg) begin
+        wr_ptr_commit_sync_reg <= wr_ptr_sync_commit_reg;
+    end
+
+    if (read) begin
+        m_axis_reg <= mem[rd_ptr_reg[ADDR_WIDTH-1:0]];
+        rd_ptr_reg <= rd_ptr_reg + 1;
+        rd_ptr_gray_reg <= bin2gray(rd_ptr_reg + 1);
+        m_axis_tvalid_reg <= 1'b1;
+    end else if (m_axis_tready) begin
+        m_axis_tvalid_reg <= 1'b0;
+    end
+
+    if (m_rst) begin
+        rd_ptr_reg <= 0;
+        rd_ptr_gray_reg <= 0;
+        wr_ptr_commit_sync_reg <= 0;
+        wr_ptr_update_sync3_reg <= 1'b0;
+        m_axis_tvalid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        s_clk = 1'b0;
+reg        m_clk = 1'b0;
+reg        s_rst = 1'b1;
+reg        m_rst = 1'b1;
+reg  [7:0] s_axis_tdata = 8'd0;
+reg        s_axis_tvalid = 1'b0;
+reg        s_axis_tlast = 1'b0;
+reg        s_axis_tuser = 1'b0;
+wire       s_axis_tready;
+wire [7:0] m_axis_tdata;
+wire       m_axis_tvalid, m_axis_tlast, m_axis_tuser;
+reg        m_axis_tready = 1'b0;
+wire       overflow, bad_frame, good_frame;
+
+axis_async_fifo #(.DEPTH(16), .FRAME_FIFO(1), .DROP_WHEN_FULL(1)) dut (
+    .s_clk(s_clk), .s_rst(s_rst),
+    .s_axis_tdata(s_axis_tdata), .s_axis_tvalid(s_axis_tvalid), .s_axis_tready(s_axis_tready),
+    .s_axis_tlast(s_axis_tlast), .s_axis_tuser(s_axis_tuser),
+    .m_clk(m_clk), .m_rst(m_rst),
+    .m_axis_tdata(m_axis_tdata), .m_axis_tvalid(m_axis_tvalid), .m_axis_tready(m_axis_tready),
+    .m_axis_tlast(m_axis_tlast), .m_axis_tuser(m_axis_tuser),
+    .s_status_overflow(overflow), .s_status_bad_frame(bad_frame), .s_status_good_frame(good_frame)
+);
+
+always #4 s_clk = ~s_clk;    // 8 ns
+always #5 m_clk = ~m_clk;    // 10 ns
+
+integer errors = 0;
+integer n_frame = 0;         // frames sent; frame f carries bytes f*16+0, f*16+1, ...
+
+// the scoreboard: bytes that must come out, and which of them end a frame
+reg [7:0] want [0:1023];
+reg       want_last [0:1023];
+integer   n_want = 0, n_out = 0;
+integer   n_good = 0, n_bad = 0, n_over = 0;
+
+// one frame of len bytes, tuser on its last byte if bad; it joins the scoreboard if it must survive
+task send_frame;
+    input integer len;
+    input         bad;
+    input         survives;
+    integer k;
+    begin
+        for (k = 0; k < len && survives; k = k + 1) begin
+            want[n_want] = n_frame * 16 + k;
+            want_last[n_want] = (k == len - 1);
+            n_want = n_want + 1;
+        end
+        k = 0;
+        while (k < len) begin
+            s_axis_tdata = n_frame * 16 + k;
+            s_axis_tvalid = 1'b1;
+            s_axis_tlast = (k == len - 1);
+            s_axis_tuser = bad && (k == len - 1);
+            @(posedge s_clk);
+            if (s_axis_tready) k = k + 1;
+            @(negedge s_clk);
+        end
+        s_axis_tvalid = 1'b0;
+        s_axis_tlast = 1'b0;
+        s_axis_tuser = 1'b0;
+        n_frame = n_frame + 1;
+        repeat (40) @(negedge s_clk);      // every crossing has finished
+    end
+endtask
+
+// the write side: s_axis_tready never falls, and the pulses are counted
+always @(posedge s_clk) begin
+    if (!s_rst) begin
+        if (!s_axis_tready) begin
+            $display("t=%0d ns: s_axis_tready is low", $time);
+            errors = errors + 1;
+        end
+        if (good_frame) n_good = n_good + 1;
+        if (bad_frame) n_bad = n_bad + 1;
+        if (overflow) n_over = n_over + 1;
+    end
+end
+
+// the read side: every byte against the scoreboard
+always @(posedge m_clk) begin
+    if (m_axis_tvalid && m_axis_tready) begin
+        if (n_out >= n_want || m_axis_tdata !== want[n_out] || m_axis_tlast !== want_last[n_out]) begin
+            $display("t=%0d ns: byte %0d out is %h (last %b), expected %h (last %b)", $time, n_out,
+                     m_axis_tdata, m_axis_tlast, want[n_out], want_last[n_out]);
+            errors = errors + 1;
+        end
+        n_out = n_out + 1;
+    end
+end
+
+task read_all;
+    begin
+        m_axis_tready = 1'b1;
+        repeat (60) @(negedge s_clk);
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (3) @(negedge s_clk);
+    s_rst = 1'b0;
+    m_rst = 1'b0;
+    repeat (3) @(negedge s_clk);
+
+    // Story 1: reader stopped. 12 bytes fit; the next 12 cannot and are dropped whole; 3 fit
+    // in the room the dropped frame gave back. A FIFO that waits instead lowers tready; one
+    // that does not roll back puts the dropped frame's first bytes in front of the 3.
+    m_axis_tready = 1'b0;
+    send_frame(12, 0, 1);
+    send_frame(12, 0, 0);
+    send_frame(3, 0, 1);
+    read_all;
+
+    // Story 2: reader running. 16 bytes fit exactly; 17 never can; 16 again. A full_wr that
+    // comes a byte early drops the first frame; a drop_frame_reg that is never cleared drops
+    // the third.
+    send_frame(16, 0, 1);
+    send_frame(17, 0, 0);
+    send_frame(16, 0, 1);
+
+    // Story 3: reader stopped. 10 bytes fit; 10 more with tuser are dropped for lack of room
+    // (an overflow, not a bad frame); then 3 good bytes.
+    m_axis_tready = 1'b0;
+    send_frame(10, 0, 1);
+    send_frame(10, 1, 0);
+    send_frame(3, 0, 1);
+    read_all;
+
+    if (n_out !== n_want) begin
+        $display("t=%0d ns: %0d bytes came out, expected %0d", $time, n_out, n_want);
+        errors = errors + 1;
+    end
+    if (n_good !== 6 || n_over !== 3 || n_bad !== 0) begin
+        $display("t=%0d ns: pulses good %0d, overflow %0d, bad %0d; expected 6, 3, 0", $time, n_good, n_over, n_bad);
+        errors = errors + 1;
+    end
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+One new branch in front of the write, taken whenever the byte must not be stored, and the real file's `s_axis_tready` so that the write side's promise matches what it does. A dropped frame ends exactly like a bad one, with the write pointer back at the commit pointer, so the read side, which only ever sees committed bytes, needs no change at all. `full_wr` uses the trick of `full` against the commit pointer.
+
+The model testbench waits forty cycles after each frame, so that the commit has crossed, the read side has fetched its first byte, and the read pointer has crossed back: then the room left for the next frame is certain, and so is its fate.
+
+- **Twelve bytes, twelve, three, with the reader stopped** catch the FIFO that waits (`s_axis_tready` falls) and the one that does not roll back (the dropped frame's bytes come out before the three).
+- **Sixteen, seventeen, sixteen, with the reader running** catch the `full_wr` a byte early (the first sixteen are dropped) and the `drop_frame_reg` that is never cleared (the second sixteen are dropped).
+- **A frame with `tuser` dropped for lack of room** counts as an overflow: the pulse counts check that each frame is reported once, for the right reason.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg s_clk = 1'b0;
+reg m_clk = 1'b0;
+always #4 s_clk = ~s_clk;          // 8 ns
+always #5 m_clk = ~m_clk;          // 10 ns
+reg rst = 1'b1;
+reg go = 1'b0;
+integer errors = 0;
+
+// drop when full at 16 and at the smallest depth; wait when full at 16; normal mode at 16
+tb_drop_side #(.DEPTH(16), .FRAME(1), .DWF(1), .SEED(11)) df16 (.s_clk(s_clk), .m_clk(m_clk), .rst(rst), .go(go));
+tb_drop_side #(.DEPTH(2),  .FRAME(1), .DWF(1), .SEED(12)) df2  (.s_clk(s_clk), .m_clk(m_clk), .rst(rst), .go(go));
+tb_drop_side #(.DEPTH(16), .FRAME(1), .DWF(0), .SEED(13)) wf16 (.s_clk(s_clk), .m_clk(m_clk), .rst(rst), .go(go));
+tb_drop_side #(.DEPTH(16), .FRAME(0), .DWF(0), .SEED(14)) nf16 (.s_clk(s_clk), .m_clk(m_clk), .rst(rst), .go(go));
+
+integer t;
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    #100 rst = 1'b0;
+    #100 go = 1'b1;
+    // the directed part first; the recording stops once every side has finished it
+    wait (df16.dir_done && df2.dir_done && wf16.dir_done && nf16.dir_done);
+    $dumpoff;
+    t = 0;
+    while (!(df16.done && df2.done && wf16.done && nf16.done) && t < 100000) begin
+        #10;
+        t = t + 1;
+    end
+    if (!(df16.done && df2.done && wf16.done && nf16.done)) begin
+        $display("t=%0d ns: the run did not finish", $time);
+        errors = errors + 1;
+    end
+    errors = errors + df16.errors + df2.errors + wf16.errors + nf16.errors;
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+// One FIFO with its sender, reader and checker. Every frame carries its number in its first
+// byte, and byte k of frame f is f*7+k, so the checker knows what each byte must be.
+module tb_drop_side #(
+    parameter DEPTH = 16,
+    parameter FRAME = 1,
+    parameter DWF = 1,
+    parameter SEED = 1
+) (
+    input wire s_clk,
+    input wire m_clk,
+    input wire rst,
+    input wire go
+);
+
+reg        s_rst = 1'b1;
+reg        m_rst = 1'b1;
+reg  [7:0] s_axis_tdata = 8'd0;
+reg        s_axis_tvalid = 1'b0;
+reg        s_axis_tlast = 1'b0;
+reg        s_axis_tuser = 1'b0;
+wire       s_axis_tready;
+wire [7:0] m_axis_tdata;
+wire       m_axis_tvalid, m_axis_tlast, m_axis_tuser;
+reg        m_axis_tready = 1'b0;
+wire       st_over, st_bad, st_good;
+
+axis_async_fifo #(.DEPTH(DEPTH), .FRAME_FIFO(FRAME), .DROP_WHEN_FULL(DWF)) dut (
+    .s_clk(s_clk), .s_rst(s_rst),
+    .s_axis_tdata(s_axis_tdata), .s_axis_tvalid(s_axis_tvalid), .s_axis_tready(s_axis_tready),
+    .s_axis_tlast(s_axis_tlast), .s_axis_tuser(s_axis_tuser),
+    .m_clk(m_clk), .m_rst(m_rst),
+    .m_axis_tdata(m_axis_tdata), .m_axis_tvalid(m_axis_tvalid), .m_axis_tready(m_axis_tready),
+    .m_axis_tlast(m_axis_tlast), .m_axis_tuser(m_axis_tuser),
+    .s_status_overflow(st_over), .s_status_bad_frame(st_bad), .s_status_good_frame(st_good)
+);
+
+always @(negedge s_clk) s_rst <= rst;
+always @(negedge m_clk) m_rst <= rst;
+
+integer errors = 0;
+reg     dir_done = 1'b0;
+reg     done = 1'b0;
+integer seed = SEED;
+
+task automatic fail;
+    input [8*64-1:0] what;
+    begin
+        if (errors < 6) $display("t=%0d ns: [%m] %0s", $time, what);
+        errors = errors + 1;
+    end
+endtask
+
+integer f_len [0:255];        // length of each frame sent, by number
+reg     f_bad [0:255];        // sent with tuser
+integer sent = 0;             // frames sent
+integer n_good = 0, n_bad = 0, n_over = 0;   // pulses
+integer waited = 0;           // falling edges on which a byte was offered and not taken
+reg     stuck = 1'b0;         // a byte was never taken: the rest of the run is skipped
+integer must_out [0:255];     // frames that must come out in the directed part, in order
+integer n_must = 0;
+
+// one frame: number `sent`, len bytes, tuser on the last byte if bad; gap cycles between bytes
+task send_frame;
+    input integer len;
+    input         bad;
+    input integer gap;
+    integer k, t;
+    begin
+        f_len[sent % 256] = len;
+        f_bad[sent % 256] = bad;
+        k = 0;
+        t = 0;
+        while (k < len && !stuck) begin
+            t = t + 1;
+            if (t > 2000) begin
+                fail("a byte was offered for 2000 cycles and never taken");
+                stuck = 1'b1;
+            end
+            s_axis_tdata = (sent * 7 + k);
+            s_axis_tvalid = 1'b1;
+            s_axis_tlast = (k == len - 1);
+            s_axis_tuser = (k == len - 1) && bad;
+            @(posedge s_clk);
+            if (s_axis_tready) k = k + 1;
+            else waited = waited + 1;
+            @(negedge s_clk);
+            if (gap > 0) begin
+                s_axis_tvalid = 1'b0;
+                repeat (gap) @(negedge s_clk);
+            end
+        end
+        s_axis_tvalid = 1'b0;
+        s_axis_tlast = 1'b0;
+        s_axis_tuser = 1'b0;
+        sent = sent + 1;
+    end
+endtask
+
+always @(posedge s_clk) begin
+    if (!s_rst) begin
+        if (st_good) n_good = n_good + 1;
+        if (st_bad) n_bad = n_bad + 1;
+        if (st_over) n_over = n_over + 1;
+        if (DWF && FRAME && !s_axis_tready) fail("s_axis_tready fell with DROP_WHEN_FULL");
+        if (!FRAME && (st_good || st_bad || st_over)) fail("a status pulse in normal mode");
+    end
+end
+
+// the checker: whole frames, in increasing number, each intact; in the directed part exactly
+// the frames in must_out
+integer cur = -1, pos = 0, last_out = -1, n_out = 0, n_chk = 0;
+reg     checking_dir = 1'b1;
+always @(posedge m_clk) begin
+    if (m_axis_tvalid && m_axis_tready) begin
+        if (pos == 0) begin
+            cur = -1;
+            // find the frame whose number matches the first byte, after the last one out
+            for (n_chk = last_out + 1; n_chk <= sent && cur < 0; n_chk = n_chk + 1)
+                if (m_axis_tdata == ((n_chk * 7) & 8'hFF)) cur = n_chk;
+            if (cur < 0) fail("a frame came out that was not sent, or out of order");
+            if (checking_dir && FRAME && (n_out >= n_must || must_out[n_out] != cur)) fail("the wrong frame came out");
+        end
+        if (cur >= 0) begin
+            if (m_axis_tdata !== ((cur * 7 + pos) & 8'hFF) ||
+                m_axis_tlast !== (pos == f_len[cur % 256] - 1) ||
+                (FRAME && m_axis_tuser)) fail("a byte came out wrong");
+        end
+        pos = pos + 1;
+        if (m_axis_tlast) begin
+            if (cur >= 0) last_out = cur;
+            pos = 0;
+            n_out = n_out + 1;
+        end
+    end
+end
+
+task settle;                  // long enough for every crossing to finish
+    begin
+        repeat (40) @(negedge s_clk);
+    end
+endtask
+
+task drain;                   // read everything, then stop reading
+    begin
+        m_axis_tready = 1'b1;
+        repeat (80) @(negedge s_clk);
+        m_axis_tready = 1'b0;
+        settle;
+    end
+endtask
+
+integer n, len, g0, o0, w0;
+reg     tx_finished = 1'b0;
+initial begin
+    wait (go);
+    @(negedge s_clk);
+    if (FRAME && DWF && DEPTH >= 16) begin
+        // a frame that fits, one that cannot with the reader stopped, one that fits again
+        must_out[n_must] = sent; n_must = n_must + 1;
+        send_frame(12, 0, 0); settle;
+        send_frame(12, 0, 0); settle;
+        must_out[n_must] = sent; n_must = n_must + 1;
+        send_frame(3, 0, 0); settle;
+        drain;
+        // exactly DEPTH bytes fit, DEPTH + 1 never do, with the reader running
+        m_axis_tready = 1'b1;
+        must_out[n_must] = sent; n_must = n_must + 1;
+        send_frame(DEPTH, 0, 0); settle;
+        send_frame(DEPTH + 1, 0, 0); settle;
+        must_out[n_must] = sent; n_must = n_must + 1;
+        send_frame(DEPTH, 0, 0); settle;
+        drain;
+        // dropped for lack of room although its last byte has tuser: an overflow, not a bad frame
+        must_out[n_must] = sent; n_must = n_must + 1;
+        send_frame(10, 0, 0); settle;
+        send_frame(10, 1, 0); settle;
+        // a bad frame that fits, and a good one
+        send_frame(2, 1, 0); settle;
+        must_out[n_must] = sent; n_must = n_must + 1;
+        send_frame(3, 0, 0); settle;
+        drain;
+        if (n_good !== 6 || n_over !== 3 || n_bad !== 1) fail("status pulses: expected good 6, overflow 3, bad 1");
+    end else if (FRAME && DWF) begin
+        // the smallest FIFO: 1 and 2 bytes fit, 3 never do; with the reader stopped a second
+        // frame of two finds too little room
+        m_axis_tready = 1'b1;
+        must_out[n_must] = sent; n_must = n_must + 1;
+        send_frame(1, 0, 0); settle;
+        must_out[n_must] = sent; n_must = n_must + 1;
+        send_frame(2, 0, 0); settle;
+        send_frame(3, 0, 0); settle;
+        drain;
+        must_out[n_must] = sent; n_must = n_must + 1;
+        send_frame(2, 0, 0); settle;
+        send_frame(2, 0, 0); settle;
+        drain;
+        if (n_good !== 3 || n_over !== 2 || n_bad !== 0) fail("status pulses: expected good 3, overflow 2, bad 0");
+    end else if (FRAME) begin
+        // waiting when full: the second frame waits for the reader instead of being dropped
+        must_out[n_must] = sent; n_must = n_must + 1;
+        send_frame(12, 0, 0); settle;
+        must_out[n_must] = sent; n_must = n_must + 1;
+        w0 = waited;
+        fork
+            send_frame(12, 0, 0);
+            begin
+                repeat (40) @(negedge s_clk);
+                m_axis_tready = 1'b1;
+            end
+        join
+        settle;
+        if (waited == w0) fail("the writer never had to wait with DROP_WHEN_FULL 0");
+        // but a frame longer than the FIFO is still dropped, and tready stays high for it
+        w0 = waited;
+        send_frame(DEPTH + 1, 0, 0); settle;
+        if (waited != w0) fail("s_axis_tready fell for an oversize frame");
+        must_out[n_must] = sent; n_must = n_must + 1;
+        send_frame(5, 0, 0); settle;
+        drain;
+        if (n_good !== 3 || n_over !== 1) fail("status pulses: expected good 3, overflow 1");
+    end else begin
+        // normal mode: bytes flow as they come, tlast and tuser included, no drops
+        m_axis_tready = 1'b1;
+        for (n = 0; n < 4; n = n + 1) begin
+            must_out[n_must] = sent; n_must = n_must + 1;
+            send_frame(5 + n, 0, 1);
+        end
+        drain;
+    end
+    if (n_out != n_must) fail("the directed frames did not all come out");
+    dir_done = 1'b1;
+    @(negedge s_clk);
+    checking_dir = 1'b0;
+
+    // random: frames of 1 to DEPTH + 4 bytes, some bad, with the reader stalling at random.
+    // Whatever is dropped, every frame that comes out is whole and in order, and the pulses
+    // account for every frame sent.
+    g0 = n_good;
+    o0 = n_over;
+    fork
+        begin
+            for (n = 0; n < 120 && !stuck; n = n + 1) begin
+                len = 1 + $unsigned($random(seed)) % (DEPTH + 4);
+                if (!FRAME || !DWF) len = 1 + $unsigned($random(seed)) % DEPTH;
+                send_frame(len, FRAME && ($unsigned($random(seed)) % 8 == 0), $unsigned($random(seed)) % 2);
+            end
+            settle;
+            tx_finished = 1'b1;
+        end
+        begin
+            while (!tx_finished) begin
+                m_axis_tready = ($unsigned($random(seed)) % 4 != 0);
+                @(negedge m_clk);
+            end
+        end
+    join
+    m_axis_tready = 1'b1;
+    repeat (100) @(negedge m_clk);
+    if (FRAME && (n_good + n_bad + n_over != sent)) fail("pulses do not add up to the frames sent");
+    if (FRAME && (n_good - g0 != n_out - n_must)) fail("good-frame pulses differ from frames out");
+    if (FRAME && !DWF && n_over != o0) fail("a frame no longer than DEPTH was dropped while waiting was allowed");
+    done = 1'b1;
+end
+
+endmodule
+
+@@ mutant s_axis_tready still falls when the FIFO is full, as if DROP_WHEN_FULL were 0
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_async_fifo #(
+    parameter DEPTH = 16,
+    parameter FRAME_FIFO = 0,
+    parameter DROP_OVERSIZE_FRAME = FRAME_FIFO,
+    parameter DROP_WHEN_FULL = 0
+) (
+    input  wire       s_clk,
+    input  wire       s_rst,
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    input  wire       m_clk,
+    input  wire       m_rst,
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser,
+
+    output wire       s_status_overflow,
+    output wire       s_status_bad_frame,
+    output wire       s_status_good_frame
+);
+
+localparam ADDR_WIDTH = $clog2(DEPTH);
+localparam [ADDR_WIDTH:0] FULL_MASK = 3 << (ADDR_WIDTH - 1);
+
+function [ADDR_WIDTH:0] bin2gray(input [ADDR_WIDTH:0] b);
+    bin2gray = b ^ (b >> 1);
+endfunction
+
+// write side, on s_clk
+reg  [ADDR_WIDTH:0] wr_ptr_reg = 0;
+reg  [ADDR_WIDTH:0] wr_ptr_gray_reg = 0;
+reg  [ADDR_WIDTH:0] wr_ptr_commit_reg = 0;
+reg  [ADDR_WIDTH:0] wr_ptr_sync_commit_reg = 0;  // held still while it crosses
+reg                 wr_ptr_update_valid_reg = 1'b0;  // a commit waits to be sent
+reg                 wr_ptr_update_reg = 1'b0;        // toggles to send one
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_ack_sync1_reg = 1'b0;  // the toggle, back again
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_ack_sync2_reg = 1'b0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] rd_ptr_gray_sync1_reg = 0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] rd_ptr_gray_sync2_reg = 0;
+
+// read side, on m_clk
+reg  [ADDR_WIDTH:0] rd_ptr_reg = 0;
+reg  [ADDR_WIDTH:0] rd_ptr_gray_reg = 0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] wr_ptr_commit_sync_reg = 0;
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_sync3_reg = 1'b0;
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_sync1_reg = 1'b0;
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_sync2_reg = 1'b0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] wr_ptr_gray_sync1_reg = 0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] wr_ptr_gray_sync2_reg = 0;
+
+(* ramstyle = "no_rw_check" *)
+reg [9:0] mem [(2**ADDR_WIDTH)-1:0];
+reg [9:0] m_axis_reg = 0;
+reg       m_axis_tvalid_reg = 1'b0;
+
+wire full  = (wr_ptr_gray_reg == (rd_ptr_gray_sync2_reg ^ FULL_MASK));
+// the frame being written fills the whole FIFO by itself
+wire full_wr = (wr_ptr_reg == (wr_ptr_commit_reg ^ {1'b1, {ADDR_WIDTH{1'b0}}}));
+wire empty = FRAME_FIFO ? (rd_ptr_reg == wr_ptr_commit_sync_reg)
+                        : (rd_ptr_gray_reg == wr_ptr_gray_sync2_reg);
+
+reg drop_frame_reg = 1'b0;
+reg overflow_reg = 1'b0;
+reg bad_frame_reg = 1'b0;
+reg good_frame_reg = 1'b0;
+
+assign s_axis_tready = FRAME_FIFO ? (!full || (full_wr && DROP_OVERSIZE_FRAME)) : !full;
+assign s_status_overflow = overflow_reg;
+assign s_status_bad_frame = bad_frame_reg;
+assign s_status_good_frame = good_frame_reg;
+
+wire write = s_axis_tvalid && s_axis_tready;
+wire read  = !empty && (!m_axis_tvalid_reg || m_axis_tready);
+
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign {m_axis_tuser, m_axis_tlast, m_axis_tdata} = m_axis_reg;
+
+always @(posedge s_clk) begin
+    // send the newest commit pointer when no handshake is in progress
+    if (wr_ptr_update_valid_reg && wr_ptr_update_reg == wr_ptr_update_ack_sync2_reg) begin
+        wr_ptr_update_valid_reg <= 1'b0;
+        wr_ptr_sync_commit_reg <= wr_ptr_commit_reg;
+        wr_ptr_update_reg <= !wr_ptr_update_reg;
+    end
+
+    overflow_reg <= 1'b0;
+    bad_frame_reg <= 1'b0;
+    good_frame_reg <= 1'b0;
+
+    if (write && FRAME_FIFO && ((full && DROP_WHEN_FULL) || (full_wr && DROP_OVERSIZE_FRAME) || drop_frame_reg)) begin
+        // full, too long, or already dropping: nothing is written, and at tlast the frame goes
+        drop_frame_reg <= 1'b1;
+        if (s_axis_tlast) begin
+            wr_ptr_reg <= wr_ptr_commit_reg;
+            wr_ptr_gray_reg <= bin2gray(wr_ptr_commit_reg);
+            drop_frame_reg <= 1'b0;
+            overflow_reg <= 1'b1;
+        end
+    end else if (write) begin
+        mem[wr_ptr_reg[ADDR_WIDTH-1:0]] <= {s_axis_tuser, s_axis_tlast, s_axis_tdata};
+        wr_ptr_reg <= wr_ptr_reg + 1;
+        wr_ptr_gray_reg <= bin2gray(wr_ptr_reg + 1);
+        if (FRAME_FIFO && s_axis_tlast) begin
+            if (s_axis_tuser) begin
+                // bad frame: forget it
+                wr_ptr_reg <= wr_ptr_commit_reg;
+                wr_ptr_gray_reg <= bin2gray(wr_ptr_commit_reg);
+                bad_frame_reg <= 1'b1;
+            end else begin
+                // good frame: commit it, and send the new commit pointer across
+                wr_ptr_commit_reg <= wr_ptr_reg + 1;
+                wr_ptr_update_valid_reg <= 1'b1;
+                good_frame_reg <= 1'b1;
+            end
+        end
+    end
+
+    if (s_rst) begin
+        wr_ptr_reg <= 0;
+        wr_ptr_gray_reg <= 0;
+        wr_ptr_commit_reg <= 0;
+        wr_ptr_sync_commit_reg <= 0;
+        wr_ptr_update_valid_reg <= 1'b0;
+        wr_ptr_update_reg <= 1'b0;
+        drop_frame_reg <= 1'b0;
+        overflow_reg <= 1'b0;
+        bad_frame_reg <= 1'b0;
+        good_frame_reg <= 1'b0;
+    end
+end
+
+// each Gray pointer crosses through two registers clocked by the other side
+always @(posedge s_clk) begin
+    rd_ptr_gray_sync1_reg <= rd_ptr_gray_reg;
+    rd_ptr_gray_sync2_reg <= rd_ptr_gray_sync1_reg;
+end
+always @(posedge m_clk) begin
+    wr_ptr_gray_sync1_reg <= wr_ptr_gray_reg;
+    wr_ptr_gray_sync2_reg <= wr_ptr_gray_sync1_reg;
+end
+always @(posedge m_clk) begin
+    wr_ptr_update_sync1_reg <= wr_ptr_update_reg;
+    wr_ptr_update_sync2_reg <= wr_ptr_update_sync1_reg;
+end
+always @(posedge s_clk) begin
+    wr_ptr_update_ack_sync1_reg <= wr_ptr_update_sync3_reg;
+    wr_ptr_update_ack_sync2_reg <= wr_ptr_update_ack_sync1_reg;
+end
+
+always @(posedge m_clk) begin
+    // a new commit pointer has arrived: it has been still for a whole cycle, take it
+    wr_ptr_update_sync3_reg <= wr_ptr_update_sync2_reg;
+    if (wr_ptr_update_sync2_reg != wr_ptr_update_sync3_reg) begin
+        wr_ptr_commit_sync_reg <= wr_ptr_sync_commit_reg;
+    end
+
+    if (read) begin
+        m_axis_reg <= mem[rd_ptr_reg[ADDR_WIDTH-1:0]];
+        rd_ptr_reg <= rd_ptr_reg + 1;
+        rd_ptr_gray_reg <= bin2gray(rd_ptr_reg + 1);
+        m_axis_tvalid_reg <= 1'b1;
+    end else if (m_axis_tready) begin
+        m_axis_tvalid_reg <= 1'b0;
+    end
+
+    if (m_rst) begin
+        rd_ptr_reg <= 0;
+        rd_ptr_gray_reg <= 0;
+        wr_ptr_commit_sync_reg <= 0;
+        wr_ptr_update_sync3_reg <= 1'b0;
+        m_axis_tvalid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant A dropped frame is not rolled back at tlast, so its first bytes come out in front of the next frame
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_async_fifo #(
+    parameter DEPTH = 16,
+    parameter FRAME_FIFO = 0,
+    parameter DROP_OVERSIZE_FRAME = FRAME_FIFO,
+    parameter DROP_WHEN_FULL = 0
+) (
+    input  wire       s_clk,
+    input  wire       s_rst,
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    input  wire       m_clk,
+    input  wire       m_rst,
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser,
+
+    output wire       s_status_overflow,
+    output wire       s_status_bad_frame,
+    output wire       s_status_good_frame
+);
+
+localparam ADDR_WIDTH = $clog2(DEPTH);
+localparam [ADDR_WIDTH:0] FULL_MASK = 3 << (ADDR_WIDTH - 1);
+
+function [ADDR_WIDTH:0] bin2gray(input [ADDR_WIDTH:0] b);
+    bin2gray = b ^ (b >> 1);
+endfunction
+
+// write side, on s_clk
+reg  [ADDR_WIDTH:0] wr_ptr_reg = 0;
+reg  [ADDR_WIDTH:0] wr_ptr_gray_reg = 0;
+reg  [ADDR_WIDTH:0] wr_ptr_commit_reg = 0;
+reg  [ADDR_WIDTH:0] wr_ptr_sync_commit_reg = 0;  // held still while it crosses
+reg                 wr_ptr_update_valid_reg = 1'b0;  // a commit waits to be sent
+reg                 wr_ptr_update_reg = 1'b0;        // toggles to send one
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_ack_sync1_reg = 1'b0;  // the toggle, back again
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_ack_sync2_reg = 1'b0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] rd_ptr_gray_sync1_reg = 0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] rd_ptr_gray_sync2_reg = 0;
+
+// read side, on m_clk
+reg  [ADDR_WIDTH:0] rd_ptr_reg = 0;
+reg  [ADDR_WIDTH:0] rd_ptr_gray_reg = 0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] wr_ptr_commit_sync_reg = 0;
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_sync3_reg = 1'b0;
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_sync1_reg = 1'b0;
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_sync2_reg = 1'b0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] wr_ptr_gray_sync1_reg = 0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] wr_ptr_gray_sync2_reg = 0;
+
+(* ramstyle = "no_rw_check" *)
+reg [9:0] mem [(2**ADDR_WIDTH)-1:0];
+reg [9:0] m_axis_reg = 0;
+reg       m_axis_tvalid_reg = 1'b0;
+
+wire full  = (wr_ptr_gray_reg == (rd_ptr_gray_sync2_reg ^ FULL_MASK));
+// the frame being written fills the whole FIFO by itself
+wire full_wr = (wr_ptr_reg == (wr_ptr_commit_reg ^ {1'b1, {ADDR_WIDTH{1'b0}}}));
+wire empty = FRAME_FIFO ? (rd_ptr_reg == wr_ptr_commit_sync_reg)
+                        : (rd_ptr_gray_reg == wr_ptr_gray_sync2_reg);
+
+reg drop_frame_reg = 1'b0;
+reg overflow_reg = 1'b0;
+reg bad_frame_reg = 1'b0;
+reg good_frame_reg = 1'b0;
+
+assign s_axis_tready = FRAME_FIFO ? (!full || (full_wr && DROP_OVERSIZE_FRAME) || DROP_WHEN_FULL) : !full;
+assign s_status_overflow = overflow_reg;
+assign s_status_bad_frame = bad_frame_reg;
+assign s_status_good_frame = good_frame_reg;
+
+wire write = s_axis_tvalid && s_axis_tready;
+wire read  = !empty && (!m_axis_tvalid_reg || m_axis_tready);
+
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign {m_axis_tuser, m_axis_tlast, m_axis_tdata} = m_axis_reg;
+
+always @(posedge s_clk) begin
+    // send the newest commit pointer when no handshake is in progress
+    if (wr_ptr_update_valid_reg && wr_ptr_update_reg == wr_ptr_update_ack_sync2_reg) begin
+        wr_ptr_update_valid_reg <= 1'b0;
+        wr_ptr_sync_commit_reg <= wr_ptr_commit_reg;
+        wr_ptr_update_reg <= !wr_ptr_update_reg;
+    end
+
+    overflow_reg <= 1'b0;
+    bad_frame_reg <= 1'b0;
+    good_frame_reg <= 1'b0;
+
+    if (write && FRAME_FIFO && ((full && DROP_WHEN_FULL) || (full_wr && DROP_OVERSIZE_FRAME) || drop_frame_reg)) begin
+        // full, too long, or already dropping: nothing is written, and at tlast the frame goes
+        drop_frame_reg <= 1'b1;
+        if (s_axis_tlast) begin
+            drop_frame_reg <= 1'b0;
+            overflow_reg <= 1'b1;
+        end
+    end else if (write) begin
+        mem[wr_ptr_reg[ADDR_WIDTH-1:0]] <= {s_axis_tuser, s_axis_tlast, s_axis_tdata};
+        wr_ptr_reg <= wr_ptr_reg + 1;
+        wr_ptr_gray_reg <= bin2gray(wr_ptr_reg + 1);
+        if (FRAME_FIFO && s_axis_tlast) begin
+            if (s_axis_tuser) begin
+                // bad frame: forget it
+                wr_ptr_reg <= wr_ptr_commit_reg;
+                wr_ptr_gray_reg <= bin2gray(wr_ptr_commit_reg);
+                bad_frame_reg <= 1'b1;
+            end else begin
+                // good frame: commit it, and send the new commit pointer across
+                wr_ptr_commit_reg <= wr_ptr_reg + 1;
+                wr_ptr_update_valid_reg <= 1'b1;
+                good_frame_reg <= 1'b1;
+            end
+        end
+    end
+
+    if (s_rst) begin
+        wr_ptr_reg <= 0;
+        wr_ptr_gray_reg <= 0;
+        wr_ptr_commit_reg <= 0;
+        wr_ptr_sync_commit_reg <= 0;
+        wr_ptr_update_valid_reg <= 1'b0;
+        wr_ptr_update_reg <= 1'b0;
+        drop_frame_reg <= 1'b0;
+        overflow_reg <= 1'b0;
+        bad_frame_reg <= 1'b0;
+        good_frame_reg <= 1'b0;
+    end
+end
+
+// each Gray pointer crosses through two registers clocked by the other side
+always @(posedge s_clk) begin
+    rd_ptr_gray_sync1_reg <= rd_ptr_gray_reg;
+    rd_ptr_gray_sync2_reg <= rd_ptr_gray_sync1_reg;
+end
+always @(posedge m_clk) begin
+    wr_ptr_gray_sync1_reg <= wr_ptr_gray_reg;
+    wr_ptr_gray_sync2_reg <= wr_ptr_gray_sync1_reg;
+end
+always @(posedge m_clk) begin
+    wr_ptr_update_sync1_reg <= wr_ptr_update_reg;
+    wr_ptr_update_sync2_reg <= wr_ptr_update_sync1_reg;
+end
+always @(posedge s_clk) begin
+    wr_ptr_update_ack_sync1_reg <= wr_ptr_update_sync3_reg;
+    wr_ptr_update_ack_sync2_reg <= wr_ptr_update_ack_sync1_reg;
+end
+
+always @(posedge m_clk) begin
+    // a new commit pointer has arrived: it has been still for a whole cycle, take it
+    wr_ptr_update_sync3_reg <= wr_ptr_update_sync2_reg;
+    if (wr_ptr_update_sync2_reg != wr_ptr_update_sync3_reg) begin
+        wr_ptr_commit_sync_reg <= wr_ptr_sync_commit_reg;
+    end
+
+    if (read) begin
+        m_axis_reg <= mem[rd_ptr_reg[ADDR_WIDTH-1:0]];
+        rd_ptr_reg <= rd_ptr_reg + 1;
+        rd_ptr_gray_reg <= bin2gray(rd_ptr_reg + 1);
+        m_axis_tvalid_reg <= 1'b1;
+    end else if (m_axis_tready) begin
+        m_axis_tvalid_reg <= 1'b0;
+    end
+
+    if (m_rst) begin
+        rd_ptr_reg <= 0;
+        rd_ptr_gray_reg <= 0;
+        wr_ptr_commit_sync_reg <= 0;
+        wr_ptr_update_sync3_reg <= 1'b0;
+        m_axis_tvalid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant full_wr comes a byte early, so a frame of exactly DEPTH bytes is dropped
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_async_fifo #(
+    parameter DEPTH = 16,
+    parameter FRAME_FIFO = 0,
+    parameter DROP_OVERSIZE_FRAME = FRAME_FIFO,
+    parameter DROP_WHEN_FULL = 0
+) (
+    input  wire       s_clk,
+    input  wire       s_rst,
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    input  wire       m_clk,
+    input  wire       m_rst,
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser,
+
+    output wire       s_status_overflow,
+    output wire       s_status_bad_frame,
+    output wire       s_status_good_frame
+);
+
+localparam ADDR_WIDTH = $clog2(DEPTH);
+localparam [ADDR_WIDTH:0] FULL_MASK = 3 << (ADDR_WIDTH - 1);
+
+function [ADDR_WIDTH:0] bin2gray(input [ADDR_WIDTH:0] b);
+    bin2gray = b ^ (b >> 1);
+endfunction
+
+// write side, on s_clk
+reg  [ADDR_WIDTH:0] wr_ptr_reg = 0;
+reg  [ADDR_WIDTH:0] wr_ptr_gray_reg = 0;
+reg  [ADDR_WIDTH:0] wr_ptr_commit_reg = 0;
+reg  [ADDR_WIDTH:0] wr_ptr_sync_commit_reg = 0;  // held still while it crosses
+reg                 wr_ptr_update_valid_reg = 1'b0;  // a commit waits to be sent
+reg                 wr_ptr_update_reg = 1'b0;        // toggles to send one
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_ack_sync1_reg = 1'b0;  // the toggle, back again
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_ack_sync2_reg = 1'b0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] rd_ptr_gray_sync1_reg = 0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] rd_ptr_gray_sync2_reg = 0;
+
+// read side, on m_clk
+reg  [ADDR_WIDTH:0] rd_ptr_reg = 0;
+reg  [ADDR_WIDTH:0] rd_ptr_gray_reg = 0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] wr_ptr_commit_sync_reg = 0;
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_sync3_reg = 1'b0;
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_sync1_reg = 1'b0;
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_sync2_reg = 1'b0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] wr_ptr_gray_sync1_reg = 0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] wr_ptr_gray_sync2_reg = 0;
+
+(* ramstyle = "no_rw_check" *)
+reg [9:0] mem [(2**ADDR_WIDTH)-1:0];
+reg [9:0] m_axis_reg = 0;
+reg       m_axis_tvalid_reg = 1'b0;
+
+wire full  = (wr_ptr_gray_reg == (rd_ptr_gray_sync2_reg ^ FULL_MASK));
+// the frame being written fills the whole FIFO by itself
+wire full_wr = (wr_ptr_reg + 1'b1 == (wr_ptr_commit_reg ^ {1'b1, {ADDR_WIDTH{1'b0}}}));
+wire empty = FRAME_FIFO ? (rd_ptr_reg == wr_ptr_commit_sync_reg)
+                        : (rd_ptr_gray_reg == wr_ptr_gray_sync2_reg);
+
+reg drop_frame_reg = 1'b0;
+reg overflow_reg = 1'b0;
+reg bad_frame_reg = 1'b0;
+reg good_frame_reg = 1'b0;
+
+assign s_axis_tready = FRAME_FIFO ? (!full || (full_wr && DROP_OVERSIZE_FRAME) || DROP_WHEN_FULL) : !full;
+assign s_status_overflow = overflow_reg;
+assign s_status_bad_frame = bad_frame_reg;
+assign s_status_good_frame = good_frame_reg;
+
+wire write = s_axis_tvalid && s_axis_tready;
+wire read  = !empty && (!m_axis_tvalid_reg || m_axis_tready);
+
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign {m_axis_tuser, m_axis_tlast, m_axis_tdata} = m_axis_reg;
+
+always @(posedge s_clk) begin
+    // send the newest commit pointer when no handshake is in progress
+    if (wr_ptr_update_valid_reg && wr_ptr_update_reg == wr_ptr_update_ack_sync2_reg) begin
+        wr_ptr_update_valid_reg <= 1'b0;
+        wr_ptr_sync_commit_reg <= wr_ptr_commit_reg;
+        wr_ptr_update_reg <= !wr_ptr_update_reg;
+    end
+
+    overflow_reg <= 1'b0;
+    bad_frame_reg <= 1'b0;
+    good_frame_reg <= 1'b0;
+
+    if (write && FRAME_FIFO && ((full && DROP_WHEN_FULL) || (full_wr && DROP_OVERSIZE_FRAME) || drop_frame_reg)) begin
+        // full, too long, or already dropping: nothing is written, and at tlast the frame goes
+        drop_frame_reg <= 1'b1;
+        if (s_axis_tlast) begin
+            wr_ptr_reg <= wr_ptr_commit_reg;
+            wr_ptr_gray_reg <= bin2gray(wr_ptr_commit_reg);
+            drop_frame_reg <= 1'b0;
+            overflow_reg <= 1'b1;
+        end
+    end else if (write) begin
+        mem[wr_ptr_reg[ADDR_WIDTH-1:0]] <= {s_axis_tuser, s_axis_tlast, s_axis_tdata};
+        wr_ptr_reg <= wr_ptr_reg + 1;
+        wr_ptr_gray_reg <= bin2gray(wr_ptr_reg + 1);
+        if (FRAME_FIFO && s_axis_tlast) begin
+            if (s_axis_tuser) begin
+                // bad frame: forget it
+                wr_ptr_reg <= wr_ptr_commit_reg;
+                wr_ptr_gray_reg <= bin2gray(wr_ptr_commit_reg);
+                bad_frame_reg <= 1'b1;
+            end else begin
+                // good frame: commit it, and send the new commit pointer across
+                wr_ptr_commit_reg <= wr_ptr_reg + 1;
+                wr_ptr_update_valid_reg <= 1'b1;
+                good_frame_reg <= 1'b1;
+            end
+        end
+    end
+
+    if (s_rst) begin
+        wr_ptr_reg <= 0;
+        wr_ptr_gray_reg <= 0;
+        wr_ptr_commit_reg <= 0;
+        wr_ptr_sync_commit_reg <= 0;
+        wr_ptr_update_valid_reg <= 1'b0;
+        wr_ptr_update_reg <= 1'b0;
+        drop_frame_reg <= 1'b0;
+        overflow_reg <= 1'b0;
+        bad_frame_reg <= 1'b0;
+        good_frame_reg <= 1'b0;
+    end
+end
+
+// each Gray pointer crosses through two registers clocked by the other side
+always @(posedge s_clk) begin
+    rd_ptr_gray_sync1_reg <= rd_ptr_gray_reg;
+    rd_ptr_gray_sync2_reg <= rd_ptr_gray_sync1_reg;
+end
+always @(posedge m_clk) begin
+    wr_ptr_gray_sync1_reg <= wr_ptr_gray_reg;
+    wr_ptr_gray_sync2_reg <= wr_ptr_gray_sync1_reg;
+end
+always @(posedge m_clk) begin
+    wr_ptr_update_sync1_reg <= wr_ptr_update_reg;
+    wr_ptr_update_sync2_reg <= wr_ptr_update_sync1_reg;
+end
+always @(posedge s_clk) begin
+    wr_ptr_update_ack_sync1_reg <= wr_ptr_update_sync3_reg;
+    wr_ptr_update_ack_sync2_reg <= wr_ptr_update_ack_sync1_reg;
+end
+
+always @(posedge m_clk) begin
+    // a new commit pointer has arrived: it has been still for a whole cycle, take it
+    wr_ptr_update_sync3_reg <= wr_ptr_update_sync2_reg;
+    if (wr_ptr_update_sync2_reg != wr_ptr_update_sync3_reg) begin
+        wr_ptr_commit_sync_reg <= wr_ptr_sync_commit_reg;
+    end
+
+    if (read) begin
+        m_axis_reg <= mem[rd_ptr_reg[ADDR_WIDTH-1:0]];
+        rd_ptr_reg <= rd_ptr_reg + 1;
+        rd_ptr_gray_reg <= bin2gray(rd_ptr_reg + 1);
+        m_axis_tvalid_reg <= 1'b1;
+    end else if (m_axis_tready) begin
+        m_axis_tvalid_reg <= 1'b0;
+    end
+
+    if (m_rst) begin
+        rd_ptr_reg <= 0;
+        rd_ptr_gray_reg <= 0;
+        wr_ptr_commit_sync_reg <= 0;
+        wr_ptr_update_sync3_reg <= 1'b0;
+        m_axis_tvalid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant drop_frame_reg is never cleared, so every frame after a dropped one is dropped too
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_async_fifo #(
+    parameter DEPTH = 16,
+    parameter FRAME_FIFO = 0,
+    parameter DROP_OVERSIZE_FRAME = FRAME_FIFO,
+    parameter DROP_WHEN_FULL = 0
+) (
+    input  wire       s_clk,
+    input  wire       s_rst,
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    input  wire       m_clk,
+    input  wire       m_rst,
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser,
+
+    output wire       s_status_overflow,
+    output wire       s_status_bad_frame,
+    output wire       s_status_good_frame
+);
+
+localparam ADDR_WIDTH = $clog2(DEPTH);
+localparam [ADDR_WIDTH:0] FULL_MASK = 3 << (ADDR_WIDTH - 1);
+
+function [ADDR_WIDTH:0] bin2gray(input [ADDR_WIDTH:0] b);
+    bin2gray = b ^ (b >> 1);
+endfunction
+
+// write side, on s_clk
+reg  [ADDR_WIDTH:0] wr_ptr_reg = 0;
+reg  [ADDR_WIDTH:0] wr_ptr_gray_reg = 0;
+reg  [ADDR_WIDTH:0] wr_ptr_commit_reg = 0;
+reg  [ADDR_WIDTH:0] wr_ptr_sync_commit_reg = 0;  // held still while it crosses
+reg                 wr_ptr_update_valid_reg = 1'b0;  // a commit waits to be sent
+reg                 wr_ptr_update_reg = 1'b0;        // toggles to send one
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_ack_sync1_reg = 1'b0;  // the toggle, back again
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_ack_sync2_reg = 1'b0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] rd_ptr_gray_sync1_reg = 0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] rd_ptr_gray_sync2_reg = 0;
+
+// read side, on m_clk
+reg  [ADDR_WIDTH:0] rd_ptr_reg = 0;
+reg  [ADDR_WIDTH:0] rd_ptr_gray_reg = 0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] wr_ptr_commit_sync_reg = 0;
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_sync3_reg = 1'b0;
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_sync1_reg = 1'b0;
+(* SHREG_EXTRACT = "NO" *)
+reg                 wr_ptr_update_sync2_reg = 1'b0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] wr_ptr_gray_sync1_reg = 0;
+(* SHREG_EXTRACT = "NO" *)
+reg  [ADDR_WIDTH:0] wr_ptr_gray_sync2_reg = 0;
+
+(* ramstyle = "no_rw_check" *)
+reg [9:0] mem [(2**ADDR_WIDTH)-1:0];
+reg [9:0] m_axis_reg = 0;
+reg       m_axis_tvalid_reg = 1'b0;
+
+wire full  = (wr_ptr_gray_reg == (rd_ptr_gray_sync2_reg ^ FULL_MASK));
+// the frame being written fills the whole FIFO by itself
+wire full_wr = (wr_ptr_reg == (wr_ptr_commit_reg ^ {1'b1, {ADDR_WIDTH{1'b0}}}));
+wire empty = FRAME_FIFO ? (rd_ptr_reg == wr_ptr_commit_sync_reg)
+                        : (rd_ptr_gray_reg == wr_ptr_gray_sync2_reg);
+
+reg drop_frame_reg = 1'b0;
+reg overflow_reg = 1'b0;
+reg bad_frame_reg = 1'b0;
+reg good_frame_reg = 1'b0;
+
+assign s_axis_tready = FRAME_FIFO ? (!full || (full_wr && DROP_OVERSIZE_FRAME) || DROP_WHEN_FULL) : !full;
+assign s_status_overflow = overflow_reg;
+assign s_status_bad_frame = bad_frame_reg;
+assign s_status_good_frame = good_frame_reg;
+
+wire write = s_axis_tvalid && s_axis_tready;
+wire read  = !empty && (!m_axis_tvalid_reg || m_axis_tready);
+
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign {m_axis_tuser, m_axis_tlast, m_axis_tdata} = m_axis_reg;
+
+always @(posedge s_clk) begin
+    // send the newest commit pointer when no handshake is in progress
+    if (wr_ptr_update_valid_reg && wr_ptr_update_reg == wr_ptr_update_ack_sync2_reg) begin
+        wr_ptr_update_valid_reg <= 1'b0;
+        wr_ptr_sync_commit_reg <= wr_ptr_commit_reg;
+        wr_ptr_update_reg <= !wr_ptr_update_reg;
+    end
+
+    overflow_reg <= 1'b0;
+    bad_frame_reg <= 1'b0;
+    good_frame_reg <= 1'b0;
+
+    if (write && FRAME_FIFO && ((full && DROP_WHEN_FULL) || (full_wr && DROP_OVERSIZE_FRAME) || drop_frame_reg)) begin
+        // full, too long, or already dropping: nothing is written, and at tlast the frame goes
+        drop_frame_reg <= 1'b1;
+        if (s_axis_tlast) begin
+            wr_ptr_reg <= wr_ptr_commit_reg;
+            wr_ptr_gray_reg <= bin2gray(wr_ptr_commit_reg);
+            overflow_reg <= 1'b1;
+        end
+    end else if (write) begin
+        mem[wr_ptr_reg[ADDR_WIDTH-1:0]] <= {s_axis_tuser, s_axis_tlast, s_axis_tdata};
+        wr_ptr_reg <= wr_ptr_reg + 1;
+        wr_ptr_gray_reg <= bin2gray(wr_ptr_reg + 1);
+        if (FRAME_FIFO && s_axis_tlast) begin
+            if (s_axis_tuser) begin
+                // bad frame: forget it
+                wr_ptr_reg <= wr_ptr_commit_reg;
+                wr_ptr_gray_reg <= bin2gray(wr_ptr_commit_reg);
+                bad_frame_reg <= 1'b1;
+            end else begin
+                // good frame: commit it, and send the new commit pointer across
+                wr_ptr_commit_reg <= wr_ptr_reg + 1;
+                wr_ptr_update_valid_reg <= 1'b1;
+                good_frame_reg <= 1'b1;
+            end
+        end
+    end
+
+    if (s_rst) begin
+        wr_ptr_reg <= 0;
+        wr_ptr_gray_reg <= 0;
+        wr_ptr_commit_reg <= 0;
+        wr_ptr_sync_commit_reg <= 0;
+        wr_ptr_update_valid_reg <= 1'b0;
+        wr_ptr_update_reg <= 1'b0;
+        drop_frame_reg <= 1'b0;
+        overflow_reg <= 1'b0;
+        bad_frame_reg <= 1'b0;
+        good_frame_reg <= 1'b0;
+    end
+end
+
+// each Gray pointer crosses through two registers clocked by the other side
+always @(posedge s_clk) begin
+    rd_ptr_gray_sync1_reg <= rd_ptr_gray_reg;
+    rd_ptr_gray_sync2_reg <= rd_ptr_gray_sync1_reg;
+end
+always @(posedge m_clk) begin
+    wr_ptr_gray_sync1_reg <= wr_ptr_gray_reg;
+    wr_ptr_gray_sync2_reg <= wr_ptr_gray_sync1_reg;
+end
+always @(posedge m_clk) begin
+    wr_ptr_update_sync1_reg <= wr_ptr_update_reg;
+    wr_ptr_update_sync2_reg <= wr_ptr_update_sync1_reg;
+end
+always @(posedge s_clk) begin
+    wr_ptr_update_ack_sync1_reg <= wr_ptr_update_sync3_reg;
+    wr_ptr_update_ack_sync2_reg <= wr_ptr_update_ack_sync1_reg;
+end
+
+always @(posedge m_clk) begin
+    // a new commit pointer has arrived: it has been still for a whole cycle, take it
+    wr_ptr_update_sync3_reg <= wr_ptr_update_sync2_reg;
+    if (wr_ptr_update_sync2_reg != wr_ptr_update_sync3_reg) begin
+        wr_ptr_commit_sync_reg <= wr_ptr_sync_commit_reg;
+    end
+
+    if (read) begin
+        m_axis_reg <= mem[rd_ptr_reg[ADDR_WIDTH-1:0]];
+        rd_ptr_reg <= rd_ptr_reg + 1;
+        rd_ptr_gray_reg <= bin2gray(rd_ptr_reg + 1);
+        m_axis_tvalid_reg <= 1'b1;
+    end else if (m_axis_tready) begin
+        m_axis_tvalid_reg <= 1'b0;
+    end
+
+    if (m_rst) begin
+        rd_ptr_reg <= 0;
+        rd_ptr_gray_reg <= 0;
+        wr_ptr_commit_sync_reg <= 0;
+        wr_ptr_update_sync3_reg <= 1'b0;
+        m_axis_tvalid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+One wire, `full_wr`, four registers, a new `s_axis_tready`, and a branch in the write side that runs instead of the write when the byte must not be stored. The read side does not change.
+
+@@ hint
+`wire full_wr = (wr_ptr_reg == (wr_ptr_commit_reg ^ {1'b1, {ADDR_WIDTH{1'b0}}}));` and `wire write = s_axis_tvalid && s_axis_tready;`. The drop branch tests `write && FRAME_FIFO && ((full && DROP_WHEN_FULL) || (full_wr && DROP_OVERSIZE_FRAME) || drop_frame_reg)`; at `tlast` it rolls back like a bad frame. Clear the three status registers at the top of the clocked block and set each where its frame's fate is decided.
+
+For the testbench: let every crossing finish between frames, so that you know how much room is left. Then the fate of each frame is certain and the scoreboard can say exactly what comes out.
+
+@@ hint
+```verilog
+if (write && FRAME_FIFO && ((full && DROP_WHEN_FULL) || (full_wr && DROP_OVERSIZE_FRAME) || drop_frame_reg)) begin
+    drop_frame_reg <= 1'b1;
+    if (s_axis_tlast) begin
+        wr_ptr_reg <= wr_ptr_commit_reg;
+        wr_ptr_gray_reg <= bin2gray(wr_ptr_commit_reg);
+        drop_frame_reg <= 1'b0;
+        overflow_reg <= 1'b1;
+    end
+end else if (write) begin
+```

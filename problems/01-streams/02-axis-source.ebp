@@ -1,0 +1,720 @@
+@@ meta
+title: A stream source keeps its promise
+top: axis_pattern_gen
+clock: clk
+source: every source in verilog-ethernet, for example the output of rtl/eth_axis_tx.v, holds m_axis_tdata, m_axis_tlast and m_axis_tvalid steady until m_axis_tready takes the byte.
+
+@@ lesson
+## A sender has a promise to keep
+
+In the last problem you watched a stream. Now you drive one. The receiving side of AXI-Stream is easy: raise `tready` when you like. The sending side carries a promise: once `tvalid` is high, the byte on `tdata` (and its `tlast`) must stay exactly as it is, and `tvalid` must stay high, until the edge that takes it. The receiver may wait as long as it likes, and on that edge it expects to get the byte it was first offered.
+
+This problem's module is a **pattern generator**: it sends frames of a fixed length whose bytes count up 0, 1, 2, and so on. Every test bench in this stage could use one, and writing it is the cleanest way to see what the promise asks of a design.
+
+## Move only on a handshake
+
+The data comes from a counter. The question is when it may count:
+
+```verilog
+assign m_axis_tdata  = data_reg;
+assign m_axis_tvalid = valid_reg;
+
+// in the always @* block:
+if (valid_reg && m_axis_tready) begin
+    data_next = data_reg + 1;      // this byte is gone: prepare the next one
+end
+```
+
+The counter moves only on a handshake. While the receiver holds `tready` low, nothing in the generator changes, so the byte on the wires is still the byte that was offered.
+
+## Frames from a position counter
+
+A frame ends with `tlast`. Keep a second counter, the position of the current byte in its frame, and raise `tlast` on the last position:
+
+```verilog
+assign m_axis_tlast = (pos_reg == LENGTH - 1);
+
+if (valid_reg && m_axis_tready) begin
+    pos_next = (pos_reg == LENGTH - 1) ? 0 : pos_reg + 1;
+end
+```
+
+`tlast` comes straight from `pos_reg`, a register, so it changes on the same edges as the data and is held with it.
+
+Check the ends, as with every counter. With `LENGTH = 4` the positions run 0, 1, 2, 3 and back to 0, and `tlast` is high on 3: four bytes per frame. With `LENGTH = 1` the only position is 0, so every byte is the last byte of its own frame. That smallest case is easy to forget and easy to get wrong, which makes it a good one to test.
+
+## Starting and stopping
+
+An `enable` input lets the testbench start and stop the generator. It may stop *offering new bytes*; it may not take back a byte it has already offered:
+
+```verilog
+if (!valid_reg || m_axis_tready) begin
+    valid_next = enable;           // free to offer the next byte, or not
+end
+// otherwise a byte is waiting: valid_next stays 1
+```
+
+Here `LENGTH = 3`. The receiver stalls on byte 1, and `enable` drops while byte 2 is waiting; the generator still delivers byte 2 before it goes quiet:
+
+```wave
+clk     pppppppp
+enable  11110...
+tready  11010011
+tvalid  01111110
+tdata   x==.=..x 0 1 2
+tlast   0...1..0
+```
+
+Byte 1 waits in cycle 2 and moves in cycle 3. Byte 2 carries `tlast`, because it is the third byte of the frame; it waits through cycles 4 and 5 with `enable` already low, is taken in cycle 6, and only then does `tvalid` fall.
+
+> **Rule:** a source changes `tdata`, `tlast` and `tvalid` only after a handshake, or while `tvalid` is low. While a byte waits, nothing moves.
+
+## Where it stops working
+
+The most natural mistake is to let the counter run whenever a byte is offered:
+
+```verilog
+if (valid_reg) data_next = data_reg + 1;   // counts while the receiver is busy
+```
+
+With a receiver that is always ready, this is identical to the right code, and every simple test passes. Give the receiver one busy cycle and the byte it finally takes is not the byte it was offered: one number is skipped for every cycle of backpressure.
+
+## Why must valid not drop?
+
+Because the receiver may already be committed. A FIFO whose `tready` is high on an edge takes the byte on that edge. If `tvalid` could drop without a handshake, a receiver that registers its `tready` would have no way to know whether a byte it said yes to will still be there. The promise makes "yes" safe.
+
+## Testing a source
+
+You need two things in the testbench. A **scoreboard** checks that every byte the receiver takes is the next one expected: here the n-th byte must be n modulo 256, with `tlast` on every `LENGTH`-th. A **protocol checker** watches the cycles in which nothing moved, and insists that nothing changed:
+
+```verilog
+always @(posedge clk) begin
+    if (stalled && (m_axis_tvalid !== 1'b1 || m_axis_tdata !== held_data || m_axis_tlast !== held_last))
+        errors = errors + 1;     // a byte changed or vanished while it waited
+    stalled   = m_axis_tvalid && !m_axis_tready;
+    held_data = m_axis_tdata;
+    held_last = m_axis_tlast;
+end
+```
+
+Then apply random backpressure, drop `enable` while a byte is waiting, and reset in the middle of a frame.
+
+**The plan for your testbench.** From the shell: the clock, `rst`, `enable` and `m_axis_tready`, the generator with `LENGTH = 3`, a scoreboard in an `always @(posedge clk)` block that checks each byte taken against a counter of its own, and the protocol checker above beside it. Then drive `m_axis_tready` and `enable` from one `initial` block: a stretch with the receiver ready every other cycle, `enable` falling while a byte waits, and a reset in the middle of a frame, after which the scoreboard's counter starts again from 0.
+
+## Summary
+
+- A source holds `tdata`, `tlast` and `tvalid` until the handshake.
+- Counters in a source move only on a handshake.
+- `tvalid` may fall only right after a handshake, or stay low.
+- `tlast` from a position counter changes on the same edges as the data.
+- Test with a scoreboard for what was taken and a checker for what waited.
+
+:::quiz
+`LENGTH = 4`. The receiver has taken 10 bytes since reset. What is on `tdata` and `tlast` now, if a byte is offered?
+:::answer
+`tdata` is 10 (bytes 0 to 9 are gone) and `tlast` is low: byte 10 is position 2 of the third frame, and the last position is 3.
+:::
+
+@@ task
+Build `axis_pattern_gen`, a stream source of numbered bytes in fixed-length frames.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `LENGTH` | 8 | bytes per frame, 1 to 256 |
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk`, `rst` | input | 1 | clock, synchronous reset |
+| `enable` | input | 1 | offer bytes while high |
+| `m_axis_tdata` | output | 8 | the byte |
+| `m_axis_tvalid` | output | 1 | a byte is offered |
+| `m_axis_tready` | input | 1 | the receiver takes it |
+| `m_axis_tlast` | output | 1 | last byte of a frame |
+
+1. After reset nothing is offered, the next byte is 0, and it is the first byte of a frame.
+2. Each byte taken (a rising edge with `m_axis_tvalid` and `m_axis_tready` high) makes the next byte one larger, wrapping from 255 to 0, and moves the position in the frame on by one.
+3. `m_axis_tlast` is high exactly when the byte offered is at the last position of its frame, `LENGTH - 1`.
+4. While a byte is offered and not taken, `m_axis_tdata`, `m_axis_tlast` and `m_axis_tvalid` do not change.
+5. When nothing is offered, or on the edge a byte is taken, `m_axis_tvalid` becomes `enable` for the next cycle. A waiting byte is delivered even if `enable` has gone low.
+
+Use `data_reg`, `pos_reg` and `valid_reg` with their `_next` values.
+
+Why this module: it feeds every FIFO and multiplexer you build in this stage, in their testbenches and on the board.
+
+## The testbench
+
+Module `tb`. Check every byte taken, and every cycle in which a byte waited. The planted bugs are:
+
+- a generator whose `tlast` comes one byte late
+- a generator whose counters move whenever a byte is offered, taken or not
+- a generator that drops `tvalid` as soon as `enable` falls, even while a byte waits
+- a generator whose position in the frame is not cleared by `rst`
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_pattern_gen #(
+    parameter LENGTH = 8
+) (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire       enable,
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast
+);
+
+// Your code here: data_reg, pos_reg and valid_reg with their _next values,
+// an always @* block that moves them on handshakes, and a clocked block.
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_pattern_gen #(
+    parameter LENGTH = 8
+) (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire       enable,
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast
+);
+
+reg [7:0] data_reg = 8'd0, data_next;
+reg [7:0] pos_reg = 8'd0,  pos_next;
+reg       valid_reg = 1'b0, valid_next;
+
+assign m_axis_tdata = data_reg;
+assign m_axis_tvalid = valid_reg;
+assign m_axis_tlast = (pos_reg == LENGTH - 1);
+
+always @* begin
+    data_next = data_reg;
+    pos_next = pos_reg;
+    valid_next = valid_reg;
+
+    // a byte was taken: move on to the next one
+    if (valid_reg && m_axis_tready) begin
+        data_next = data_reg + 1;
+        pos_next = (pos_reg == LENGTH - 1) ? 8'd0 : pos_reg + 1;
+    end
+
+    // free to offer a byte, or to stop: nothing is waiting
+    if (!valid_reg || m_axis_tready) begin
+        valid_next = enable;
+    end
+end
+
+always @(posedge clk) begin
+    data_reg <= data_next;
+    pos_reg <= pos_next;
+    valid_reg <= valid_next;
+
+    if (rst) begin
+        data_reg <= 8'd0;
+        pos_reg <= 8'd0;
+        valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk    = 1'b0;
+reg        rst    = 1'b0;
+reg        enable = 1'b0;
+reg        ready  = 1'b0;
+wire [7:0] data;
+wire       valid;
+wire       last;
+
+integer errors = 0;
+integer taken  = 0;
+
+reg       stalled = 1'b0;
+reg [7:0] held_data;
+reg       held_last;
+
+axis_pattern_gen #(.LENGTH(3)) dut (
+    .clk(clk), .rst(rst), .enable(enable),
+    .m_axis_tdata(data), .m_axis_tvalid(valid), .m_axis_tready(ready), .m_axis_tlast(last)
+);
+
+always #4 clk = ~clk;
+
+always @(posedge clk) begin
+    // scoreboard: the n-th byte taken is n, with tlast on every third
+    if (valid && ready) begin
+        if (data !== taken[7:0] || last !== (taken % 3 == 2)) begin
+            $display("t=%0d ns: byte %0d taken as %h, tlast %b", $time, taken, data, last);
+            errors = errors + 1;
+        end
+        taken = taken + 1;
+    end
+    // protocol: a byte that waited on the last edge is still there, unchanged
+    if (stalled && (valid !== 1'b1 || data !== held_data || last !== held_last)) begin
+        $display("t=%0d ns: a waiting byte changed or vanished", $time);
+        errors = errors + 1;
+    end
+    stalled = valid && !ready;
+    held_data = data;
+    held_last = last;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    @(negedge clk);
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+
+    // backpressure every other cycle: a generator that counts while waiting skips bytes
+    enable = 1'b1;
+    repeat (12) begin
+        ready = 1'b0;
+        @(negedge clk);
+        ready = 1'b1;
+        @(negedge clk);
+    end
+
+    // enable falls while a byte waits: the byte must stay offered until it is taken
+    ready = 1'b0;
+    @(negedge clk);
+    enable = 1'b0;
+    repeat (3) @(negedge clk);
+    ready = 1'b1;
+    @(negedge clk);
+    @(negedge clk);
+
+    // reset in the middle of a frame: the next frame must start at position 0
+    enable = 1'b1;
+    while (taken % 3 != 1) @(negedge clk);
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+    taken = 0;
+    repeat (8) @(negedge clk);
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+Three registers and two rules. The counters move only on a handshake. `valid_next` may follow `enable` only when no byte is waiting: either nothing is offered, or the offered byte is being taken on this edge. Otherwise `valid_reg` simply keeps its 1. `tlast` is computed from `pos_reg`, a register, so it is held exactly like the data.
+
+The model testbench pairs a scoreboard with a protocol checker, on a generator with `LENGTH = 3`:
+
+- **Backpressure every other cycle** catches the generator whose counters move while a byte waits: the scoreboard sees bytes skipped.
+- **The scoreboard's tlast on every third byte** catches the `tlast` that comes one byte late.
+- **`enable` falling while a byte waits** catches the generator that drops `tvalid` at once: the protocol checker sees the waiting byte vanish.
+- **A reset in the middle of a frame** catches the position that `rst` does not clear: the first frame after it ends early.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk    = 1'b0;
+reg        rst    = 1'b0;
+reg        enable = 1'b0;
+reg        ready  = 1'b0;
+
+// the smallest frame (every byte is last) and a frame of five
+wire [7:0] data1, data5;
+wire       valid1, valid5, last1, last5;
+
+axis_pattern_gen #(.LENGTH(1)) dut1 (
+    .clk(clk), .rst(rst), .enable(enable),
+    .m_axis_tdata(data1), .m_axis_tvalid(valid1), .m_axis_tready(ready), .m_axis_tlast(last1));
+axis_pattern_gen #(.LENGTH(5)) dut5 (
+    .clk(clk), .rst(rst), .enable(enable),
+    .m_axis_tdata(data5), .m_axis_tvalid(valid5), .m_axis_tready(ready), .m_axis_tlast(last5));
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer checks = 0;
+integer i;
+integer seed = 102;
+
+// model: count the bytes each receiver has taken since reset. The n-th byte must be
+// n modulo 256, and it is last when n modulo LENGTH is LENGTH - 1.
+integer n1 = 0, n5 = 0;
+reg     stall1 = 1'b0, stall5 = 1'b0;
+reg [7:0] hold1, hold5;
+reg       hlast1, hlast5;
+reg       was_enabled = 1'b0;     // enable on the previous edge, to check when tvalid may rise
+
+task fail;
+    input [8*40-1:0] what;
+    begin
+        if (errors < 6)
+            $display("t=%0d ns: %0s (valid %b/%b, data %h/%h, last %b/%b, ready %b, enable %b)",
+                     $time, what, valid1, valid5, data1, data5, last1, last5, ready, enable);
+        errors = errors + 1;
+    end
+endtask
+
+always @(posedge clk) begin
+    if (rst) begin
+        n1 = 0; n5 = 0;
+        stall1 = 1'b0; stall5 = 1'b0;
+    end else begin
+        checks = checks + 1;
+        // scoreboards
+        if (valid1 && ready) begin
+            if (data1 !== n1[7:0] || last1 !== 1'b1) fail("LENGTH=1: wrong byte taken");
+            n1 = n1 + 1;
+        end
+        if (valid5 && ready) begin
+            if (data5 !== n5[7:0] || last5 !== (n5 % 5 == 4)) fail("LENGTH=5: wrong byte taken");
+            n5 = n5 + 1;
+        end
+        // protocol: what waited on the last edge is still offered, unchanged
+        if (stall1 && (valid1 !== 1'b1 || data1 !== hold1 || last1 !== hlast1)) fail("LENGTH=1: a waiting byte changed");
+        if (stall5 && (valid5 !== 1'b1 || data5 !== hold5 || last5 !== hlast5)) fail("LENGTH=5: a waiting byte changed");
+        stall1 = valid1 && !ready;  hold1 = data1;  hlast1 = last1;
+        stall5 = valid5 && !ready;  hold5 = data5;  hlast5 = last5;
+    end
+end
+
+// after the edge: tvalid follows enable whenever no byte was left waiting. Whether the
+// edge was a reset edge is noted on the edge itself, never read back on the falling edge,
+// where the stimulus may be changing rst at the same moment.
+reg free1 = 1'b0, free5 = 1'b0;
+always @(posedge clk) begin
+    free1 = (!valid1 || ready) && !rst;
+    free5 = (!valid5 || ready) && !rst;
+    was_enabled = enable;
+end
+always @(negedge clk) begin
+    if (free1 && valid1 !== was_enabled) fail("LENGTH=1: tvalid does not follow enable");
+    if (free5 && valid5 !== was_enabled) fail("LENGTH=5: tvalid does not follow enable");
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    @(negedge clk);
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+    @(negedge clk);
+
+    // directed: a steady stream of three frames
+    enable = 1'b1; ready = 1'b1;
+    repeat (15) @(negedge clk);
+
+    // directed: long stalls, one on a last byte
+    ready = 1'b0;
+    repeat (4) @(negedge clk);
+    ready = 1'b1;
+    @(negedge clk);
+    ready = 1'b0;
+    repeat (3) @(negedge clk);
+    ready = 1'b1;
+    repeat (3) @(negedge clk);
+
+    // directed: enable falls while bytes wait, and again while they flow
+    ready = 1'b0;
+    @(negedge clk);
+    enable = 1'b0;
+    repeat (3) @(negedge clk);
+    ready = 1'b1;
+    repeat (3) @(negedge clk);
+    enable = 1'b1;
+    repeat (2) @(negedge clk);
+    enable = 1'b0;
+    repeat (2) @(negedge clk);
+
+    // directed: reset in the middle of a frame, then three more frames
+    enable = 1'b1;
+    repeat (7) @(negedge clk);
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+    repeat (15) @(negedge clk);
+
+    // random: backpressure and enable both change at random, long enough to wrap the bytes
+    for (i = 0; i < 4000; i = i + 1) begin
+        ready = ($unsigned($random(seed)) % 3) != 0;
+        if ($unsigned($random(seed)) % 16 == 0) enable = !enable;
+        if (i % 1000 == 999) begin
+            rst = 1'b1;
+            @(negedge clk);
+            rst = 1'b0;
+        end
+        @(negedge clk);
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches in %0d checks", errors, checks);
+    $finish;
+end
+
+endmodule
+
+@@ mutant tlast comes one byte late: it is high on position LENGTH instead of LENGTH - 1
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_pattern_gen #(
+    parameter LENGTH = 8
+) (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire       enable,
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast
+);
+
+reg [7:0] data_reg = 8'd0, data_next;
+reg [7:0] pos_reg = 8'd0,  pos_next;
+reg       valid_reg = 1'b0, valid_next;
+
+assign m_axis_tdata = data_reg;
+assign m_axis_tvalid = valid_reg;
+assign m_axis_tlast = (pos_reg == LENGTH);
+
+always @* begin
+    data_next = data_reg;
+    pos_next = pos_reg;
+    valid_next = valid_reg;
+
+    if (valid_reg && m_axis_tready) begin
+        data_next = data_reg + 1;
+        pos_next = (pos_reg == LENGTH) ? 8'd0 : pos_reg + 1;
+    end
+
+    if (!valid_reg || m_axis_tready) begin
+        valid_next = enable;
+    end
+end
+
+always @(posedge clk) begin
+    data_reg <= data_next;
+    pos_reg <= pos_next;
+    valid_reg <= valid_next;
+
+    if (rst) begin
+        data_reg <= 8'd0;
+        pos_reg <= 8'd0;
+        valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The counters move whenever a byte is offered, whether or not it is taken
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_pattern_gen #(
+    parameter LENGTH = 8
+) (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire       enable,
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast
+);
+
+reg [7:0] data_reg = 8'd0, data_next;
+reg [7:0] pos_reg = 8'd0,  pos_next;
+reg       valid_reg = 1'b0, valid_next;
+
+assign m_axis_tdata = data_reg;
+assign m_axis_tvalid = valid_reg;
+assign m_axis_tlast = (pos_reg == LENGTH - 1);
+
+always @* begin
+    data_next = data_reg;
+    pos_next = pos_reg;
+    valid_next = valid_reg;
+
+    if (valid_reg) begin
+        data_next = data_reg + 1;
+        pos_next = (pos_reg == LENGTH - 1) ? 8'd0 : pos_reg + 1;
+    end
+
+    if (!valid_reg || m_axis_tready) begin
+        valid_next = enable;
+    end
+end
+
+always @(posedge clk) begin
+    data_reg <= data_next;
+    pos_reg <= pos_next;
+    valid_reg <= valid_next;
+
+    if (rst) begin
+        data_reg <= 8'd0;
+        pos_reg <= 8'd0;
+        valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant tvalid drops as soon as enable falls, even while a byte is waiting
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_pattern_gen #(
+    parameter LENGTH = 8
+) (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire       enable,
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast
+);
+
+reg [7:0] data_reg = 8'd0, data_next;
+reg [7:0] pos_reg = 8'd0,  pos_next;
+reg       valid_reg = 1'b0, valid_next;
+
+assign m_axis_tdata = data_reg;
+assign m_axis_tvalid = valid_reg;
+assign m_axis_tlast = (pos_reg == LENGTH - 1);
+
+always @* begin
+    data_next = data_reg;
+    pos_next = pos_reg;
+    valid_next = valid_reg;
+
+    if (valid_reg && m_axis_tready) begin
+        data_next = data_reg + 1;
+        pos_next = (pos_reg == LENGTH - 1) ? 8'd0 : pos_reg + 1;
+    end
+
+    if (!valid_reg || m_axis_tready || !enable) begin
+        valid_next = enable;
+    end
+end
+
+always @(posedge clk) begin
+    data_reg <= data_next;
+    pos_reg <= pos_next;
+    valid_reg <= valid_next;
+
+    if (rst) begin
+        data_reg <= 8'd0;
+        pos_reg <= 8'd0;
+        valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The position in the frame is not cleared by rst, so the first frame after a reset can be short
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_pattern_gen #(
+    parameter LENGTH = 8
+) (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire       enable,
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast
+);
+
+reg [7:0] data_reg = 8'd0, data_next;
+reg [7:0] pos_reg = 8'd0,  pos_next;
+reg       valid_reg = 1'b0, valid_next;
+
+assign m_axis_tdata = data_reg;
+assign m_axis_tvalid = valid_reg;
+assign m_axis_tlast = (pos_reg == LENGTH - 1);
+
+always @* begin
+    data_next = data_reg;
+    pos_next = pos_reg;
+    valid_next = valid_reg;
+
+    if (valid_reg && m_axis_tready) begin
+        data_next = data_reg + 1;
+        pos_next = (pos_reg == LENGTH - 1) ? 8'd0 : pos_reg + 1;
+    end
+
+    if (!valid_reg || m_axis_tready) begin
+        valid_next = enable;
+    end
+end
+
+always @(posedge clk) begin
+    data_reg <= data_next;
+    pos_reg <= pos_next;
+    valid_reg <= valid_next;
+
+    if (rst) begin
+        data_reg <= 8'd0;
+        valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+Three registers: the byte, its position in the frame, and whether it is offered. Ask of each: on which edges may it change?
+
+@@ hint
+The byte and the position change only when `valid_reg && m_axis_tready`. `valid_next` becomes `enable` only when `!valid_reg || m_axis_tready`; otherwise it keeps its value. `tlast` is `pos_reg == LENGTH - 1`. For the testbench: keep a count of the bytes taken and check each one, and on every edge where a byte waited, check on the next edge that it is still offered and unchanged. Drop `enable` while a byte waits, and reset in the middle of a frame.
+
+@@ hint
+```verilog
+if (valid_reg && m_axis_tready) begin
+    data_next = data_reg + 1;
+    pos_next  = (pos_reg == LENGTH - 1) ? 8'd0 : pos_reg + 1;
+end
+if (!valid_reg || m_axis_tready) valid_next = enable;
+```

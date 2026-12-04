@@ -1,0 +1,1645 @@
+{
+ "about": "The stack map and the packet walk. Modules: positions in the 900 x 720 drawing (x, y of the top left corner; every box is 250 x 40), what each does, its main ports, the problems that build it and the real file in verilog-ethernet. Links: the streams between modules, as paths under the core's instance (fpga_core), with the clock that samples them and the layer whose bytes they carry. A link without a ready is taken on every clock its valid is high. Each module names its instance (inst); a link where a header travels beside the payload names its handshake (hdr_valid, hdr_ready); a module with a state machine carries its diagram (fsm), drawn from the solution's code and checked against it (tests/check_fsm.py): every state and wait marked as waiting for the wire or waiting on our own logic.",
+ "top": "fpga_core",
+ "box": [
+  250,
+  40
+ ],
+ "modules": [
+  {
+   "id": "udp_echo",
+   "title": "udp_echo",
+   "x": 325,
+   "y": 16,
+   "side": "both",
+   "does": "Sends every datagram to port 1234 back to its sender, from the same port, with the same payload; datagrams to any other port are taken and dropped. The payload waits in a FIFO while the stack builds the reply's header.",
+   "ports": [
+    "s_udp_hdr_* and s_udp_payload_axis_*: datagrams in",
+    "m_udp_hdr_* and m_udp_payload_axis_*: replies out",
+    "local_ip: the source of every reply"
+   ],
+   "problems": [
+    "01-udp-echo"
+   ],
+   "file": "example/KC705/fpga_rgmii/rtl/fpga_core.v (inline there)",
+   "inst": "udp_echo_inst"
+  },
+  {
+   "id": "udp_ip_rx",
+   "title": "udp_ip_rx",
+   "x": 20,
+   "y": 96,
+   "side": "rx",
+   "does": "Reads the 8-byte UDP header into fields (ports, length, checksum); the rest of the IPv4 payload continues as the datagram's payload.",
+   "ports": [
+    "s_ip_hdr_*, s_ip_payload_axis_*: IPv4 packets in",
+    "m_udp_hdr_*, m_udp_payload_axis_*: datagrams out"
+   ],
+   "problems": [
+    "01-udp-header",
+    "02-udp-ip-rx"
+   ],
+   "file": "rtl/udp_ip_rx.v",
+   "inst": "udp_complete_inst.udp_inst.udp_ip_rx_inst",
+   "fsm": [
+    {
+     "module": "udp_ip_rx",
+     "problem": "02-udp-ip-rx",
+     "state": "udp_complete_inst.udp_inst.udp_ip_rx_inst.state_reg",
+     "states": [
+      {
+       "name": "STATE_IDLE",
+       "label": "IDLE",
+       "shows": "nothing out",
+       "wait": "wire",
+       "waits_for": "until a packet's IP header is offered"
+      },
+      {
+       "name": "STATE_READ_HEADER",
+       "label": "READ_HEADER",
+       "shows": "nothing out yet",
+       "wait": "logic",
+       "waits_for": "holds the datagram until its 8-byte header is in"
+      },
+      {
+       "name": "STATE_READ_PAYLOAD",
+       "label": "READ_PAYLOAD",
+       "shows": "the payload's bytes",
+       "wait": "wire",
+       "waits_for": "one byte a clock, as they come"
+      },
+      {
+       "name": "STATE_READ_PAYLOAD_LAST",
+       "label": "READ_PAYLOAD_LAST",
+       "shows": "nothing out",
+       "wait": "wire",
+       "waits_for": "the bytes after the datagram, dropped"
+      },
+      {
+       "name": "STATE_WAIT_LAST",
+       "label": "WAIT_LAST",
+       "shows": "drops the rest of a frame (never entered here)",
+       "wait": "wire",
+       "waits_for": "the rest of a frame it drops, one byte as it comes; no transition leads here in this design (kept from the real file)"
+      }
+     ],
+     "edges": [
+      {
+       "from": "STATE_IDLE",
+       "to": "STATE_IDLE",
+       "cond": "no header"
+      },
+      {
+       "from": "STATE_IDLE",
+       "to": "STATE_READ_HEADER",
+       "cond": "IP header taken"
+      },
+      {
+       "from": "STATE_READ_HEADER",
+       "to": "STATE_READ_HEADER",
+       "cond": "next header byte"
+      },
+      {
+       "from": "STATE_READ_HEADER",
+       "to": "STATE_READ_PAYLOAD",
+       "cond": "header in"
+      },
+      {
+       "from": "STATE_READ_HEADER",
+       "to": "STATE_IDLE",
+       "cond": "tlast inside the header"
+      },
+      {
+       "from": "STATE_READ_PAYLOAD",
+       "to": "STATE_READ_PAYLOAD",
+       "cond": "next byte"
+      },
+      {
+       "from": "STATE_READ_PAYLOAD",
+       "to": "STATE_READ_PAYLOAD_LAST",
+       "cond": "the datagram's last byte, more follow"
+      },
+      {
+       "from": "STATE_READ_PAYLOAD",
+       "to": "STATE_IDLE",
+       "cond": "tlast"
+      },
+      {
+       "from": "STATE_READ_PAYLOAD_LAST",
+       "to": "STATE_READ_PAYLOAD_LAST",
+       "cond": "bytes after it"
+      },
+      {
+       "from": "STATE_READ_PAYLOAD_LAST",
+       "to": "STATE_IDLE",
+       "cond": "tlast"
+      },
+      {
+       "from": "STATE_WAIT_LAST",
+       "to": "STATE_WAIT_LAST",
+       "cond": "bytes"
+      },
+      {
+       "from": "STATE_WAIT_LAST",
+       "to": "STATE_IDLE",
+       "cond": "tlast"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "udp_checksum_gen",
+   "title": "udp_checksum_gen",
+   "x": 630,
+   "y": 96,
+   "side": "tx",
+   "does": "Holds each payload in a FIFO until its checksum is summed (pseudo header, header and payload), then sends the header with the checksum and the payload behind it.",
+   "ports": [
+    "s_udp_hdr_*, s_udp_payload_axis_*: datagrams in",
+    "m_udp_hdr_*, m_udp_payload_axis_*: the same with their checksums"
+   ],
+   "problems": [
+    "04-udp-checksum",
+    "05-udp-checksum-gen"
+   ],
+   "file": "rtl/udp_checksum_gen.v",
+   "inst": "udp_complete_inst.udp_inst.gen_checksum.udp_checksum_gen_inst",
+   "fsm": [
+    {
+     "module": "udp_checksum_gen",
+     "problem": "05-udp-checksum-gen",
+     "state": "udp_complete_inst.udp_inst.gen_checksum.udp_checksum_gen_inst.state_reg",
+     "states": [
+      {
+       "name": "STATE_IDLE",
+       "label": "IDLE",
+       "shows": "nothing in",
+       "wait": "wire",
+       "waits_for": "until a datagram's header is offered"
+      },
+      {
+       "name": "STATE_SUM_HEADER_1",
+       "label": "SUM_HEADER_1",
+       "shows": "adds the addresses",
+       "wait": null,
+       "waits_for": ""
+      },
+      {
+       "name": "STATE_SUM_HEADER_2",
+       "label": "SUM_HEADER_2",
+       "shows": "adds the ports and length",
+       "wait": null,
+       "waits_for": ""
+      },
+      {
+       "name": "STATE_SUM_HEADER_3",
+       "label": "SUM_HEADER_3",
+       "shows": "adds the protocol",
+       "wait": null,
+       "waits_for": ""
+      },
+      {
+       "name": "STATE_SUM_PAYLOAD",
+       "label": "SUM_PAYLOAD",
+       "shows": "stores and adds the payload",
+       "wait": "logic",
+       "waits_for": "the whole payload: none of it leaves before the sum is done"
+      },
+      {
+       "name": "STATE_FINISH_SUM",
+       "label": "FINISH_SUM",
+       "shows": "folds the sum, hands the header on",
+       "wait": null,
+       "waits_for": ""
+      }
+     ],
+     "edges": [
+      {
+       "from": "STATE_IDLE",
+       "to": "STATE_IDLE",
+       "cond": "no header"
+      },
+      {
+       "from": "STATE_IDLE",
+       "to": "STATE_SUM_HEADER_1",
+       "cond": "header taken"
+      },
+      {
+       "from": "STATE_SUM_HEADER_1",
+       "to": "STATE_SUM_HEADER_2",
+       "cond": ""
+      },
+      {
+       "from": "STATE_SUM_HEADER_2",
+       "to": "STATE_SUM_HEADER_3",
+       "cond": ""
+      },
+      {
+       "from": "STATE_SUM_HEADER_3",
+       "to": "STATE_SUM_PAYLOAD",
+       "cond": ""
+      },
+      {
+       "from": "STATE_SUM_PAYLOAD",
+       "to": "STATE_SUM_PAYLOAD",
+       "cond": "next byte"
+      },
+      {
+       "from": "STATE_SUM_PAYLOAD",
+       "to": "STATE_FINISH_SUM",
+       "cond": "tlast"
+      },
+      {
+       "from": "STATE_FINISH_SUM",
+       "to": "STATE_IDLE",
+       "cond": ""
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ip_eth_rx",
+   "title": "ip_eth_rx",
+   "x": 20,
+   "y": 176,
+   "side": "rx",
+   "does": "Reads the 20-byte IPv4 header and checks it (version, header length, checksum, total length); the payload continues; a packet that fails a check is dropped.",
+   "ports": [
+    "s_eth_hdr_*, s_eth_payload_axis_*: frames in",
+    "m_ip_hdr_*, m_ip_payload_axis_*: IPv4 packets out",
+    "error_*: one pulse per kind of fault"
+   ],
+   "problems": [
+    "01-ipv4-header",
+    "02-ip-checksum",
+    "03-ip-eth-rx-fields",
+    "04-ip-eth-rx-checks"
+   ],
+   "file": "rtl/ip_eth_rx.v",
+   "inst": "udp_complete_inst.ip_complete_inst.ip_inst.ip_eth_rx_inst",
+   "fsm": [
+    {
+     "module": "ip_eth_rx",
+     "problem": "04-ip-eth-rx-checks",
+     "state": "udp_complete_inst.ip_complete_inst.ip_inst.ip_eth_rx_inst.state_reg",
+     "states": [
+      {
+       "name": "STATE_IDLE",
+       "label": "IDLE",
+       "shows": "nothing out",
+       "wait": "wire",
+       "waits_for": "until a frame's Ethernet header is offered"
+      },
+      {
+       "name": "STATE_READ_HEADER",
+       "label": "READ_HEADER",
+       "shows": "nothing out yet",
+       "wait": "logic",
+       "waits_for": "holds the packet until its 20-byte header is in and its checksum checked"
+      },
+      {
+       "name": "STATE_READ_PAYLOAD",
+       "label": "READ_PAYLOAD",
+       "shows": "the payload's bytes",
+       "wait": "wire",
+       "waits_for": "one byte a clock, as they come"
+      },
+      {
+       "name": "STATE_READ_PAYLOAD_LAST",
+       "label": "READ_PAYLOAD_LAST",
+       "shows": "nothing out",
+       "wait": "wire",
+       "waits_for": "the padding after the packet, dropped"
+      },
+      {
+       "name": "STATE_WAIT_LAST",
+       "label": "WAIT_LAST",
+       "shows": "nothing out",
+       "wait": "wire",
+       "waits_for": "the rest of a packet that failed a check, dropped"
+      }
+     ],
+     "edges": [
+      {
+       "from": "STATE_IDLE",
+       "to": "STATE_IDLE",
+       "cond": "no header"
+      },
+      {
+       "from": "STATE_IDLE",
+       "to": "STATE_READ_HEADER",
+       "cond": "Ethernet header taken"
+      },
+      {
+       "from": "STATE_READ_HEADER",
+       "to": "STATE_READ_HEADER",
+       "cond": "next header byte"
+      },
+      {
+       "from": "STATE_READ_HEADER",
+       "to": "STATE_READ_PAYLOAD",
+       "cond": "header good"
+      },
+      {
+       "from": "STATE_READ_HEADER",
+       "to": "STATE_WAIT_LAST",
+       "cond": "not IPv4 without options, or a bad checksum"
+      },
+      {
+       "from": "STATE_READ_HEADER",
+       "to": "STATE_IDLE",
+       "cond": "tlast inside the header"
+      },
+      {
+       "from": "STATE_READ_PAYLOAD",
+       "to": "STATE_READ_PAYLOAD",
+       "cond": "next byte"
+      },
+      {
+       "from": "STATE_READ_PAYLOAD",
+       "to": "STATE_READ_PAYLOAD_LAST",
+       "cond": "the packet's last byte, padding follows"
+      },
+      {
+       "from": "STATE_READ_PAYLOAD",
+       "to": "STATE_IDLE",
+       "cond": "tlast"
+      },
+      {
+       "from": "STATE_READ_PAYLOAD_LAST",
+       "to": "STATE_READ_PAYLOAD_LAST",
+       "cond": "padding"
+      },
+      {
+       "from": "STATE_READ_PAYLOAD_LAST",
+       "to": "STATE_IDLE",
+       "cond": "tlast"
+      },
+      {
+       "from": "STATE_WAIT_LAST",
+       "to": "STATE_WAIT_LAST",
+       "cond": "bytes of the bad packet"
+      },
+      {
+       "from": "STATE_WAIT_LAST",
+       "to": "STATE_IDLE",
+       "cond": "tlast"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "udp_ip_tx",
+   "title": "udp_ip_tx",
+   "x": 630,
+   "y": 176,
+   "side": "tx",
+   "does": "Puts the 8-byte UDP header in front of the payload and hands the datagram to IPv4 as its payload.",
+   "ports": [
+    "s_udp_hdr_*, s_udp_payload_axis_*: datagrams in",
+    "m_ip_hdr_*, m_ip_payload_axis_*: IPv4 payload out"
+   ],
+   "problems": [
+    "03-udp-ip-tx"
+   ],
+   "file": "rtl/udp_ip_tx.v",
+   "inst": "udp_complete_inst.udp_inst.udp_ip_tx_inst",
+   "fsm": [
+    {
+     "module": "udp_ip_tx",
+     "problem": "03-udp-ip-tx",
+     "state": "udp_complete_inst.udp_inst.udp_ip_tx_inst.state_reg",
+     "states": [
+      {
+       "name": "STATE_IDLE",
+       "label": "IDLE",
+       "shows": "nothing out",
+       "wait": "wire",
+       "waits_for": "until a UDP header is offered"
+      },
+      {
+       "name": "STATE_WRITE_HEADER",
+       "label": "WRITE_HEADER",
+       "shows": "the 8 header bytes",
+       "wait": "wire",
+       "waits_for": "the header's bytes, one a clock, ahead of the payload"
+      },
+      {
+       "name": "STATE_WRITE_PAYLOAD",
+       "label": "WRITE_PAYLOAD",
+       "shows": "the payload's bytes",
+       "wait": "wire",
+       "waits_for": "one byte a clock"
+      },
+      {
+       "name": "STATE_WRITE_PAYLOAD_LAST",
+       "label": "WRITE_PAYLOAD_LAST",
+       "shows": "holds the last byte",
+       "wait": "wire",
+       "waits_for": "the source's tlast: bytes beyond the length are dropped"
+      },
+      {
+       "name": "STATE_WAIT_LAST",
+       "label": "WAIT_LAST",
+       "shows": "drops the rest of a frame (never entered here)",
+       "wait": "wire",
+       "waits_for": "the rest of a frame it drops, one byte as it comes; no transition leads here in this design (kept from the real file)"
+      }
+     ],
+     "edges": [
+      {
+       "from": "STATE_IDLE",
+       "to": "STATE_IDLE",
+       "cond": "no header"
+      },
+      {
+       "from": "STATE_IDLE",
+       "to": "STATE_WRITE_HEADER",
+       "cond": "header taken"
+      },
+      {
+       "from": "STATE_WRITE_HEADER",
+       "to": "STATE_WRITE_HEADER",
+       "cond": "next header byte"
+      },
+      {
+       "from": "STATE_WRITE_HEADER",
+       "to": "STATE_WRITE_PAYLOAD",
+       "cond": "header sent"
+      },
+      {
+       "from": "STATE_WRITE_PAYLOAD",
+       "to": "STATE_WRITE_PAYLOAD",
+       "cond": "next byte"
+      },
+      {
+       "from": "STATE_WRITE_PAYLOAD",
+       "to": "STATE_WRITE_PAYLOAD_LAST",
+       "cond": "the length is reached"
+      },
+      {
+       "from": "STATE_WRITE_PAYLOAD",
+       "to": "STATE_IDLE",
+       "cond": "tlast"
+      },
+      {
+       "from": "STATE_WRITE_PAYLOAD_LAST",
+       "to": "STATE_WRITE_PAYLOAD_LAST",
+       "cond": "no tlast yet"
+      },
+      {
+       "from": "STATE_WRITE_PAYLOAD_LAST",
+       "to": "STATE_IDLE",
+       "cond": "tlast: the kept byte ends the frame"
+      },
+      {
+       "from": "STATE_WAIT_LAST",
+       "to": "STATE_WAIT_LAST",
+       "cond": "bytes"
+      },
+      {
+       "from": "STATE_WAIT_LAST",
+       "to": "STATE_IDLE",
+       "cond": "tlast"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ip_arb_mux",
+   "title": "ip_arb_mux",
+   "x": 630,
+   "y": 256,
+   "side": "tx",
+   "does": "Lets UDP and any other IPv4 sender take turns, packet by packet (given in [[07-udp-complete]]; the core sends UDP only).",
+   "ports": [
+    "s_ip_*: two senders in",
+    "m_ip_*: one stream out"
+   ],
+   "problems": [
+    "07-udp-complete"
+   ],
+   "file": "rtl/ip_arb_mux.v",
+   "inst": "udp_complete_inst.ip_arb_mux_inst"
+  },
+  {
+   "id": "arp",
+   "title": "arp",
+   "x": 325,
+   "y": 296,
+   "side": "both",
+   "does": "Answers 'who has 192.168.1.128?' with our MAC address, learns the sender of every ARP packet, and looks addresses up for ip: from its cache, or by asking and retrying, through the gateway when the address is outside the subnet.",
+   "ports": [
+    "s_eth_*: ARP frames in",
+    "m_eth_*: ARP frames out",
+    "arp_request_*, arp_response_*: lookups for ip",
+    "local_mac, local_ip, gateway_ip, subnet_mask"
+   ],
+   "problems": [
+    "01-arp-packet",
+    "02-arp-eth-rx",
+    "03-arp-eth-tx",
+    "04-arp-cache",
+    "05-arp-reply",
+    "06-arp-request",
+    "07-arp",
+    "07-gateway"
+   ],
+   "file": "rtl/arp.v, arp_eth_rx.v, arp_eth_tx.v, arp_cache.v",
+   "inst": "udp_complete_inst.ip_complete_inst.arp_inst"
+  },
+  {
+   "id": "ip_eth_tx",
+   "title": "ip / ip_eth_tx",
+   "x": 630,
+   "y": 336,
+   "side": "tx",
+   "does": "ip asks arp for the next hop's MAC address; ip_eth_tx then builds the IPv4 header on the fly, its checksum summed while the first bytes go out.",
+   "ports": [
+    "s_ip_hdr_*, s_ip_payload_axis_*: packets in",
+    "m_eth_hdr_*, m_eth_payload_axis_*: frames out"
+   ],
+   "problems": [
+    "05-ip-eth-tx",
+    "06-ip"
+   ],
+   "file": "rtl/ip.v, rtl/ip_eth_tx.v",
+   "inst": "udp_complete_inst.ip_complete_inst.ip_inst",
+   "fsm": [
+    {
+     "module": "ip",
+     "problem": "06-ip",
+     "state": "udp_complete_inst.ip_complete_inst.ip_inst.state_reg",
+     "states": [
+      {
+       "name": "STATE_IDLE",
+       "label": "IDLE",
+       "shows": "nothing out",
+       "wait": "wire",
+       "waits_for": "until a packet's IP header is offered"
+      },
+      {
+       "name": "STATE_ARP_QUERY",
+       "label": "ARP_QUERY",
+       "shows": "asks arp for the next hop's MAC",
+       "wait": "logic",
+       "waits_for": "the answer of arp: from its cache in a few clocks, or after an ARP request on the wire"
+      },
+      {
+       "name": "STATE_WAIT_PACKET",
+       "label": "WAIT_PACKET",
+       "shows": "the packet, through ip_eth_tx",
+       "wait": "wire",
+       "waits_for": "until the packet's last byte has gone"
+      }
+     ],
+     "edges": [
+      {
+       "from": "STATE_IDLE",
+       "to": "STATE_IDLE",
+       "cond": "no packet"
+      },
+      {
+       "from": "STATE_IDLE",
+       "to": "STATE_ARP_QUERY",
+       "cond": "IP header offered"
+      },
+      {
+       "from": "STATE_ARP_QUERY",
+       "to": "STATE_ARP_QUERY",
+       "cond": "no answer yet"
+      },
+      {
+       "from": "STATE_ARP_QUERY",
+       "to": "STATE_WAIT_PACKET",
+       "cond": "arp answers (or fails: drop)"
+      },
+      {
+       "from": "STATE_WAIT_PACKET",
+       "to": "STATE_WAIT_PACKET",
+       "cond": "packet going out"
+      },
+      {
+       "from": "STATE_WAIT_PACKET",
+       "to": "STATE_IDLE",
+       "cond": "tlast taken"
+      }
+     ]
+    },
+    {
+     "module": "ip_eth_tx",
+     "problem": "05-ip-eth-tx",
+     "state": "udp_complete_inst.ip_complete_inst.ip_inst.ip_eth_tx_inst.state_reg",
+     "states": [
+      {
+       "name": "STATE_IDLE",
+       "label": "IDLE",
+       "shows": "nothing out",
+       "wait": "wire",
+       "waits_for": "until a IP header is offered"
+      },
+      {
+       "name": "STATE_WRITE_HEADER",
+       "label": "WRITE_HEADER",
+       "shows": "the 20 header bytes",
+       "wait": "wire",
+       "waits_for": "the header's bytes, one a clock, ahead of the payload"
+      },
+      {
+       "name": "STATE_WRITE_PAYLOAD",
+       "label": "WRITE_PAYLOAD",
+       "shows": "the payload's bytes",
+       "wait": "wire",
+       "waits_for": "one byte a clock"
+      },
+      {
+       "name": "STATE_WRITE_PAYLOAD_LAST",
+       "label": "WRITE_PAYLOAD_LAST",
+       "shows": "holds the last byte",
+       "wait": "wire",
+       "waits_for": "the source's tlast: bytes beyond the length are dropped"
+      },
+      {
+       "name": "STATE_WAIT_LAST",
+       "label": "WAIT_LAST",
+       "shows": "drops the rest of a frame (never entered here)",
+       "wait": "wire",
+       "waits_for": "the rest of a frame it drops, one byte as it comes; no transition leads here in this design (kept from the real file)"
+      }
+     ],
+     "edges": [
+      {
+       "from": "STATE_IDLE",
+       "to": "STATE_IDLE",
+       "cond": "no header"
+      },
+      {
+       "from": "STATE_IDLE",
+       "to": "STATE_WRITE_HEADER",
+       "cond": "header taken"
+      },
+      {
+       "from": "STATE_WRITE_HEADER",
+       "to": "STATE_WRITE_HEADER",
+       "cond": "next header byte"
+      },
+      {
+       "from": "STATE_WRITE_HEADER",
+       "to": "STATE_WRITE_PAYLOAD",
+       "cond": "header sent"
+      },
+      {
+       "from": "STATE_WRITE_PAYLOAD",
+       "to": "STATE_WRITE_PAYLOAD",
+       "cond": "next byte"
+      },
+      {
+       "from": "STATE_WRITE_PAYLOAD",
+       "to": "STATE_WRITE_PAYLOAD_LAST",
+       "cond": "the length is reached"
+      },
+      {
+       "from": "STATE_WRITE_PAYLOAD",
+       "to": "STATE_IDLE",
+       "cond": "tlast"
+      },
+      {
+       "from": "STATE_WRITE_PAYLOAD_LAST",
+       "to": "STATE_WRITE_PAYLOAD_LAST",
+       "cond": "no tlast yet"
+      },
+      {
+       "from": "STATE_WRITE_PAYLOAD_LAST",
+       "to": "STATE_IDLE",
+       "cond": "tlast: the kept byte ends the frame"
+      },
+      {
+       "from": "STATE_WAIT_LAST",
+       "to": "STATE_WAIT_LAST",
+       "cond": "bytes"
+      },
+      {
+       "from": "STATE_WAIT_LAST",
+       "to": "STATE_IDLE",
+       "cond": "tlast"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "eth_demux2",
+   "title": "eth_demux2",
+   "x": 20,
+   "y": 336,
+   "side": "rx",
+   "does": "Sends IPv4 frames (EtherType 0800) to ip and ARP frames (0806) to arp; every other type is taken and dropped. The choice made at a frame's header holds until its payload has gone.",
+   "ports": [
+    "s_eth_*: frames in",
+    "m_eth_* (two): IPv4 frames, ARP frames"
+   ],
+   "problems": [
+    "03-ethertype-demux"
+   ],
+   "file": "rtl/ip_complete.v (the input classifier)",
+   "inst": "udp_complete_inst.ip_complete_inst.eth_demux2_inst"
+  },
+  {
+   "id": "eth_arb_mux",
+   "title": "eth_arb_mux",
+   "x": 630,
+   "y": 416,
+   "side": "tx",
+   "does": "IPv4 frames and ARP frames take turns onto one stream, a whole frame at a time.",
+   "ports": [
+    "s_eth_* (two): IPv4 frames, ARP frames",
+    "m_eth_*: one stream out"
+   ],
+   "problems": [
+    "04-eth-arb-mux"
+   ],
+   "file": "rtl/eth_arb_mux.v",
+   "inst": "udp_complete_inst.ip_complete_inst.eth_arb_mux_inst"
+  },
+  {
+   "id": "eth_axis_rx",
+   "title": "eth_axis_rx",
+   "x": 20,
+   "y": 416,
+   "side": "rx",
+   "does": "Peels the 14-byte Ethernet header (destination, source, EtherType) into fields; the rest of the frame continues as the payload.",
+   "ports": [
+    "s_axis_*: frames in",
+    "m_eth_hdr_*, m_eth_payload_axis_*: header and payload out"
+   ],
+   "problems": [
+    "01-eth-axis-rx"
+   ],
+   "file": "rtl/eth_axis_rx.v",
+   "inst": "eth_axis_rx_inst"
+  },
+  {
+   "id": "eth_axis_tx",
+   "title": "eth_axis_tx",
+   "x": 630,
+   "y": 496,
+   "side": "tx",
+   "does": "Puts the 14-byte Ethernet header back in front of the payload.",
+   "ports": [
+    "s_eth_hdr_*, s_eth_payload_axis_*: header and payload in",
+    "m_axis_*: frames out"
+   ],
+   "problems": [
+    "02-eth-axis-tx"
+   ],
+   "file": "rtl/eth_axis_tx.v",
+   "inst": "eth_axis_tx_inst"
+  },
+  {
+   "id": "rx_fifo",
+   "title": "receive FIFO",
+   "x": 20,
+   "y": 496,
+   "side": "rx",
+   "does": "axis_async_fifo in frame mode: carries frames from the PHY's receive clock to the logic clock, lets out a frame only once it is whole, and drops bad frames and frames that do not fit.",
+   "ports": [
+    "s_axis_*: frames on the receive clock",
+    "m_axis_*: frames on the logic clock",
+    "s_status_*: overflow, bad frame, good frame"
+   ],
+   "problems": [
+    "10-async-fifo",
+    "11-axis-async-fifo",
+    "12-async-frame-fifo",
+    "07-async-fifo-drop",
+    "08-eth-mac-1g-fifo"
+   ],
+   "file": "lib/axis/rtl/axis_async_fifo.v in rtl/eth_mac_1g_fifo.v",
+   "inst": "eth_mac_inst.eth_mac_1g_fifo_inst.rx_fifo"
+  },
+  {
+   "id": "tx_fifo",
+   "title": "transmit FIFO",
+   "x": 630,
+   "y": 576,
+   "side": "tx",
+   "does": "axis_async_fifo in frame mode from the logic clock to the transmit clock: a frame starts only when it is all there, so the transmitter never runs dry in the middle of one.",
+   "ports": [
+    "s_axis_*: frames on the logic clock",
+    "m_axis_*: frames on the transmit clock"
+   ],
+   "problems": [
+    "12-async-frame-fifo",
+    "08-eth-mac-1g-fifo"
+   ],
+   "file": "lib/axis/rtl/axis_async_fifo.v in rtl/eth_mac_1g_fifo.v",
+   "inst": "eth_mac_inst.eth_mac_1g_fifo_inst.tx_fifo"
+  },
+  {
+   "id": "axis_gmii_rx",
+   "title": "axis_gmii_rx",
+   "x": 20,
+   "y": 576,
+   "side": "rx",
+   "does": "Finds the SFD, strips the preamble, checks the FCS and strips it; frames out as a stream, with tuser on the last byte of a bad one.",
+   "ports": [
+    "gmii_rxd, gmii_rx_dv, gmii_rx_er: bytes from the PHY",
+    "m_axis_*: frames out (no ready: the line cannot wait)"
+   ],
+   "problems": [
+    "01-rx-skeleton",
+    "02-rx-fcs-strip",
+    "03-rx-fcs-check",
+    "04-rx-errors",
+    "05-axis-gmii-rx",
+    "06-eth-mac-1g"
+   ],
+   "file": "rtl/axis_gmii_rx.v",
+   "inst": "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_rx_inst",
+   "fsm": [
+    {
+     "module": "axis_gmii_rx",
+     "problem": "05-axis-gmii-rx",
+     "state": "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_rx_inst.state_reg",
+     "states": [
+      {
+       "name": "STATE_IDLE",
+       "label": "IDLE",
+       "shows": "nothing out",
+       "wait": "wire",
+       "waits_for": "until an SFD arrives"
+      },
+      {
+       "name": "STATE_PAYLOAD",
+       "label": "PAYLOAD",
+       "shows": "the frame's bytes, 5 clocks late",
+       "wait": "wire",
+       "waits_for": "one byte a clock, as the line brings them"
+      },
+      {
+       "name": "STATE_WAIT_LAST",
+       "label": "WAIT_LAST",
+       "shows": "nothing out",
+       "wait": "wire",
+       "waits_for": "the rest of a frame with rx_er, dropped"
+      }
+     ],
+     "edges": [
+      {
+       "from": "STATE_IDLE",
+       "to": "STATE_IDLE",
+       "cond": "no SFD"
+      },
+      {
+       "from": "STATE_IDLE",
+       "to": "STATE_PAYLOAD",
+       "cond": "SFD"
+      },
+      {
+       "from": "STATE_PAYLOAD",
+       "to": "STATE_PAYLOAD",
+       "cond": "next byte"
+      },
+      {
+       "from": "STATE_PAYLOAD",
+       "to": "STATE_IDLE",
+       "cond": "rx_dv falls: tlast, FCS checked"
+      },
+      {
+       "from": "STATE_PAYLOAD",
+       "to": "STATE_WAIT_LAST",
+       "cond": "rx_er"
+      },
+      {
+       "from": "STATE_WAIT_LAST",
+       "to": "STATE_WAIT_LAST",
+       "cond": "rx_dv high"
+      },
+      {
+       "from": "STATE_WAIT_LAST",
+       "to": "STATE_IDLE",
+       "cond": "rx_dv falls"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "axis_gmii_tx",
+   "title": "axis_gmii_tx",
+   "x": 630,
+   "y": 656,
+   "side": "tx",
+   "does": "Sends the preamble and the SFD, the frame, padding to 60 bytes, the FCS, then keeps the line idle for the 12-byte gap.",
+   "ports": [
+    "s_axis_*: frames in",
+    "gmii_txd, gmii_tx_en, gmii_tx_er: bytes to the PHY"
+   ],
+   "problems": [
+    "01-tx-skeleton",
+    "02-tx-handshake",
+    "03-tx-pad",
+    "04-tx-fcs",
+    "05-tx-ifg",
+    "06-tx-errors",
+    "07-axis-gmii-tx"
+   ],
+   "file": "rtl/axis_gmii_tx.v",
+   "inst": "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_tx_inst",
+   "fsm": [
+    {
+     "module": "axis_gmii_tx",
+     "problem": "07-axis-gmii-tx",
+     "state": "eth_mac_inst.eth_mac_1g_fifo_inst.eth_mac_1g_inst.axis_gmii_tx_inst.state_reg",
+     "states": [
+      {
+       "name": "STATE_IDLE",
+       "label": "IDLE",
+       "shows": "sends nothing",
+       "wait": "wire",
+       "waits_for": "until a frame is offered"
+      },
+      {
+       "name": "STATE_PREAMBLE",
+       "label": "PREAMBLE",
+       "shows": "7 x 55, then D5",
+       "wait": "wire",
+       "waits_for": "the 8 bytes of preamble and SFD, one a clock"
+      },
+      {
+       "name": "STATE_PAYLOAD",
+       "label": "PAYLOAD",
+       "shows": "the frame's bytes",
+       "wait": "wire",
+       "waits_for": "one byte a clock, as fast as the line takes them"
+      },
+      {
+       "name": "STATE_LAST",
+       "label": "LAST",
+       "shows": "the last byte",
+       "wait": null,
+       "waits_for": ""
+      },
+      {
+       "name": "STATE_PAD",
+       "label": "PAD",
+       "shows": "00 bytes",
+       "wait": "wire",
+       "waits_for": "until the frame is 60 bytes long"
+      },
+      {
+       "name": "STATE_FCS",
+       "label": "FCS",
+       "shows": "the 4 FCS bytes",
+       "wait": "wire",
+       "waits_for": "the 4 bytes of the FCS"
+      },
+      {
+       "name": "STATE_IFG",
+       "label": "IFG",
+       "shows": "sends nothing",
+       "wait": "wire",
+       "waits_for": "the gap of 12 byte times the standard asks for"
+      }
+     ],
+     "edges": [
+      {
+       "from": "STATE_IDLE",
+       "to": "STATE_IDLE",
+       "cond": "no frame offered"
+      },
+      {
+       "from": "STATE_IDLE",
+       "to": "STATE_PREAMBLE",
+       "cond": "a frame is offered"
+      },
+      {
+       "from": "STATE_PREAMBLE",
+       "to": "STATE_PREAMBLE",
+       "cond": "preamble"
+      },
+      {
+       "from": "STATE_PREAMBLE",
+       "to": "STATE_PAYLOAD",
+       "cond": "SFD sent"
+      },
+      {
+       "from": "STATE_PREAMBLE",
+       "to": "STATE_LAST",
+       "cond": "SFD sent, a one-byte frame"
+      },
+      {
+       "from": "STATE_PAYLOAD",
+       "to": "STATE_PAYLOAD",
+       "cond": "next byte"
+      },
+      {
+       "from": "STATE_PAYLOAD",
+       "to": "STATE_LAST",
+       "cond": "tlast, or no byte"
+      },
+      {
+       "from": "STATE_LAST",
+       "to": "STATE_PAD",
+       "cond": "shorter than 60 bytes"
+      },
+      {
+       "from": "STATE_LAST",
+       "to": "STATE_FCS",
+       "cond": "60 bytes or more"
+      },
+      {
+       "from": "STATE_PAD",
+       "to": "STATE_PAD",
+       "cond": "too short still"
+      },
+      {
+       "from": "STATE_PAD",
+       "to": "STATE_FCS",
+       "cond": "60 bytes"
+      },
+      {
+       "from": "STATE_FCS",
+       "to": "STATE_FCS",
+       "cond": "next FCS byte"
+      },
+      {
+       "from": "STATE_FCS",
+       "to": "STATE_IFG",
+       "cond": "FCS sent"
+      },
+      {
+       "from": "STATE_IFG",
+       "to": "STATE_IFG",
+       "cond": "gap"
+      },
+      {
+       "from": "STATE_IFG",
+       "to": "STATE_IDLE",
+       "cond": "gap over"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rgmii_phy_if",
+   "title": "rgmii_phy_if",
+   "x": 325,
+   "y": 616,
+   "side": "both",
+   "does": "RGMII carries four bits on each edge of a 125 MHz clock: the receive half joins them into GMII bytes, the transmit half splits bytes into nibbles and sends the clock 90 degrees late, so that the PHY samples in the middle of each nibble.",
+   "ports": [
+    "phy_rgmii_rx_clk, phy_rgmii_rxd[3:0], phy_rgmii_rx_ctl",
+    "phy_rgmii_tx_clk, phy_rgmii_txd[3:0], phy_rgmii_tx_ctl",
+    "mac_gmii_*: bytes to and from the MAC"
+   ],
+   "problems": [
+    "01-ddr-basics",
+    "02-rgmii-rx",
+    "03-rgmii-tx",
+    "04-vendor-primitives",
+    "05-rgmii-phy-if"
+   ],
+   "file": "rtl/rgmii_phy_if.v, rtl/eth_mac_1g_rgmii_fifo.v",
+   "inst": "eth_mac_inst.rgmii_phy_if_inst"
+  },
+  {
+   "id": "phy",
+   "title": "PHY (pins of the FPGA)",
+   "x": 325,
+   "y": 676,
+   "side": "both",
+   "does": "On the KR260, a TI DP83867 turns the cable's signals into RGMII; mdio_master sets it up. In simulation the testbench plays the PHY and the PC.",
+   "ports": [
+    "phy_rx_clk, phy_rxd, phy_rx_ctl",
+    "phy_tx_clk, phy_txd, phy_tx_ctl",
+    "phy_reset_n"
+   ],
+   "problems": [
+    "06-mdio"
+   ],
+   "file": "example/VCU118/fpga_1g/rtl/mdio_master.v",
+   "inst": ""
+  }
+ ],
+ "layers": {
+  "gmii": "preamble, SFD, Ethernet header, payload, FCS",
+  "frame": "Ethernet header, payload (no preamble, no FCS)",
+  "eth": "the payload of an Ethernet frame: an IPv4 packet or an ARP packet",
+  "ip": "the payload of an IPv4 packet: a UDP header and its payload",
+  "udp": "the payload of a datagram"
+ },
+ "links": [
+  {
+   "id": "gmii_rx",
+   "from": "rgmii_phy_if",
+   "to": "axis_gmii_rx",
+   "label": "GMII in",
+   "layer": "gmii",
+   "clock": "eth_mac_inst.rx_clk",
+   "data": "eth_mac_inst.mac_gmii_rxd",
+   "valid": "eth_mac_inst.mac_gmii_rx_dv"
+  },
+  {
+   "id": "mac_rx",
+   "from": "axis_gmii_rx",
+   "to": "rx_fifo",
+   "label": "frames, receive clock",
+   "layer": "frame",
+   "clock": "eth_mac_inst.rx_clk",
+   "data": "eth_mac_inst.eth_mac_1g_fifo_inst.rx_fifo_axis_tdata",
+   "valid": "eth_mac_inst.eth_mac_1g_fifo_inst.rx_fifo_axis_tvalid",
+   "last": "eth_mac_inst.eth_mac_1g_fifo_inst.rx_fifo_axis_tlast"
+  },
+  {
+   "id": "rx_axis",
+   "from": "rx_fifo",
+   "to": "eth_axis_rx",
+   "label": "rx_axis",
+   "layer": "frame",
+   "clock": "clk",
+   "data": "rx_axis_tdata",
+   "valid": "rx_axis_tvalid",
+   "ready": "rx_axis_tready",
+   "last": "rx_axis_tlast"
+  },
+  {
+   "id": "rx_eth",
+   "from": "eth_axis_rx",
+   "to": "eth_demux2",
+   "label": "Ethernet payload",
+   "layer": "eth",
+   "clock": "clk",
+   "data": "rx_eth_payload_axis_tdata",
+   "valid": "rx_eth_payload_axis_tvalid",
+   "ready": "rx_eth_payload_axis_tready",
+   "last": "rx_eth_payload_axis_tlast",
+   "hdr_valid": "rx_eth_hdr_valid",
+   "hdr_ready": "rx_eth_hdr_ready"
+  },
+  {
+   "id": "ip_rx_eth",
+   "from": "eth_demux2",
+   "to": "ip_eth_rx",
+   "label": "IPv4 packet",
+   "layer": "eth",
+   "clock": "clk",
+   "data": "udp_complete_inst.ip_complete_inst.ip_rx_eth_payload_axis_tdata",
+   "valid": "udp_complete_inst.ip_complete_inst.ip_rx_eth_payload_axis_tvalid",
+   "ready": "udp_complete_inst.ip_complete_inst.ip_rx_eth_payload_axis_tready",
+   "last": "udp_complete_inst.ip_complete_inst.ip_rx_eth_payload_axis_tlast",
+   "hdr_valid": "udp_complete_inst.ip_complete_inst.ip_rx_eth_hdr_valid",
+   "hdr_ready": "udp_complete_inst.ip_complete_inst.ip_rx_eth_hdr_ready"
+  },
+  {
+   "id": "arp_rx_eth",
+   "from": "eth_demux2",
+   "to": "arp",
+   "label": "ARP packet",
+   "layer": "eth",
+   "clock": "clk",
+   "data": "udp_complete_inst.ip_complete_inst.arp_rx_eth_payload_axis_tdata",
+   "valid": "udp_complete_inst.ip_complete_inst.arp_rx_eth_payload_axis_tvalid",
+   "ready": "udp_complete_inst.ip_complete_inst.arp_rx_eth_payload_axis_tready",
+   "last": "udp_complete_inst.ip_complete_inst.arp_rx_eth_payload_axis_tlast",
+   "hdr_valid": "udp_complete_inst.ip_complete_inst.arp_rx_eth_hdr_valid",
+   "hdr_ready": "udp_complete_inst.ip_complete_inst.arp_rx_eth_hdr_ready"
+  },
+  {
+   "id": "rx_ip",
+   "from": "ip_eth_rx",
+   "to": "udp_ip_rx",
+   "label": "IPv4 payload",
+   "layer": "ip",
+   "clock": "clk",
+   "data": "udp_complete_inst.udp_rx_ip_payload_axis_tdata",
+   "valid": "udp_complete_inst.udp_rx_ip_payload_axis_tvalid",
+   "ready": "udp_complete_inst.udp_rx_ip_payload_axis_tready",
+   "last": "udp_complete_inst.udp_rx_ip_payload_axis_tlast",
+   "hdr_valid": "udp_complete_inst.udp_rx_ip_hdr_valid",
+   "hdr_ready": "udp_complete_inst.udp_rx_ip_hdr_ready",
+   "via": {
+    "inst": "udp_complete_inst",
+    "net": "udp_complete_inst.ip_rx_ip_payload_axis_tvalid",
+    "says": "passes the protocol select written directly in udp_complete: datagrams of protocol 17 (UDP) go on to udp_ip_rx, every other IP packet leaves the stack on m_ip"
+   }
+  },
+  {
+   "id": "rx_udp",
+   "from": "udp_ip_rx",
+   "to": "udp_echo",
+   "label": "datagram payload",
+   "layer": "udp",
+   "clock": "clk",
+   "data": "rx_udp_payload_axis_tdata",
+   "valid": "rx_udp_payload_axis_tvalid",
+   "ready": "rx_udp_payload_axis_tready",
+   "last": "rx_udp_payload_axis_tlast",
+   "hdr_valid": "rx_udp_hdr_valid",
+   "hdr_ready": "rx_udp_hdr_ready"
+  },
+  {
+   "id": "tx_udp",
+   "from": "udp_echo",
+   "to": "udp_checksum_gen",
+   "label": "reply payload",
+   "layer": "udp",
+   "clock": "clk",
+   "data": "tx_udp_payload_axis_tdata",
+   "valid": "tx_udp_payload_axis_tvalid",
+   "ready": "tx_udp_payload_axis_tready",
+   "last": "tx_udp_payload_axis_tlast",
+   "hdr_valid": "tx_udp_hdr_valid",
+   "hdr_ready": "tx_udp_hdr_ready"
+  },
+  {
+   "id": "gen_udp",
+   "from": "udp_checksum_gen",
+   "to": "udp_ip_tx",
+   "label": "payload, summed",
+   "layer": "udp",
+   "clock": "clk",
+   "data": "udp_complete_inst.udp_inst.tx_udp_payload_axis_tdata",
+   "valid": "udp_complete_inst.udp_inst.tx_udp_payload_axis_tvalid",
+   "ready": "udp_complete_inst.udp_inst.tx_udp_payload_axis_tready",
+   "last": "udp_complete_inst.udp_inst.tx_udp_payload_axis_tlast",
+   "hdr_valid": "udp_complete_inst.udp_inst.tx_udp_hdr_valid",
+   "hdr_ready": "udp_complete_inst.udp_inst.tx_udp_hdr_ready"
+  },
+  {
+   "id": "tx_ip",
+   "from": "udp_ip_tx",
+   "to": "ip_arb_mux",
+   "label": "IPv4 payload",
+   "layer": "ip",
+   "clock": "clk",
+   "data": "udp_complete_inst.udp_tx_ip_payload_axis_tdata",
+   "valid": "udp_complete_inst.udp_tx_ip_payload_axis_tvalid",
+   "ready": "udp_complete_inst.udp_tx_ip_payload_axis_tready",
+   "last": "udp_complete_inst.udp_tx_ip_payload_axis_tlast",
+   "hdr_valid": "udp_complete_inst.udp_tx_ip_hdr_valid",
+   "hdr_ready": "udp_complete_inst.udp_tx_ip_hdr_ready"
+  },
+  {
+   "id": "arb_ip",
+   "from": "ip_arb_mux",
+   "to": "ip_eth_tx",
+   "label": "IPv4 payload",
+   "layer": "ip",
+   "clock": "clk",
+   "data": "udp_complete_inst.ip_tx_ip_payload_axis_tdata",
+   "valid": "udp_complete_inst.ip_tx_ip_payload_axis_tvalid",
+   "ready": "udp_complete_inst.ip_tx_ip_payload_axis_tready",
+   "last": "udp_complete_inst.ip_tx_ip_payload_axis_tlast",
+   "hdr_valid": "udp_complete_inst.ip_tx_ip_hdr_valid",
+   "hdr_ready": "udp_complete_inst.ip_tx_ip_hdr_ready"
+  },
+  {
+   "id": "ip_tx_eth",
+   "from": "ip_eth_tx",
+   "to": "eth_arb_mux",
+   "label": "IPv4 packet",
+   "layer": "eth",
+   "clock": "clk",
+   "data": "udp_complete_inst.ip_complete_inst.ip_tx_eth_payload_axis_tdata",
+   "valid": "udp_complete_inst.ip_complete_inst.ip_tx_eth_payload_axis_tvalid",
+   "ready": "udp_complete_inst.ip_complete_inst.ip_tx_eth_payload_axis_tready",
+   "last": "udp_complete_inst.ip_complete_inst.ip_tx_eth_payload_axis_tlast",
+   "hdr_valid": "udp_complete_inst.ip_complete_inst.ip_tx_eth_hdr_valid",
+   "hdr_ready": "udp_complete_inst.ip_complete_inst.ip_tx_eth_hdr_ready"
+  },
+  {
+   "id": "arp_tx_eth",
+   "from": "arp",
+   "to": "eth_arb_mux",
+   "label": "ARP packet",
+   "layer": "eth",
+   "clock": "clk",
+   "data": "udp_complete_inst.ip_complete_inst.arp_tx_eth_payload_axis_tdata",
+   "valid": "udp_complete_inst.ip_complete_inst.arp_tx_eth_payload_axis_tvalid",
+   "ready": "udp_complete_inst.ip_complete_inst.arp_tx_eth_payload_axis_tready",
+   "last": "udp_complete_inst.ip_complete_inst.arp_tx_eth_payload_axis_tlast",
+   "hdr_valid": "udp_complete_inst.ip_complete_inst.arp_tx_eth_hdr_valid",
+   "hdr_ready": "udp_complete_inst.ip_complete_inst.arp_tx_eth_hdr_ready"
+  },
+  {
+   "id": "tx_eth",
+   "from": "eth_arb_mux",
+   "to": "eth_axis_tx",
+   "label": "Ethernet payload",
+   "layer": "eth",
+   "clock": "clk",
+   "data": "tx_eth_payload_axis_tdata",
+   "valid": "tx_eth_payload_axis_tvalid",
+   "ready": "tx_eth_payload_axis_tready",
+   "last": "tx_eth_payload_axis_tlast",
+   "hdr_valid": "tx_eth_hdr_valid",
+   "hdr_ready": "tx_eth_hdr_ready"
+  },
+  {
+   "id": "tx_axis",
+   "from": "eth_axis_tx",
+   "to": "tx_fifo",
+   "label": "tx_axis",
+   "layer": "frame",
+   "clock": "clk",
+   "data": "tx_axis_tdata",
+   "valid": "tx_axis_tvalid",
+   "ready": "tx_axis_tready",
+   "last": "tx_axis_tlast"
+  },
+  {
+   "id": "mac_tx",
+   "from": "tx_fifo",
+   "to": "axis_gmii_tx",
+   "label": "frames, transmit clock",
+   "layer": "frame",
+   "clock": "eth_mac_inst.tx_clk",
+   "data": "eth_mac_inst.eth_mac_1g_fifo_inst.tx_fifo_axis_tdata",
+   "valid": "eth_mac_inst.eth_mac_1g_fifo_inst.tx_fifo_axis_tvalid",
+   "ready": "eth_mac_inst.eth_mac_1g_fifo_inst.tx_fifo_axis_tready",
+   "last": "eth_mac_inst.eth_mac_1g_fifo_inst.tx_fifo_axis_tlast"
+  },
+  {
+   "id": "gmii_tx",
+   "from": "axis_gmii_tx",
+   "to": "rgmii_phy_if",
+   "label": "GMII out",
+   "layer": "gmii",
+   "clock": "eth_mac_inst.tx_clk",
+   "data": "eth_mac_inst.mac_gmii_txd",
+   "valid": "eth_mac_inst.mac_gmii_tx_en"
+  }
+ ],
+ "fast": {
+  "top": "fast_udp_echo",
+  "problem": "07-fast-echo",
+  "modules": [
+   {
+    "id": "phy",
+    "title": "PHY (pins of the FPGA)",
+    "x": 325,
+    "y": 676,
+    "side": "both",
+    "inst": "",
+    "does": "The PHY chip on the board; in simulation the testbench plays it and the PC."
+   },
+   {
+    "id": "rgmii_phy_if",
+    "title": "rgmii_phy_if",
+    "x": 325,
+    "y": 616,
+    "side": "both",
+    "inst": "eth_mac_inst.rgmii_phy_if_inst",
+    "file": "rtl/rgmii_phy_if.v",
+    "problems": [
+     "05-rgmii-phy-if",
+     "05-one-clock"
+    ],
+    "does": "Joins the receive nibbles into bytes and splits the transmit bytes; here inside eth_mac_1g_rgmii, the MAC without FIFOs, on the PHY's receive clock."
+   },
+   {
+    "id": "axis_gmii_rx",
+    "title": "axis_gmii_rx",
+    "x": 20,
+    "y": 576,
+    "side": "rx",
+    "inst": "eth_mac_inst.eth_mac_1g_inst.axis_gmii_rx_inst",
+    "file": "rtl/axis_gmii_rx.v",
+    "problems": [
+     "05-axis-gmii-rx"
+    ],
+    "does": "The same receiver as in the stage 10 core; its frames go on at once, with no FIFO behind it."
+   },
+   {
+    "id": "fast_echo_rx",
+    "title": "fast_echo_rx",
+    "x": 20,
+    "y": 336,
+    "side": "rx",
+    "inst": "fast_echo_rx_inst",
+    "file": "no file of verilog-ethernet",
+    "problems": [
+     "06-header-on-the-fly"
+    ],
+    "does": "Reads the Ethernet, IPv4 and UDP headers as they pass and decides at the UDP header's last byte; writes the reply's header as one record and passes the payload on."
+   },
+   {
+    "id": "echo_fifos",
+    "title": "header and payload FIFOs",
+    "x": 325,
+    "y": 256,
+    "side": "both",
+    "inst": "hdr_fifo_inst, payload_fifo_inst",
+    "file": "fifo_sync, axis_fifo",
+    "problems": [
+     "06-sync-fifo",
+     "07-axis-fifo"
+    ],
+    "does": "Up to 32 header records and 4096 bytes of payload wait here while the transmitter is busy."
+   },
+   {
+    "id": "fast_echo_tx",
+    "title": "fast_echo_tx",
+    "x": 630,
+    "y": 336,
+    "side": "tx",
+    "inst": "fast_echo_tx_inst",
+    "file": "no file of verilog-ethernet",
+    "problems": [
+     "07-fast-echo"
+    ],
+    "does": "Sends the reply's 42 header bytes from the record, then the payload from its FIFO.",
+    "fsm": [
+     {
+      "module": "fast_echo_tx",
+      "problem": "07-fast-echo",
+      "state": "fast_echo_tx_inst.state_reg",
+      "states": [
+       {
+        "name": "STATE_IDLE",
+        "label": "IDLE",
+        "shows": "nothing out",
+        "wait": "wire",
+        "waits_for": "until a header record waits"
+       },
+       {
+        "name": "STATE_HEADER",
+        "label": "HEADER",
+        "shows": "the 42 header bytes",
+        "wait": "wire",
+        "waits_for": "one byte a clock; longer only while the arbiter holds it (tready low)"
+       },
+       {
+        "name": "STATE_PAYLOAD",
+        "label": "PAYLOAD",
+        "shows": "the payload's bytes",
+        "wait": "wire",
+        "waits_for": "one byte a clock, from the payload FIFO"
+       }
+      ],
+      "edges": [
+       {
+        "from": "STATE_IDLE",
+        "to": "STATE_IDLE",
+        "cond": "no record"
+       },
+       {
+        "from": "STATE_IDLE",
+        "to": "STATE_HEADER",
+        "cond": "a record waits"
+       },
+       {
+        "from": "STATE_HEADER",
+        "to": "STATE_HEADER",
+        "cond": "next header byte"
+       },
+       {
+        "from": "STATE_HEADER",
+        "to": "STATE_PAYLOAD",
+        "cond": "byte 41 sent"
+       },
+       {
+        "from": "STATE_PAYLOAD",
+        "to": "STATE_PAYLOAD",
+        "cond": "next byte"
+       },
+       {
+        "from": "STATE_PAYLOAD",
+        "to": "STATE_IDLE",
+        "cond": "tlast"
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "id": "slow_path",
+    "title": "slow path (ARP and the rest)",
+    "x": 325,
+    "y": 416,
+    "side": "both",
+    "inst": "slow_fifo_inst, eth_axis_rx_inst, udp_complete_inst, eth_axis_tx_inst",
+    "file": "the stage 10 stack",
+    "problems": [
+     "07-udp-complete"
+    ],
+    "does": "A frame FIFO, eth_axis_rx, udp_complete and eth_axis_tx, as in the stage 10 core: they answer ARP and hand out every datagram the fast path does not take."
+   },
+   {
+    "id": "tx_arb",
+    "title": "axis_arb_mux",
+    "x": 630,
+    "y": 496,
+    "side": "tx",
+    "inst": "tx_arb_inst",
+    "file": "lib/axis/rtl/axis_arb_mux.v",
+    "problems": [
+     "13-arb-mux"
+    ],
+    "does": "The fast path first, the slow path when the transmitter is free, a whole frame at a time."
+   },
+   {
+    "id": "axis_gmii_tx",
+    "title": "axis_gmii_tx",
+    "x": 630,
+    "y": 576,
+    "side": "tx",
+    "inst": "eth_mac_inst.eth_mac_1g_inst.axis_gmii_tx_inst",
+    "file": "rtl/axis_gmii_tx.v",
+    "problems": [
+     "07-axis-gmii-tx"
+    ],
+    "does": "The same transmitter as in the stage 10 core, on the receive clock."
+   }
+  ],
+  "links": [
+   {
+    "id": "gmii_rx",
+    "from": "rgmii_phy_if",
+    "to": "axis_gmii_rx",
+    "label": "GMII in",
+    "layer": "gmii",
+    "clock": "eth_mac_inst.rx_clk",
+    "data": "eth_mac_inst.mac_gmii_rxd",
+    "valid": "eth_mac_inst.mac_gmii_rx_dv"
+   },
+   {
+    "id": "mac_rx",
+    "from": "axis_gmii_rx",
+    "to": "fast_echo_rx",
+    "label": "frames",
+    "layer": "frame",
+    "clock": "clk",
+    "data": "rx_axis_tdata",
+    "valid": "rx_axis_tvalid",
+    "last": "rx_axis_tlast"
+   },
+   {
+    "id": "echo",
+    "from": "fast_echo_rx",
+    "to": "echo_fifos",
+    "label": "record and payload",
+    "layer": "udp",
+    "clock": "clk",
+    "data": "echo_payload_tdata",
+    "valid": "echo_payload_tvalid",
+    "last": "echo_payload_tlast",
+    "hdr_valid": "echo_hdr_valid"
+   },
+   {
+    "id": "fifo_payload",
+    "from": "echo_fifos",
+    "to": "fast_echo_tx",
+    "label": "record and payload",
+    "layer": "udp",
+    "clock": "clk",
+    "data": "fifo_payload_tdata",
+    "valid": "fifo_payload_tvalid",
+    "ready": "fifo_payload_tready",
+    "last": "fifo_payload_tlast",
+    "hdr_valid_n": "hdr_fifo_empty",
+    "hdr_ready": "hdr_fifo_rd_en"
+   },
+   {
+    "id": "fast_tx",
+    "from": "fast_echo_tx",
+    "to": "tx_arb",
+    "label": "the reply",
+    "layer": "frame",
+    "clock": "clk",
+    "data": "fast_tx_axis_tdata",
+    "valid": "fast_tx_axis_tvalid",
+    "ready": "fast_tx_axis_tready",
+    "last": "fast_tx_axis_tlast"
+   },
+   {
+    "id": "tx_axis",
+    "from": "tx_arb",
+    "to": "axis_gmii_tx",
+    "label": "tx_axis",
+    "layer": "frame",
+    "clock": "clk",
+    "data": "tx_axis_tdata",
+    "valid": "tx_axis_tvalid",
+    "ready": "tx_axis_tready",
+    "last": "tx_axis_tlast"
+   },
+   {
+    "id": "gmii_tx",
+    "from": "axis_gmii_tx",
+    "to": "rgmii_phy_if",
+    "label": "GMII out",
+    "layer": "gmii",
+    "clock": "eth_mac_inst.tx_clk",
+    "data": "eth_mac_inst.mac_gmii_txd",
+    "valid": "eth_mac_inst.mac_gmii_tx_en"
+   }
+  ]
+ }
+}

@@ -1,0 +1,697 @@
+@@ meta
+title: Checking the FCS: the residue 2144DF1C
+top: fcs_check
+clock: clk
+uses: 09-lfsr-full
+source: rtl/axis_gmii_rx.v runs crc_state over every byte through an lfsr with Ethernet's parameters and marks a frame bad (m_axis_tuser on its last byte) when the FCS does not match or gmii_rx_er was seen; it compares the four delayed bytes with ~crc_next, where this problem compares the whole frame's CRC with the residue.
+
+@@ lesson
+## Which four bytes are the FCS?
+
+The receiver has a problem the transmitter did not have. The FCS is the last four bytes of the frame, but the receiver only learns which bytes are the last when `tlast` arrives. One way out is to hold back four bytes at all times, so that when `tlast` comes the FCS is still in hand to compare with the CRC of the rest. verilog-ethernet's receiver does that, with the delay line you saw in the SFD problem. There is a neater way, which needs nothing but the CRC register.
+
+## The residue
+
+Run the CRC over everything, FCS included. [[04-xor-division]] showed that a message followed by its remainder divides exactly. Ethernet's all-ones start and final inversion turn that "remainder zero" into a different constant, but a constant it stays: for every correct frame, whatever its contents and length, the CRC of the frame with its FCS comes out as `2144DF1C`. This is the **residue**:
+
+```
+"123456789"                    CRC  CBF43926
+"123456789" 26 39 F4 CB        CRC  2144DF1C    the FCS appended, low byte first
+any frame with its own FCS     CRC  2144DF1C
+```
+
+A frame with a flipped bit anywhere, in the data or in the FCS, gives something else. So the check is a single comparison on the last byte, and the receiver never needs to know which bytes were the FCS. The inversion matters here too: without it the residue would be zero, and zero bytes added after the FCS would leave a zero register unchanged.
+
+## The check in the stream
+
+The block passes the frame through untouched and only adds a verdict. The CRC register runs over every byte, and on the byte with `tlast` the CRC after that byte is compared with the residue:
+
+```verilog
+assign m_axis_tuser = s_axis_tlast && (s_axis_tuser || ~crc_next != 32'h2144DF1C);
+```
+
+`crc_next`, the `lfsr` output for the byte on the input right now, is the register value after the last FCS byte. Its inverse is the CRC. A frame that arrives already marked bad, by `rx_er` in the SFD stripper for instance, stays bad: the incoming `tuser` is ORed in.
+
+## Restart after each frame
+
+As in the transmitter, the register goes back to `FFFFFFFF` once a frame is over. Here that happens on the handshake of the last byte itself:
+
+```verilog
+crc_state_next = crc_state_reg;
+if (s_axis_tvalid && s_axis_tready) begin
+    crc_state_next = s_axis_tlast ? 32'hFFFFFFFF : crc_next;
+end
+```
+
+The verdict for that last byte uses `crc_next` combinationally, in the same cycle, so the register is free to restart at once. Two frames back to back need no gap between them.
+
+## Where it stops working: one byte too early
+
+Compare the register instead of `crc_next`:
+
+```verilog
+assign m_axis_tuser = s_axis_tlast && (s_axis_tuser || ~crc_state_reg != 32'h2144DF1C);
+```
+
+The register holds the CRC as it was before the last byte arrived, so the last FCS byte is left out of the check. Every frame now fails, good ones included. It is the sort of mistake that a test with only bad frames would never show, which is why every test of a checker starts with frames that must pass.
+
+> **Key insight:** one comparison with a constant checks the whole frame, FCS included, because the FCS was made so that the frame with it divides exactly.
+
+## Why not strip the FCS here?
+
+Because stripping needs exactly what the residue avoided: knowing which bytes are the FCS before sending them, which means a four-byte delay line. The receive MAC of stage 4 adds it, together with the FCS check, the way `axis_gmii_rx.v` does. Kept apart, the check is a wire with a verdict, and the delay line is a separate idea.
+
+## Testing: good, broken and already bad
+
+Make frames with correct FCSs: by hand for `"123456789"` (`26 39 F4 CB`), and with a table-driven model for random frames. They must all pass. Then flip one bit of a good frame, anywhere, and it must fail. A CRC catches every single-bit error, so this is certain, not likely:
+
+```verilog
+k = $unsigned($random(seed)) % (8 * (len + 4));    // which bit of the frame
+frame[k / 8] = frame[k / 8] ^ (8'd1 << (k % 8));
+```
+
+Send a good frame marked bad upstream, and two frames back to back with no gap.
+
+**The plan for your testbench.** From the shell: the clock, `rst`, the input stream, the block, an array for one frame, and a task that sends it with `tuser` on its last byte when asked and checks `m_axis_tuser` on that byte. Four stories: `"123456789"` with its FCS, the same frame again straight after, the frame with one bit flipped, and the good frame marked bad upstream.
+
+## Summary
+
+- The CRC of a frame with its own FCS is always `2144DF1C`, the residue.
+- The receiver runs the CRC over every byte and compares once, on the last byte, without knowing which bytes were the FCS.
+- Use the CRC after the last byte, `crc_next`, not the register before it.
+- A frame marked bad upstream stays bad.
+- Test frames that must pass before frames that must fail, and flip single bits.
+
+:::quiz
+A frame arrives with one bit of its last FCS byte flipped. Does the check catch it?
+:::answer
+Yes. The CRC runs over the FCS too, and a CRC catches every single-bit error, wherever it is.
+:::
+
+@@ task
+Build `fcs_check`, which passes a stream of frames through and marks each frame whose FCS is wrong. `lfsr` is compiled with your design.
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk`, `rst` | input | 1 | clock, synchronous reset |
+| `s_axis_tdata`, `s_axis_tvalid`, `s_axis_tlast`, `s_axis_tuser` | input | 8, 1, 1, 1 | frames, each ending with its FCS; `tuser` on the last byte marks a frame already bad |
+| `s_axis_tready` | output | 1 | the block takes a byte |
+| `m_axis_tdata`, `m_axis_tvalid`, `m_axis_tlast`, `m_axis_tuser` | output | 8, 1, 1, 1 | the same frames; `tuser` on the last byte marks a bad frame |
+| `m_axis_tready` | input | 1 | the receiver takes the byte |
+
+1. The stream passes through unchanged except `m_axis_tuser`: `m_axis_tdata`, `tvalid` and `tlast` are the input's, and `s_axis_tready` is `m_axis_tready`.
+2. `crc_state_reg` starts at `32'hFFFFFFFF` and takes the `lfsr` output (Ethernet's parameters) on every input handshake, except the handshake of a byte with `tlast`, after which it returns to `32'hFFFFFFFF`.
+3. `m_axis_tuser` is high on a byte with `tlast` when `s_axis_tuser` is high or the inverse of the `lfsr` output for that byte is not `32'h2144DF1C`. It is low on every other byte.
+4. `rst` sets the CRC register to `32'hFFFFFFFF`.
+
+Why this module: the receive MAC checks every frame this way, and the frame FIFO after it drops the frames this block marks.
+
+## The testbench
+
+Module `tb`. Send good frames (`"123456789"` with `26 39 F4 CB`, and random frames with an FCS from a model), frames with one bit flipped, a good frame marked bad upstream, and frames back to back. The planted bugs are:
+
+- a check against the register instead of its inverse
+- a CRC that is not restarted after a frame
+- a check of the register before the last byte instead of the CRC after it
+- a check that ignores the incoming `tuser`
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module fcs_check (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+reg [31:0] crc_state_reg = 32'hFFFFFFFF, crc_state_next;
+
+wire [31:0] crc_next;
+
+// Your code here: an lfsr instance with Ethernet's parameters, the pass-through assigns and
+// the verdict on m_axis_tuser, an always @* block for the CRC register, and a clocked block
+// with the reset at the end.
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module fcs_check (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+reg [31:0] crc_state_reg = 32'hFFFFFFFF, crc_state_next;
+
+wire [31:0] crc_next;
+
+// the CRC after the byte now on s_axis_tdata
+lfsr #(.LFSR_WIDTH(32), .LFSR_POLY(32'h4c11db7), .LFSR_CONFIG("GALOIS"),
+       .LFSR_FEED_FORWARD(0), .REVERSE(1), .DATA_WIDTH(8)) crc_inst (
+    .data_in(s_axis_tdata), .state_in(crc_state_reg), .data_out(), .state_out(crc_next)
+);
+
+// the frame passes through; on its last byte, the CRC of everything must be the residue
+assign s_axis_tready = m_axis_tready;
+assign m_axis_tdata = s_axis_tdata;
+assign m_axis_tvalid = s_axis_tvalid;
+assign m_axis_tlast = s_axis_tlast;
+assign m_axis_tuser = s_axis_tlast && (s_axis_tuser || ~crc_next != 32'h2144DF1C);
+
+always @* begin
+    crc_state_next = crc_state_reg;
+    if (s_axis_tvalid && s_axis_tready) begin
+        // every byte into the CRC; after the last one, start again
+        crc_state_next = s_axis_tlast ? 32'hFFFFFFFF : crc_next;
+    end
+end
+
+always @(posedge clk) begin
+    crc_state_reg <= crc_state_next;
+
+    if (rst) begin
+        crc_state_reg <= 32'hFFFFFFFF;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk = 1'b0;
+reg        rst = 1'b1;
+reg  [7:0] s_axis_tdata = 8'd0;
+reg        s_axis_tvalid = 1'b0;
+reg        s_axis_tlast = 1'b0;
+reg        s_axis_tuser = 1'b0;
+wire       s_axis_tready;
+wire [7:0] m_axis_tdata;
+wire       m_axis_tvalid, m_axis_tlast, m_axis_tuser;
+reg        m_axis_tready = 1'b1;
+
+integer errors = 0;
+integer i;
+reg     verdict = 1'b0;
+reg [7:0] frame [0:12];
+
+fcs_check dut (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_axis_tdata), .s_axis_tvalid(s_axis_tvalid), .s_axis_tready(s_axis_tready),
+    .s_axis_tlast(s_axis_tlast), .s_axis_tuser(s_axis_tuser),
+    .m_axis_tdata(m_axis_tdata), .m_axis_tvalid(m_axis_tvalid), .m_axis_tready(m_axis_tready),
+    .m_axis_tlast(m_axis_tlast), .m_axis_tuser(m_axis_tuser)
+);
+
+always #4 clk = ~clk;
+
+always @(posedge clk) begin
+    if (!rst && m_axis_tvalid && m_axis_tready && m_axis_tlast) verdict = m_axis_tuser;
+end
+
+// send frame[0 .. n-1], with tuser on the last byte if marked, and check the verdict
+task send;
+    input integer n;
+    input         marked;
+    input         want_bad;
+    begin
+        @(negedge clk);
+        for (i = 0; i < n; i = i + 1) begin
+            s_axis_tvalid = 1'b1;
+            s_axis_tdata = frame[i];
+            s_axis_tlast = (i == n - 1);
+            s_axis_tuser = marked && (i == n - 1);
+            @(posedge clk);
+            while (!s_axis_tready) @(posedge clk);
+            @(negedge clk);
+        end
+        s_axis_tvalid = 1'b0;
+        s_axis_tuser = 1'b0;
+        if (verdict !== want_bad) begin
+            $display("t=%0d ns: a %0d-byte frame came out with tuser %b, expected %b", $time, n, verdict, want_bad);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (3) @(negedge clk);
+    rst = 1'b0;
+    frame[0] = "1"; frame[1] = "2"; frame[2] = "3"; frame[3] = "4"; frame[4] = "5";
+    frame[5] = "6"; frame[6] = "7"; frame[7] = "8"; frame[8] = "9";
+    frame[9] = 8'h26; frame[10] = 8'h39; frame[11] = 8'hF4; frame[12] = 8'hCB;
+
+    // Story 1: "123456789" with its FCS must pass (a check against the register instead of
+    // its inverse, or of the register before the last byte, fails every good frame).
+    send(13, 1'b0, 1'b0);
+
+    // Story 2: the same frame again, straight after: it must pass again (a CRC that is not
+    // restarted carries the first frame into it).
+    send(13, 1'b0, 1'b0);
+
+    // Story 3: one bit of the payload flipped: it must fail.
+    frame[4] = frame[4] ^ 8'h10;
+    send(13, 1'b0, 1'b1);
+    frame[4] = frame[4] ^ 8'h10;
+
+    // Story 4: the good frame marked bad upstream must stay bad (a check that ignores the
+    // incoming tuser lets it through).
+    send(13, 1'b1, 1'b1);
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The stream passes through untouched, and the block adds only `m_axis_tuser`. The CRC register runs over every byte on its handshake, FCS included, and goes back to `FFFFFFFF` after the handshake of the last byte. On that last byte, `crc_next`, the `lfsr` output for the byte on the input, is the register after the whole frame; its inverse must be the residue `2144DF1C`. The verdict is ORed with the incoming `tuser`.
+
+Because the verdict uses `crc_next` combinationally, the register can restart on the very edge that takes the last byte, and frames may follow each other with no gap.
+
+The model testbench:
+
+- **Story 1, `"123456789"` with `26 39 F4 CB`,** must pass. It catches a check against the register instead of its inverse and a check of the register before the last byte: both fail every good frame.
+- **Story 2, the same frame straight after,** catches a CRC that is not restarted.
+- **Story 3, one bit flipped,** must fail.
+- **Story 4, a good frame marked bad upstream,** catches a check that ignores the incoming `tuser`.
+
+The reference testbench adds random frames with an FCS from a table-driven model, single-bit errors at random places, gaps and backpressure.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk = 1'b0;
+reg        rst = 1'b1;
+reg  [7:0] s_axis_tdata = 8'd0;
+reg        s_axis_tvalid = 1'b0;
+reg        s_axis_tlast = 1'b0;
+reg        s_axis_tuser = 1'b0;
+wire       s_axis_tready;
+wire [7:0] m_axis_tdata;
+wire       m_axis_tvalid, m_axis_tlast, m_axis_tuser;
+reg        m_axis_tready = 1'b1;
+
+fcs_check dut (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_axis_tdata), .s_axis_tvalid(s_axis_tvalid), .s_axis_tready(s_axis_tready),
+    .s_axis_tlast(s_axis_tlast), .s_axis_tuser(s_axis_tuser),
+    .m_axis_tdata(m_axis_tdata), .m_axis_tvalid(m_axis_tvalid), .m_axis_tready(m_axis_tready),
+    .m_axis_tlast(m_axis_tlast), .m_axis_tuser(m_axis_tuser)
+);
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer checks = 0;
+integer seed = 211;
+integer n, i, k, len, bit_at;
+integer ready_pct = 100;
+integer gap_pct = 0;
+
+// model: CRC-32 a byte at a time with a table
+reg [31:0] table_rom [0:255];
+reg [31:0] t, c;
+initial begin
+    for (n = 0; n < 256; n = n + 1) begin
+        t = n;
+        for (k = 0; k < 8; k = k + 1) t = t[0] ? ((t >> 1) ^ 32'hEDB88320) : (t >> 1);
+        table_rom[n] = t;
+    end
+end
+
+// expected output: the input bytes unchanged, tuser 1 only on the last byte of a bad frame
+reg [10:0] want [0:65535];    // {tuser, tlast, tdata}
+integer    n_want = 0;
+integer    n_got = 0;
+reg [7:0]  frame [0:255];
+
+always @(posedge clk) begin
+    if (!rst && m_axis_tvalid && m_axis_tready) begin
+        checks = checks + 1;
+        if (n_got >= n_want || {m_axis_tuser, m_axis_tlast, m_axis_tdata} !== want[n_got]) begin
+            if (errors < 6)
+                $display("t=%0d ns: output byte %0d was %h (user, last, data), expected %h", $time, n_got,
+                         {m_axis_tuser, m_axis_tlast, m_axis_tdata}, want[n_got]);
+            errors = errors + 1;
+        end
+        n_got = n_got + 1;
+    end
+end
+
+always @(negedge clk) m_axis_tready = ($unsigned($random(seed)) % 100) < ready_pct;
+
+// build a frame of len random payload bytes and its FCS; flip one bit if broken; send it
+task send;
+    input integer n_bytes;
+    input         broken;
+    input         marked;
+    begin
+        c = 32'hFFFFFFFF;
+        for (i = 0; i < n_bytes; i = i + 1) begin
+            frame[i] = $random(seed);
+            c = (c >> 8) ^ table_rom[(c ^ frame[i]) & 8'hFF];
+        end
+        c = ~c;
+        frame[n_bytes] = c[7:0]; frame[n_bytes + 1] = c[15:8];
+        frame[n_bytes + 2] = c[23:16]; frame[n_bytes + 3] = c[31:24];
+        if (broken) begin
+            bit_at = $unsigned($random(seed)) % (8 * (n_bytes + 4));
+            frame[bit_at / 8] = frame[bit_at / 8] ^ (8'd1 << (bit_at % 8));
+        end
+        for (i = 0; i < n_bytes + 4; i = i + 1) begin
+            want[n_want] = {(i == n_bytes + 3) && (broken || marked), i == n_bytes + 3, frame[i]};
+            n_want = n_want + 1;
+        end
+        @(negedge clk);
+        for (i = 0; i < n_bytes + 4; i = i + 1) begin
+            while (($unsigned($random(seed)) % 100) < gap_pct) begin
+                s_axis_tvalid = 1'b0;
+                @(negedge clk);
+            end
+            s_axis_tvalid = 1'b1;
+            s_axis_tdata = frame[i];
+            s_axis_tlast = (i == n_bytes + 3);
+            s_axis_tuser = marked && (i == n_bytes + 3);
+            @(posedge clk);
+            while (!s_axis_tready) @(posedge clk);
+            @(negedge clk);
+        end
+        s_axis_tvalid = 1'b0;
+        s_axis_tuser = 1'b0;
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (3) @(negedge clk);
+    rst = 1'b0;
+
+    // directed: the empty payload (just an FCS of 00000000), one byte, good after bad, marked
+    send(0, 1'b0, 1'b0);
+    send(1, 1'b0, 1'b0);
+    send(60, 1'b1, 1'b0);
+    send(60, 1'b0, 1'b0);
+    send(60, 1'b0, 1'b1);
+    send(60, 1'b1, 1'b1);
+
+    // random frames: half broken by a single flipped bit, some marked, with gaps and backpressure
+    for (n = 0; n < 200; n = n + 1) begin
+        ready_pct = (n < 70) ? 100 : (n < 140) ? 60 : 25;
+        gap_pct = (n % 4) * 15;
+        len = $unsigned($random(seed)) % 120;
+        send(len, n % 2, (n % 7) == 3);
+    end
+
+    ready_pct = 100;
+    repeat (10) @(negedge clk);
+    if (n_got !== n_want) begin
+        $display("t=%0d ns: %0d bytes came out, expected %0d", $time, n_got, n_want);
+        errors = errors + 1;
+    end
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches in %0d checks", errors, checks);
+    $finish;
+end
+
+endmodule
+
+@@ mutant Checks the register instead of its inverse
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module fcs_check (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+reg [31:0] crc_state_reg = 32'hFFFFFFFF, crc_state_next;
+
+wire [31:0] crc_next;
+
+lfsr #(.LFSR_WIDTH(32), .LFSR_POLY(32'h4c11db7), .LFSR_CONFIG("GALOIS"),
+       .LFSR_FEED_FORWARD(0), .REVERSE(1), .DATA_WIDTH(8)) crc_inst (
+    .data_in(s_axis_tdata), .state_in(crc_state_reg), .data_out(), .state_out(crc_next)
+);
+
+assign s_axis_tready = m_axis_tready;
+assign m_axis_tdata = s_axis_tdata;
+assign m_axis_tvalid = s_axis_tvalid;
+assign m_axis_tlast = s_axis_tlast;
+assign m_axis_tuser = s_axis_tlast && (s_axis_tuser || crc_next != 32'h2144DF1C);
+
+always @* begin
+    crc_state_next = crc_state_reg;
+    if (s_axis_tvalid && s_axis_tready) begin
+        crc_state_next = s_axis_tlast ? 32'hFFFFFFFF : crc_next;
+    end
+end
+
+always @(posedge clk) begin
+    crc_state_reg <= crc_state_next;
+
+    if (rst) begin
+        crc_state_reg <= 32'hFFFFFFFF;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Does not restart the CRC after a frame
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module fcs_check (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+reg [31:0] crc_state_reg = 32'hFFFFFFFF, crc_state_next;
+
+wire [31:0] crc_next;
+
+lfsr #(.LFSR_WIDTH(32), .LFSR_POLY(32'h4c11db7), .LFSR_CONFIG("GALOIS"),
+       .LFSR_FEED_FORWARD(0), .REVERSE(1), .DATA_WIDTH(8)) crc_inst (
+    .data_in(s_axis_tdata), .state_in(crc_state_reg), .data_out(), .state_out(crc_next)
+);
+
+assign s_axis_tready = m_axis_tready;
+assign m_axis_tdata = s_axis_tdata;
+assign m_axis_tvalid = s_axis_tvalid;
+assign m_axis_tlast = s_axis_tlast;
+assign m_axis_tuser = s_axis_tlast && (s_axis_tuser || ~crc_next != 32'h2144DF1C);
+
+always @* begin
+    crc_state_next = crc_state_reg;
+    if (s_axis_tvalid && s_axis_tready) begin
+        crc_state_next = crc_next;
+    end
+end
+
+always @(posedge clk) begin
+    crc_state_reg <= crc_state_next;
+
+    if (rst) begin
+        crc_state_reg <= 32'hFFFFFFFF;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Checks the register before the last byte instead of the CRC after it
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module fcs_check (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+reg [31:0] crc_state_reg = 32'hFFFFFFFF, crc_state_next;
+
+wire [31:0] crc_next;
+
+lfsr #(.LFSR_WIDTH(32), .LFSR_POLY(32'h4c11db7), .LFSR_CONFIG("GALOIS"),
+       .LFSR_FEED_FORWARD(0), .REVERSE(1), .DATA_WIDTH(8)) crc_inst (
+    .data_in(s_axis_tdata), .state_in(crc_state_reg), .data_out(), .state_out(crc_next)
+);
+
+assign s_axis_tready = m_axis_tready;
+assign m_axis_tdata = s_axis_tdata;
+assign m_axis_tvalid = s_axis_tvalid;
+assign m_axis_tlast = s_axis_tlast;
+assign m_axis_tuser = s_axis_tlast && (s_axis_tuser || ~crc_state_reg != 32'h2144DF1C);
+
+always @* begin
+    crc_state_next = crc_state_reg;
+    if (s_axis_tvalid && s_axis_tready) begin
+        crc_state_next = s_axis_tlast ? 32'hFFFFFFFF : crc_next;
+    end
+end
+
+always @(posedge clk) begin
+    crc_state_reg <= crc_state_next;
+
+    if (rst) begin
+        crc_state_reg <= 32'hFFFFFFFF;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Ignores the incoming tuser
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module fcs_check (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+reg [31:0] crc_state_reg = 32'hFFFFFFFF, crc_state_next;
+
+wire [31:0] crc_next;
+
+lfsr #(.LFSR_WIDTH(32), .LFSR_POLY(32'h4c11db7), .LFSR_CONFIG("GALOIS"),
+       .LFSR_FEED_FORWARD(0), .REVERSE(1), .DATA_WIDTH(8)) crc_inst (
+    .data_in(s_axis_tdata), .state_in(crc_state_reg), .data_out(), .state_out(crc_next)
+);
+
+assign s_axis_tready = m_axis_tready;
+assign m_axis_tdata = s_axis_tdata;
+assign m_axis_tvalid = s_axis_tvalid;
+assign m_axis_tlast = s_axis_tlast;
+assign m_axis_tuser = s_axis_tlast && (~crc_next != 32'h2144DF1C);
+
+always @* begin
+    crc_state_next = crc_state_reg;
+    if (s_axis_tvalid && s_axis_tready) begin
+        crc_state_next = s_axis_tlast ? 32'hFFFFFFFF : crc_next;
+    end
+end
+
+always @(posedge clk) begin
+    crc_state_reg <= crc_state_next;
+
+    if (rst) begin
+        crc_state_reg <= 32'hFFFFFFFF;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+The stream passes straight through. The CRC runs over every byte, FCS included; on the last byte, compare the CRC after it with the residue.
+
+@@ hint
+`crc_state_next = s_axis_tlast ? 32'hFFFFFFFF : crc_next` on each input handshake. The verdict is `s_axis_tlast && (s_axis_tuser || ~crc_next != 32'h2144DF1C)`. For the testbench: `"123456789"` followed by `26 39 F4 CB` must pass, the same frame twice in a row must pass twice, one flipped bit must fail, and a good frame marked bad upstream must stay bad.
+
+@@ hint
+```verilog
+assign m_axis_tuser = s_axis_tlast && (s_axis_tuser || ~crc_next != 32'h2144DF1C);
+```

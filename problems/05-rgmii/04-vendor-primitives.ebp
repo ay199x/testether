@@ -1,0 +1,1128 @@
+@@ meta
+title: Vendor primitives behind a parameter
+top: iddr
+clock: clk
+synth_params: TARGET=XILINX
+source: rtl/iddr.v and rtl/oddr.v choose their bodies with generate if on TARGET; for Xilinx they use the 7-series IDDR and ODDR (or IDDR2 and ODDR2), where this course uses the UltraScale+ IDDRE1 and ODDRE1.
+
+@@ lesson
+## The flip-flops at the pins
+
+Your `iddr` and `oddr` are made of ordinary flip-flops, and in simulation they are perfect. On the KR260 they would not be. An ordinary flip-flop sits somewhere in the fabric, and the signal from the pin travels to it over general routing whose delay depends on where the tools put it. For a bit that is valid for barely 4 ns, that is too much left to chance.
+
+Every FPGA has a better place. Next to each pin, in the I/O tile, sit flip-flops made for exactly this job, with fixed, short paths to the pin and timing that the vendor has measured. On UltraScale+ parts, like the KR260's, the input pair is called **`IDDRE1`** and the output pair **`ODDRE1`**. They are **primitives**: parts of the chip that Vivado knows by name, instantiated like modules, with no Verilog body you can read.
+
+## Two bodies, one module
+
+Instantiating a primitive ties a module to one vendor, and a simulator without that vendor's library cannot build it at all. verilog-ethernet keeps both worlds with a parameter, `TARGET`, and **`generate if`**, which chooses between blocks of code when the design is elaborated:
+
+```verilog
+generate
+if (TARGET == "XILINX") begin
+    // the primitives
+end else begin
+    // the generic body
+end
+endgenerate
+```
+
+`TARGET` is a string parameter, and the comparison happens before simulation or synthesis starts: the branch not taken does not exist in the elaborated design. The `else` branch is the body of [[01-ddr-basics]], word for word, with its outputs driven at the end:
+
+```verilog
+end else begin
+    reg [WIDTH-1:0] d_reg_1 = {WIDTH{1'b0}};
+    ...                                     // the generic registers and always blocks
+    assign q1 = q_reg_1;
+    assign q2 = q_reg_2;
+end
+```
+
+A simulation with `TARGET` at "GENERIC", the default, never meets a primitive. A synthesis for the KR260 sets "XILINX" and gets the I/O flip-flops.
+
+## The primitives
+
+Each primitive handles one wire, so the Xilinx branch puts one inside a `for` loop over the bits, a generate loop as in stage 0:
+
+```verilog
+for (n = 0; n < WIDTH; n = n + 1) begin : iddr
+    IDDRE1 #(
+        .DDR_CLK_EDGE("SAME_EDGE_PIPELINED"),
+        .IS_CB_INVERTED(1'b1),
+        .IS_C_INVERTED(1'b0)
+    )
+    iddr_inst (
+        .Q1(q1[n]), .Q2(q2[n]),
+        .C(clk), .CB(clk),
+        .D(d[n]),
+        .R(1'b0)
+    );
+end
+```
+
+`DDR_CLK_EDGE("SAME_EDGE_PIPELINED")` asks for exactly what the generic body does: both bits of a cycle presented together on a rising edge, a cycle later. `CB` is the clock for the falling edge; tying it to `clk` with `IS_CB_INVERTED` set uses the inverter built into the tile rather than one in the fabric. The output side is shorter:
+
+```verilog
+ODDRE1 #(
+    .IS_C_INVERTED(1'b0), .IS_D1_INVERTED(1'b0), .IS_D2_INVERTED(1'b0),
+    .SIM_DEVICE("ULTRASCALE_PLUS"),
+    .SRVAL(1'b0)
+)
+oddr_inst (
+    .Q(q[n]), .C(clk), .D1(d1[n]), .D2(d2[n]), .SR(1'b0)
+);
+```
+
+`ODDRE1` takes `D1` and `D2` on the rising edge and drives `D1` then `D2`, which is the generic `oddr` in one cell. `SIM_DEVICE` tells Vivado's own simulation model which family it is. Vivado's reports list each `ODDRE1` as an `OSERDESE3`, the output serializer of the I/O tile that it is built from.
+
+## Checking a body you cannot simulate
+
+This course simulates with `TARGET` at "GENERIC", always. The Xilinx branch is checked by Synthesize: this problem builds `iddr` with `TARGET` set to "XILINX" for the KR260's part. If a port name or a parameter is wrong, Vivado stops with an error; if all is well, the generic body's four flip-flops per wire are gone, because the work is done in the I/O tile.
+
+> **Warning:** A string parameter compared with `==` must match exactly. `TARGET = "Xilinx"` is not "XILINX", and the design silently falls back on the generic body. Nothing fails; the timing at the pins just gets worse.
+
+> **In the real code:** `rtl/iddr.v` and `rtl/oddr.v` instantiate the 7-series primitives `IDDR` and `ODDR`, or Spartan-6's `IDDR2` and `ODDR2`, chosen by a second parameter, `IODDR_STYLE`, and have an Altera branch with `altddio_in` and `altddio_out`. This course targets the KR260 only, so it uses the UltraScale+ primitives directly.
+
+## Testing it
+
+The generic bodies have not changed, so your testbench from [[01-ddr-basics]] still applies (*Copy my testbench from...*), with the modules instantiated as before. Leave `TARGET` out of the instances; the default must be "GENERIC", or the simulation will not build:
+
+```verilog
+iddr #(.WIDTH(4)) dut_in (.clk(clk), .d(d), .q1(q1), .q2(q2));
+oddr #(.WIDTH(4)) dut_out (.clk(clk), .d1(d1), .d2(d2), .q(q));
+```
+
+The planted bugs of this problem are in the generic bodies.
+
+The starter gives `oddr` complete, both bodies, as the worked example; you write `iddr` the same way.
+
+**The plan for your testbench.** Your testbench of [[01-ddr-basics]], unchanged: an `iddr` and an `oddr`, `WIDTH` 4, `TARGET` left at its default; pairs whose halves differ, back to back; `iddr` checked after both edges, `oddr` in the middle of each half. Then run Synthesize and look at the result.
+
+## Summary
+
+- At the pins, an FPGA has dedicated DDR flip-flops; on UltraScale+ they are the primitives `IDDRE1` and `ODDRE1`.
+- `generate if` on a string parameter, `TARGET`, picks the primitives for "XILINX" and the generic body otherwise, when the design is elaborated.
+- Primitives are one bit each, so the Xilinx branch loops over `WIDTH` with a generate `for`.
+- Simulation always uses the generic body; Synthesize checks the Xilinx one.
+
+:::quiz
+A colleague sets `TARGET` to "xilinx" in lower case and the design synthesizes without a single warning about it. What did Vivado build, and how could Synthesize's result give it away?
+:::answer
+The comparison `TARGET == "XILINX"` is false, so Vivado built the generic body: ordinary flip-flops in the fabric, four per wire for `iddr`. The result shows those flip-flops, where the Xilinx body shows none.
+:::
+
+@@ task
+Give `iddr` a `TARGET` parameter and a second body made of UltraScale+ primitives, as the starter's `oddr` already has. The starter's `iddr` holds the body of [[01-ddr-basics]], flat, without the lines that drive its outputs.
+
+## The design
+
+Both modules keep the ports of [[01-ddr-basics]] and get one more parameter:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `TARGET` | "GENERIC" | "XILINX": use the I/O flip-flops of UltraScale+; anything else: the generic body |
+| `WIDTH` | 1 | wires handled side by side |
+
+1. In each module, a `generate if (TARGET == "XILINX")` chooses between two bodies.
+2. `iddr`, Xilinx body: a generate `for` loop named `iddr` over the bits, each with an `IDDRE1` named `iddr_inst`: `DDR_CLK_EDGE` "SAME_EDGE_PIPELINED", `IS_CB_INVERTED` 1, `IS_C_INVERTED` 0; `Q1` and `Q2` to bit `n` of `q1` and `q2`, `C` and `CB` both to `clk`, `D` to `d[n]`, `R` tied low.
+3. `oddr` is in the starter, complete: a loop named `oddr`, each bit an `ODDRE1` named `oddr_inst`. Write `iddr` the same way.
+4. The other body is the one of [[01-ddr-basics]], unchanged, driving the outputs.
+5. Simulation uses the default, "GENERIC". Synthesize builds `iddr` with `TARGET` "XILINX" for the KR260's part.
+
+Why this module: the RGMII interface of [[05-rgmii-phy-if]] instantiates these two with `TARGET` passed down, so that the same Verilog simulates anywhere and builds the I/O flip-flops on the board.
+
+## The testbench
+
+Module `tb`. Your testbench from [[01-ddr-basics]] applies unchanged; leave `TARGET` at its default in every instance. The planted bugs are in the generic bodies:
+
+- an `iddr` whose `q2` comes straight from `d_reg_2`, half a cycle early
+- an `iddr` with its two halves swapped
+- an `oddr` that puts `d2` itself on `q` at the falling edge
+- an `oddr` that sends `d1` in both halves
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// input DDR: what was on d at a rising edge (q1) and at the falling edge after it (q2), both a
+// cycle later. TARGET "XILINX" uses the I/O flip-flops of UltraScale+ parts; anything else, a
+// model in plain Verilog.
+module iddr #(
+    parameter TARGET = "GENERIC",
+    parameter WIDTH = 1
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] d,
+    output wire [WIDTH-1:0] q1,
+    output wire [WIDTH-1:0] q2
+);
+
+reg [WIDTH-1:0] d_reg_1 = {WIDTH{1'b0}};
+reg [WIDTH-1:0] d_reg_2 = {WIDTH{1'b0}};
+reg [WIDTH-1:0] q_reg_1 = {WIDTH{1'b0}};
+reg [WIDTH-1:0] q_reg_2 = {WIDTH{1'b0}};
+
+always @(posedge clk) begin
+    d_reg_1 <= d;
+end
+
+always @(negedge clk) begin
+    d_reg_2 <= d;
+end
+
+always @(posedge clk) begin
+    q_reg_1 <= d_reg_1;
+    q_reg_2 <= d_reg_2;
+end
+
+// Your code here: a generate if on TARGET, as in oddr below. For "XILINX", one IDDRE1
+// per bit; otherwise the body above, which must also drive q1 and q2.
+
+endmodule
+
+// output DDR: q carries d1 while clk is high and d2 while it is low, both taken at the rising
+// edge
+module oddr #(
+    parameter TARGET = "GENERIC",
+    parameter WIDTH = 1
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] d1,
+    input  wire [WIDTH-1:0] d2,
+    output wire [WIDTH-1:0] q
+);
+
+genvar n;
+
+generate
+
+if (TARGET == "XILINX") begin
+
+    for (n = 0; n < WIDTH; n = n + 1) begin : oddr
+        ODDRE1 #(
+            .IS_C_INVERTED(1'b0),
+            .IS_D1_INVERTED(1'b0),
+            .IS_D2_INVERTED(1'b0),
+            .SIM_DEVICE("ULTRASCALE_PLUS"),
+            .SRVAL(1'b0)
+        )
+        oddr_inst (
+            .Q(q[n]),
+            .C(clk),
+            .D1(d1[n]),
+            .D2(d2[n]),
+            .SR(1'b0)
+        );
+    end
+
+end else begin
+
+    reg [WIDTH-1:0] d_reg_2 = {WIDTH{1'b0}};
+    reg [WIDTH-1:0] q_reg = {WIDTH{1'b0}};
+
+    always @(posedge clk) begin
+        d_reg_2 <= d2;
+    end
+
+    always @(posedge clk) begin
+        q_reg <= d1;
+    end
+
+    always @(negedge clk) begin
+        q_reg <= d_reg_2;
+    end
+
+    assign q = q_reg;
+
+end
+
+endgenerate
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// input DDR: what was on d at a rising edge (q1) and at the falling edge after it (q2), both a
+// cycle later. TARGET "XILINX" uses the I/O flip-flops of UltraScale+ parts; anything else, a
+// model in plain Verilog.
+module iddr #(
+    parameter TARGET = "GENERIC",
+    parameter WIDTH = 1
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] d,
+    output wire [WIDTH-1:0] q1,
+    output wire [WIDTH-1:0] q2
+);
+
+genvar n;
+
+generate
+
+if (TARGET == "XILINX") begin
+
+    for (n = 0; n < WIDTH; n = n + 1) begin : iddr
+        IDDRE1 #(
+            .DDR_CLK_EDGE("SAME_EDGE_PIPELINED"),
+            .IS_CB_INVERTED(1'b1),
+            .IS_C_INVERTED(1'b0)
+        )
+        iddr_inst (
+            .Q1(q1[n]),
+            .Q2(q2[n]),
+            .C(clk),
+            .CB(clk),
+            .D(d[n]),
+            .R(1'b0)
+        );
+    end
+
+end else begin
+
+    reg [WIDTH-1:0] d_reg_1 = {WIDTH{1'b0}};
+    reg [WIDTH-1:0] d_reg_2 = {WIDTH{1'b0}};
+    reg [WIDTH-1:0] q_reg_1 = {WIDTH{1'b0}};
+    reg [WIDTH-1:0] q_reg_2 = {WIDTH{1'b0}};
+
+    always @(posedge clk) begin
+        d_reg_1 <= d;
+    end
+
+    always @(negedge clk) begin
+        d_reg_2 <= d;
+    end
+
+    always @(posedge clk) begin
+        q_reg_1 <= d_reg_1;
+        q_reg_2 <= d_reg_2;
+    end
+
+    assign q1 = q_reg_1;
+    assign q2 = q_reg_2;
+
+end
+
+endgenerate
+
+endmodule
+
+// output DDR: q carries d1 while clk is high and d2 while it is low, both taken at the rising
+// edge
+module oddr #(
+    parameter TARGET = "GENERIC",
+    parameter WIDTH = 1
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] d1,
+    input  wire [WIDTH-1:0] d2,
+    output wire [WIDTH-1:0] q
+);
+
+genvar n;
+
+generate
+
+if (TARGET == "XILINX") begin
+
+    for (n = 0; n < WIDTH; n = n + 1) begin : oddr
+        ODDRE1 #(
+            .IS_C_INVERTED(1'b0),
+            .IS_D1_INVERTED(1'b0),
+            .IS_D2_INVERTED(1'b0),
+            .SIM_DEVICE("ULTRASCALE_PLUS"),
+            .SRVAL(1'b0)
+        )
+        oddr_inst (
+            .Q(q[n]),
+            .C(clk),
+            .D1(d1[n]),
+            .D2(d2[n]),
+            .SR(1'b0)
+        );
+    end
+
+end else begin
+
+    reg [WIDTH-1:0] d_reg_2 = {WIDTH{1'b0}};
+    reg [WIDTH-1:0] q_reg = {WIDTH{1'b0}};
+
+    always @(posedge clk) begin
+        d_reg_2 <= d2;
+    end
+
+    always @(posedge clk) begin
+        q_reg <= d1;
+    end
+
+    always @(negedge clk) begin
+        q_reg <= d_reg_2;
+    end
+
+    assign q = q_reg;
+
+end
+
+endgenerate
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk = 1'b0;
+always #4 clk = ~clk;
+
+reg  [3:0] d = 4'd0;
+wire [3:0] q1, q2;
+reg  [3:0] d1 = 4'd0;
+reg  [3:0] d2 = 4'd0;
+wire [3:0] q;
+
+iddr #(.WIDTH(4)) dut_in (.clk(clk), .d(d), .q1(q1), .q2(q2));
+oddr #(.WIDTH(4)) dut_out (.clk(clk), .d1(d1), .d2(d2), .q(q));
+
+integer errors = 0;
+integer i;
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    // iddr: pair i is (i, 15 - i), low nibble at the rising edge, high nibble at the falling
+    // edge, each driven 2 ns before its edge. Pair i comes out on q1 and q2 after the next
+    // rising edge; it is checked 2 ns after the falling edge, when a q2 without its last
+    // register would already show the next pair, and a q2 taken on the rising edge shows a
+    // low nibble.
+    @(negedge clk);
+    #2;
+    for (i = 0; i < 12; i = i + 1) begin
+        d = i;                       // 2 ns before a rising edge
+        #4 d = 15 - i;               // 2 ns before the falling edge
+        #4;                          // 2 ns after the falling edge
+        if (i >= 1 && (q1 !== i - 1 || q2 !== 16 - i)) begin
+            $display("t=%0d ns: iddr gives q1 %h q2 %h, expected %h %h", $time, q1, q2, i - 1, 16 - i);
+            errors = errors + 1;
+        end
+    end
+
+    // oddr: pair i is (i, 15 - i), driven 1 ns after a rising edge as logic on that edge would
+    // change it. It goes out in the next cycle: d1 while clk is high, d2 while it is low,
+    // checked in the middle of each half. A q that takes d2 itself at the falling edge sees
+    // the next pair, which has already arrived.
+    @(posedge clk);
+    #1;
+    for (i = 0; i < 12; i = i + 1) begin
+        d1 = i;
+        d2 = 15 - i;
+        #1;                          // 2 ns after the rising edge: the last pair's d1
+        if (i >= 1 && q !== i - 1) begin
+            $display("t=%0d ns: oddr gives %h in the high half, expected %h", $time, q, i - 1);
+            errors = errors + 1;
+        end
+        #4;                          // 2 ns after the falling edge: the last pair's d2
+        if (i >= 1 && q !== 16 - i) begin
+            $display("t=%0d ns: oddr gives %h in the low half, expected %h", $time, q, 16 - i);
+            errors = errors + 1;
+        end
+        #3;                          // 1 ns after the next rising edge
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+`generate if` keeps two bodies in one module, and only one of them is elaborated. The Xilinx bodies are a generate loop per module because each primitive handles one wire; their parameters ask for the behaviour the generic bodies already have, so the rest of the design does not change when `TARGET` does.
+
+The model testbench is the one of [[01-ddr-basics]]. Its instances leave `TARGET` out, which also checks that the default is the generic body: with "XILINX" as the default, the simulation would not build.
+
+- **Checking `iddr` after the falling edge** catches the early `q2`.
+- **Halves that differ** catch the swapped `iddr` outputs and the `oddr` that repeats `d1`.
+- **Changing `d1` and `d2` just after the rising edge** catches the `oddr` that takes `d2` at the falling edge.
+
+The Xilinx bodies are checked by Synthesize, not by the testbench: with them, the flip-flops of the generic body disappear from the result.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg clk = 1'b0;
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer seed = 51;
+
+// the smallest width and the width RGMII uses, for each module
+reg  [0:0] d_1 = 1'b0;
+wire [0:0] q1_1, q2_1;
+reg  [4:0] d_5 = 5'd0;
+wire [4:0] q1_5, q2_5;
+iddr #(.WIDTH(1)) iddr_1 (.clk(clk), .d(d_1), .q1(q1_1), .q2(q2_1));
+iddr #(.WIDTH(5)) iddr_5 (.clk(clk), .d(d_5), .q1(q1_5), .q2(q2_5));
+
+reg  [0:0] a_1 = 1'b0, b_1 = 1'b0;
+wire [0:0] q_1;
+reg  [4:0] a_5 = 5'd0, b_5 = 5'd0;
+wire [4:0] q_5;
+oddr #(.WIDTH(1)) oddr_1 (.clk(clk), .d1(a_1), .d2(b_1), .q(q_1));
+oddr #(.WIDTH(5)) oddr_5 (.clk(clk), .d1(a_5), .d2(b_5), .q(q_5));
+
+// what was sent in each cycle, kept for the check one cycle later
+reg [4:0] lo_5 [0:1023];
+reg [4:0] hi_5 [0:1023];
+reg [0:0] lo_1 [0:1023];
+reg [0:0] hi_1 [0:1023];
+integer n;
+
+task check_in;
+    input integer k;          // the cycle whose pair must be on the outputs
+    begin
+        if (q1_5 !== lo_5[k] || q2_5 !== hi_5[k] || q1_1 !== lo_1[k] || q2_1 !== hi_1[k]) begin
+            if (errors < 6) $display("t=%0d ns: iddr q1 %h q2 %h (width 5), %b %b (width 1); expected %h %h, %b %b", $time,
+                                     q1_5, q2_5, q1_1, q2_1, lo_5[k], hi_5[k], lo_1[k], hi_1[k]);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    // iddr: a pair per cycle, back to back, each half driven 2 ns before its edge. Directed
+    // pairs first (halves always different), then random ones. Pair n is checked after the
+    // next rising edge, both 2 ns after it and 2 ns after the falling edge.
+    @(negedge clk);
+    #2;
+    for (n = 0; n < 200; n = n + 1) begin
+        if (n < 32) begin
+            lo_5[n] = n;
+            hi_5[n] = ~n;
+            lo_1[n] = n;
+            hi_1[n] = ~n;
+        end else begin
+            lo_5[n] = $random(seed);
+            hi_5[n] = $random(seed);
+            lo_1[n] = $random(seed);
+            hi_1[n] = $random(seed);
+        end
+        d_5 = lo_5[n];
+        d_1 = lo_1[n];
+        #4;                              // 2 ns after the rising edge
+        if (n >= 1) check_in(n - 1);
+        d_5 = hi_5[n];
+        d_1 = hi_1[n];
+        #4;                              // 2 ns after the falling edge
+        if (n >= 1) check_in(n - 1);
+        if (n == 40) $dumpoff;
+    end
+    $dumpon;
+
+    // oddr: a pair per cycle, driven 1 ns after each rising edge; it goes out in the next
+    // cycle, d1 in the high half and d2 in the low half, checked in the middle of each
+    @(posedge clk);
+    #1;
+    for (n = 0; n < 200; n = n + 1) begin
+        if (n < 32) begin
+            lo_5[n] = n;
+            hi_5[n] = ~n;
+            lo_1[n] = n;
+            hi_1[n] = ~n;
+        end else begin
+            lo_5[n] = $random(seed);
+            hi_5[n] = $random(seed);
+            lo_1[n] = $random(seed);
+            hi_1[n] = $random(seed);
+        end
+        a_5 = lo_5[n];
+        b_5 = hi_5[n];
+        a_1 = lo_1[n];
+        b_1 = hi_1[n];
+        #1;
+        if (n >= 1 && (q_5 !== lo_5[n - 1] || q_1 !== lo_1[n - 1])) begin
+            if (errors < 6) $display("t=%0d ns: oddr high half %h, %b; expected %h, %b", $time, q_5, q_1,
+                                     lo_5[n - 1], lo_1[n - 1]);
+            errors = errors + 1;
+        end
+        #4;
+        if (n >= 1 && (q_5 !== hi_5[n - 1] || q_1 !== hi_1[n - 1])) begin
+            if (errors < 6) $display("t=%0d ns: oddr low half %h, %b; expected %h, %b", $time, q_5, q_1,
+                                     hi_5[n - 1], hi_1[n - 1]);
+            errors = errors + 1;
+        end
+        #3;
+        if (n == 40) $dumpoff;
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches", errors);
+    $finish;
+end
+
+endmodule
+
+@@ mutant iddr's q2 comes straight from d_reg_2, half a cycle early
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// input DDR: what was on d at a rising edge (q1) and at the falling edge after it (q2), both a
+// cycle later. TARGET "XILINX" uses the I/O flip-flops of UltraScale+ parts; anything else, a
+// model in plain Verilog.
+module iddr #(
+    parameter TARGET = "GENERIC",
+    parameter WIDTH = 1
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] d,
+    output wire [WIDTH-1:0] q1,
+    output wire [WIDTH-1:0] q2
+);
+
+genvar n;
+
+generate
+
+if (TARGET == "XILINX") begin
+
+    for (n = 0; n < WIDTH; n = n + 1) begin : iddr
+        IDDRE1 #(
+            .DDR_CLK_EDGE("SAME_EDGE_PIPELINED"),
+            .IS_CB_INVERTED(1'b1),
+            .IS_C_INVERTED(1'b0)
+        )
+        iddr_inst (
+            .Q1(q1[n]),
+            .Q2(q2[n]),
+            .C(clk),
+            .CB(clk),
+            .D(d[n]),
+            .R(1'b0)
+        );
+    end
+
+end else begin
+
+    reg [WIDTH-1:0] d_reg_1 = {WIDTH{1'b0}};
+    reg [WIDTH-1:0] d_reg_2 = {WIDTH{1'b0}};
+    reg [WIDTH-1:0] q_reg_1 = {WIDTH{1'b0}};
+    reg [WIDTH-1:0] q_reg_2 = {WIDTH{1'b0}};
+
+    always @(posedge clk) begin
+        d_reg_1 <= d;
+    end
+
+    always @(negedge clk) begin
+        d_reg_2 <= d;
+    end
+
+    always @(posedge clk) begin
+        q_reg_1 <= d_reg_1;
+        q_reg_2 <= d_reg_2;
+    end
+
+    assign q1 = q_reg_1;
+    assign q2 = d_reg_2;
+
+end
+
+endgenerate
+
+endmodule
+
+// output DDR: q carries d1 while clk is high and d2 while it is low, both taken at the rising
+// edge
+module oddr #(
+    parameter TARGET = "GENERIC",
+    parameter WIDTH = 1
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] d1,
+    input  wire [WIDTH-1:0] d2,
+    output wire [WIDTH-1:0] q
+);
+
+genvar n;
+
+generate
+
+if (TARGET == "XILINX") begin
+
+    for (n = 0; n < WIDTH; n = n + 1) begin : oddr
+        ODDRE1 #(
+            .IS_C_INVERTED(1'b0),
+            .IS_D1_INVERTED(1'b0),
+            .IS_D2_INVERTED(1'b0),
+            .SIM_DEVICE("ULTRASCALE_PLUS"),
+            .SRVAL(1'b0)
+        )
+        oddr_inst (
+            .Q(q[n]),
+            .C(clk),
+            .D1(d1[n]),
+            .D2(d2[n]),
+            .SR(1'b0)
+        );
+    end
+
+end else begin
+
+    reg [WIDTH-1:0] d_reg_2 = {WIDTH{1'b0}};
+    reg [WIDTH-1:0] q_reg = {WIDTH{1'b0}};
+
+    always @(posedge clk) begin
+        d_reg_2 <= d2;
+    end
+
+    always @(posedge clk) begin
+        q_reg <= d1;
+    end
+
+    always @(negedge clk) begin
+        q_reg <= d_reg_2;
+    end
+
+    assign q = q_reg;
+
+end
+
+endgenerate
+
+endmodule
+
+`resetall
+
+@@ mutant iddr's two halves are swapped
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// input DDR: what was on d at a rising edge (q1) and at the falling edge after it (q2), both a
+// cycle later. TARGET "XILINX" uses the I/O flip-flops of UltraScale+ parts; anything else, a
+// model in plain Verilog.
+module iddr #(
+    parameter TARGET = "GENERIC",
+    parameter WIDTH = 1
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] d,
+    output wire [WIDTH-1:0] q1,
+    output wire [WIDTH-1:0] q2
+);
+
+genvar n;
+
+generate
+
+if (TARGET == "XILINX") begin
+
+    for (n = 0; n < WIDTH; n = n + 1) begin : iddr
+        IDDRE1 #(
+            .DDR_CLK_EDGE("SAME_EDGE_PIPELINED"),
+            .IS_CB_INVERTED(1'b1),
+            .IS_C_INVERTED(1'b0)
+        )
+        iddr_inst (
+            .Q1(q1[n]),
+            .Q2(q2[n]),
+            .C(clk),
+            .CB(clk),
+            .D(d[n]),
+            .R(1'b0)
+        );
+    end
+
+end else begin
+
+    reg [WIDTH-1:0] d_reg_1 = {WIDTH{1'b0}};
+    reg [WIDTH-1:0] d_reg_2 = {WIDTH{1'b0}};
+    reg [WIDTH-1:0] q_reg_1 = {WIDTH{1'b0}};
+    reg [WIDTH-1:0] q_reg_2 = {WIDTH{1'b0}};
+
+    always @(posedge clk) begin
+        d_reg_1 <= d;
+    end
+
+    always @(negedge clk) begin
+        d_reg_2 <= d;
+    end
+
+    always @(posedge clk) begin
+        q_reg_1 <= d_reg_2;
+        q_reg_2 <= d_reg_1;
+    end
+
+    assign q1 = q_reg_1;
+    assign q2 = q_reg_2;
+
+end
+
+endgenerate
+
+endmodule
+
+// output DDR: q carries d1 while clk is high and d2 while it is low, both taken at the rising
+// edge
+module oddr #(
+    parameter TARGET = "GENERIC",
+    parameter WIDTH = 1
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] d1,
+    input  wire [WIDTH-1:0] d2,
+    output wire [WIDTH-1:0] q
+);
+
+genvar n;
+
+generate
+
+if (TARGET == "XILINX") begin
+
+    for (n = 0; n < WIDTH; n = n + 1) begin : oddr
+        ODDRE1 #(
+            .IS_C_INVERTED(1'b0),
+            .IS_D1_INVERTED(1'b0),
+            .IS_D2_INVERTED(1'b0),
+            .SIM_DEVICE("ULTRASCALE_PLUS"),
+            .SRVAL(1'b0)
+        )
+        oddr_inst (
+            .Q(q[n]),
+            .C(clk),
+            .D1(d1[n]),
+            .D2(d2[n]),
+            .SR(1'b0)
+        );
+    end
+
+end else begin
+
+    reg [WIDTH-1:0] d_reg_2 = {WIDTH{1'b0}};
+    reg [WIDTH-1:0] q_reg = {WIDTH{1'b0}};
+
+    always @(posedge clk) begin
+        d_reg_2 <= d2;
+    end
+
+    always @(posedge clk) begin
+        q_reg <= d1;
+    end
+
+    always @(negedge clk) begin
+        q_reg <= d_reg_2;
+    end
+
+    assign q = q_reg;
+
+end
+
+endgenerate
+
+endmodule
+
+`resetall
+
+@@ mutant oddr puts d2 itself on q at the falling edge
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// input DDR: what was on d at a rising edge (q1) and at the falling edge after it (q2), both a
+// cycle later. TARGET "XILINX" uses the I/O flip-flops of UltraScale+ parts; anything else, a
+// model in plain Verilog.
+module iddr #(
+    parameter TARGET = "GENERIC",
+    parameter WIDTH = 1
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] d,
+    output wire [WIDTH-1:0] q1,
+    output wire [WIDTH-1:0] q2
+);
+
+genvar n;
+
+generate
+
+if (TARGET == "XILINX") begin
+
+    for (n = 0; n < WIDTH; n = n + 1) begin : iddr
+        IDDRE1 #(
+            .DDR_CLK_EDGE("SAME_EDGE_PIPELINED"),
+            .IS_CB_INVERTED(1'b1),
+            .IS_C_INVERTED(1'b0)
+        )
+        iddr_inst (
+            .Q1(q1[n]),
+            .Q2(q2[n]),
+            .C(clk),
+            .CB(clk),
+            .D(d[n]),
+            .R(1'b0)
+        );
+    end
+
+end else begin
+
+    reg [WIDTH-1:0] d_reg_1 = {WIDTH{1'b0}};
+    reg [WIDTH-1:0] d_reg_2 = {WIDTH{1'b0}};
+    reg [WIDTH-1:0] q_reg_1 = {WIDTH{1'b0}};
+    reg [WIDTH-1:0] q_reg_2 = {WIDTH{1'b0}};
+
+    always @(posedge clk) begin
+        d_reg_1 <= d;
+    end
+
+    always @(negedge clk) begin
+        d_reg_2 <= d;
+    end
+
+    always @(posedge clk) begin
+        q_reg_1 <= d_reg_1;
+        q_reg_2 <= d_reg_2;
+    end
+
+    assign q1 = q_reg_1;
+    assign q2 = q_reg_2;
+
+end
+
+endgenerate
+
+endmodule
+
+// output DDR: q carries d1 while clk is high and d2 while it is low, both taken at the rising
+// edge
+module oddr #(
+    parameter TARGET = "GENERIC",
+    parameter WIDTH = 1
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] d1,
+    input  wire [WIDTH-1:0] d2,
+    output wire [WIDTH-1:0] q
+);
+
+genvar n;
+
+generate
+
+if (TARGET == "XILINX") begin
+
+    for (n = 0; n < WIDTH; n = n + 1) begin : oddr
+        ODDRE1 #(
+            .IS_C_INVERTED(1'b0),
+            .IS_D1_INVERTED(1'b0),
+            .IS_D2_INVERTED(1'b0),
+            .SIM_DEVICE("ULTRASCALE_PLUS"),
+            .SRVAL(1'b0)
+        )
+        oddr_inst (
+            .Q(q[n]),
+            .C(clk),
+            .D1(d1[n]),
+            .D2(d2[n]),
+            .SR(1'b0)
+        );
+    end
+
+end else begin
+
+    reg [WIDTH-1:0] d_reg_2 = {WIDTH{1'b0}};
+    reg [WIDTH-1:0] q_reg = {WIDTH{1'b0}};
+
+    always @(posedge clk) begin
+        d_reg_2 <= d2;
+    end
+
+    always @(posedge clk) begin
+        q_reg <= d1;
+    end
+
+    always @(negedge clk) begin
+        q_reg <= d2;
+    end
+
+    assign q = q_reg;
+
+end
+
+endgenerate
+
+endmodule
+
+`resetall
+
+@@ mutant oddr sends d1 in both halves
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// input DDR: what was on d at a rising edge (q1) and at the falling edge after it (q2), both a
+// cycle later. TARGET "XILINX" uses the I/O flip-flops of UltraScale+ parts; anything else, a
+// model in plain Verilog.
+module iddr #(
+    parameter TARGET = "GENERIC",
+    parameter WIDTH = 1
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] d,
+    output wire [WIDTH-1:0] q1,
+    output wire [WIDTH-1:0] q2
+);
+
+genvar n;
+
+generate
+
+if (TARGET == "XILINX") begin
+
+    for (n = 0; n < WIDTH; n = n + 1) begin : iddr
+        IDDRE1 #(
+            .DDR_CLK_EDGE("SAME_EDGE_PIPELINED"),
+            .IS_CB_INVERTED(1'b1),
+            .IS_C_INVERTED(1'b0)
+        )
+        iddr_inst (
+            .Q1(q1[n]),
+            .Q2(q2[n]),
+            .C(clk),
+            .CB(clk),
+            .D(d[n]),
+            .R(1'b0)
+        );
+    end
+
+end else begin
+
+    reg [WIDTH-1:0] d_reg_1 = {WIDTH{1'b0}};
+    reg [WIDTH-1:0] d_reg_2 = {WIDTH{1'b0}};
+    reg [WIDTH-1:0] q_reg_1 = {WIDTH{1'b0}};
+    reg [WIDTH-1:0] q_reg_2 = {WIDTH{1'b0}};
+
+    always @(posedge clk) begin
+        d_reg_1 <= d;
+    end
+
+    always @(negedge clk) begin
+        d_reg_2 <= d;
+    end
+
+    always @(posedge clk) begin
+        q_reg_1 <= d_reg_1;
+        q_reg_2 <= d_reg_2;
+    end
+
+    assign q1 = q_reg_1;
+    assign q2 = q_reg_2;
+
+end
+
+endgenerate
+
+endmodule
+
+// output DDR: q carries d1 while clk is high and d2 while it is low, both taken at the rising
+// edge
+module oddr #(
+    parameter TARGET = "GENERIC",
+    parameter WIDTH = 1
+) (
+    input  wire             clk,
+    input  wire [WIDTH-1:0] d1,
+    input  wire [WIDTH-1:0] d2,
+    output wire [WIDTH-1:0] q
+);
+
+genvar n;
+
+generate
+
+if (TARGET == "XILINX") begin
+
+    for (n = 0; n < WIDTH; n = n + 1) begin : oddr
+        ODDRE1 #(
+            .IS_C_INVERTED(1'b0),
+            .IS_D1_INVERTED(1'b0),
+            .IS_D2_INVERTED(1'b0),
+            .SIM_DEVICE("ULTRASCALE_PLUS"),
+            .SRVAL(1'b0)
+        )
+        oddr_inst (
+            .Q(q[n]),
+            .C(clk),
+            .D1(d1[n]),
+            .D2(d2[n]),
+            .SR(1'b0)
+        );
+    end
+
+end else begin
+
+    reg [WIDTH-1:0] d_reg_2 = {WIDTH{1'b0}};
+    reg [WIDTH-1:0] q_reg = {WIDTH{1'b0}};
+
+    always @(posedge clk) begin
+        d_reg_2 <= d1;
+    end
+
+    always @(posedge clk) begin
+        q_reg <= d1;
+    end
+
+    always @(negedge clk) begin
+        q_reg <= d_reg_2;
+    end
+
+    assign q = q_reg;
+
+end
+
+endgenerate
+
+endmodule
+
+`resetall
+
+@@ hint
+Wrap each module's body in `generate if (TARGET == "XILINX") begin ... end else begin ... end endgenerate`. The body of [[01-ddr-basics]], with its `assign`s back, goes in the `else`.
+
+@@ hint
+In the Xilinx branch, `genvar n;` and `for (n = 0; n < WIDTH; n = n + 1) begin : iddr` with one `IDDRE1` inside, its pins on bit `n` of the module's ports. The same for `oddr` with `ODDRE1`.
+
+For the testbench: copy your testbench from [[01-ddr-basics]] and keep every instance at the default `TARGET`.
+
+@@ hint
+```verilog
+for (n = 0; n < WIDTH; n = n + 1) begin : oddr
+    ODDRE1 #(
+        .IS_C_INVERTED(1'b0),
+        .IS_D1_INVERTED(1'b0),
+        .IS_D2_INVERTED(1'b0),
+        .SIM_DEVICE("ULTRASCALE_PLUS"),
+        .SRVAL(1'b0)
+    )
+    oddr_inst (
+        .Q(q[n]), .C(clk), .D1(d1[n]), .D2(d2[n]), .SR(1'b0)
+    );
+end
+```

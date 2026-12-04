@@ -1,0 +1,728 @@
+@@ meta
+title: Timing: reading Vivado's report, and a pipeline stage
+top: hdr_checksum
+clock: clk=3
+time_limit: 1ms
+source: rtl/ip_eth_tx_64.v (the 64-bit transmitter) sums the nine header words into a 20-bit hdr_sum_reg when it takes the header, and folds twice when the word that holds the checksum goes out, a clock later at the earliest; rtl/ip_eth_tx.v ([[05-ip-eth-tx]]) avoids the long sum altogether by adding one word per byte.
+
+@@ lesson
+## A path too long for its clock
+
+Every design so far ran at 125 MHz, and Synthesize reported paths of 1 to 3 ns against a period of 8 ns. A faster design changes that: 10 Gbit/s Ethernet moves 64 bits at 156.25 MHz, and a core that does more per clock, or wants to answer sooner, may want a faster clock. Sooner or later a design meets a clock it cannot keep up with.
+
+Here is one. `hdr_checksum` takes a whole IPv4 header at once, 160 bits, into a register, and produces its checksum: the ten 16-bit words added, the carries folded back twice, the result complemented. The starter does all of it in the clock after the header comes in:
+
+```verilog
+wire [19:0] total = hdr_reg[159:144] + hdr_reg[143:128] + ... + hdr_reg[15:0];
+wire [16:0] fold_1 = total[15:0] + total[19:16];
+wire [15:0] fold_2 = fold_1[15:0] + fold_1[16];
+
+always @(posedge clk) begin
+    hdr_reg <= s_hdr;
+    checksum_reg <= ~fold_2;
+end
+```
+
+This problem's clock is 3 ns (333 MHz). Press Synthesize on the starter and the report says, for the part of the KR260 (Vivado 2025.1.1; other releases differ slightly): 125 LUTs, 178 flip-flops, and the longest path on `clk` is **4.16 ns of the 3 ns period, too slow by 1.16 ns**. At the course's 8 ns it would pass easily.
+
+## Reading the report
+
+Synthesize runs Vivado, which builds the design from the part's cells and times every path from one flip-flop to the next. The **longest path** limits the clock: here it starts at `hdr_reg` and ends at `checksum_reg`. Its **slack** is the period minus the path's delay: positive, the path makes it with time to spare; negative, it does not, and the site shows "too slow by" that much.
+
+Where do 4.16 ns go? Adding ten words is the obvious suspect, but the folds are worse than they look. Each is a 16-bit addition whose carry can run the whole width, and the second cannot start until the first has finished, because its input is the first one's carry. So the path is the sum, then two carry chains one after the other, and where to cut it is a question the report answers better than a guess.
+
+> **Key insight:** the clock period is a budget for the slowest path between two registers, not for the whole computation. A computation too long for one period can still run at that clock if registers cut it into pieces that each fit.
+
+## The cure: a pipeline register
+
+Put a register where the path is cut: after the sum, before the folds. The first stage adds the ten words into a 20-bit `total_reg`; the second folds twice and complements:
+
+```verilog
+total_reg <= total;                    // stage 1: the ten words
+checksum_reg <= ~fold_2;               // stage 2: fold_1 from total_reg, then fold_2
+```
+
+Synthesize now reports **2.42 ns of the 3 ns period**: 0.58 ns to spare. The design grew by 21 flip-flops, the 20 bits of `total_reg` and one valid bit, and by no LUT at all: the same logic, cut in two.
+
+## The valid travels with the data
+
+A result now leaves three clocks after its header (one for the input register, one per stage), so the valid that says "this is a result" passes through three registers too:
+
+```verilog
+valid_0_reg <= s_valid;
+valid_1_reg <= valid_0_reg;
+valid_2_reg <= valid_1_reg;           // m_valid
+```
+
+A new header can come in on every clock: while one header's total is being folded, the next is being summed. The **throughput** stays one header per clock; only the **latency** grew, by one clock.
+
+## Where it stops working
+
+A register in the wrong place does little. Cut after the first level instead, five sums of two words each in the first stage:
+
+```verilog
+pair_reg[i] <= hdr_reg[159 - 32 * i -: 16] + hdr_reg[143 - 32 * i -: 16];
+```
+
+(`hdr_reg[159 - 32 * i -: 16]` is Verilog-2001's **indexed part-select**: 16 bits counting down from bit `159 - 32 * i`.) Synthesize reports 3.85 ns: still too slow, because the second stage still holds a five-way sum and both folds. Three sums of up to four words in the first stage do little better, 3.40 ns. Only the cut between the sum and the folds brings both halves under 3 ns: the cut must fall where the delay is, and the report says where that is. `rtl/ip_eth_tx_64.v` cuts where this problem does: it sums the header words into a 20-bit register when it takes the header, and folds twice when the word that holds the checksum goes out, a clock later at the earliest.
+
+And a pipeline whose valid is not delayed with its data says a result is there one clock before it is: every result is read one clock early, which is the old checksum.
+
+## Why bother, if 125 MHz is enough?
+
+For the core at 125 MHz it is not needed: `udp_complete` met its 8 ns with more than 5 ns to spare (synthesis of [[07-udp-complete]]). It matters where a design runs faster than the course's clock, and for stage 11: every pipeline stage costs a clock of latency, 8 ns at 125 MHz, so speed and latency pull against each other, and the report shows where you stand.
+
+## Testing it
+
+The testbench checks the result and when it arrives: three clocks exactly. With headers on consecutive clocks, a pipeline one clock off reads another header's checksum. The known answer is the running packet's header (`45 00 00 1F ... C0 A8 01 80`, checksum field zero), whose checksum is `B699`, as in [[05-ip-eth-tx]]. One more case matters, because random headers almost never hit it: three words that add up to `1FFFF`, where the first fold leaves a carry for the second.
+
+```verilog
+localparam [159:0] TWO_CARRIES = {16'hFFFF, 16'hFFFF, 16'h0001, 112'd0};
+// 1FFFF folds to FFFF + 1 = 10000, which folds again to 0001: the checksum is FFFE
+```
+
+**The plan for your testbench.** Send the running packet's header for one clock: `m_valid` must be low one and two clocks later, high with `B699` three clocks later, and low again after that. Send `TWO_CARRIES`: `FFFE` three clocks later. Send three headers on three consecutive clocks (the running one, `TWO_CARRIES`, all zeros) and expect `B699`, `FFFE` and `FFFF` on three consecutive clocks. Last, send a header and assert the reset two clocks later: `m_valid` must stay low on the two clocks that follow.
+
+## Summary
+
+- Synthesize times every path from one register to the next; a negative slack means the path is too long for the clock.
+- A pipeline register cuts a long path into stages that each fit; the throughput stays one result per clock and the latency grows by a clock per stage.
+- The valid passes through as many registers as the data.
+- Where the cut goes matters, and the report tells you: here after the sum, before the two folds.
+
+:::quiz
+The two-stage `hdr_checksum` runs at 333 MHz. How long does one header take, from `s_valid` to `m_valid`, and how many headers can it take in 1 us?
+:::answer
+Three clocks, 9 ns: the input register and the two stages. It takes a new header on every clock, so 333 headers in 1 us; the three registers work on three headers at once.
+:::
+
+@@ task
+Make `hdr_checksum` fast enough for its clock, 3 ns (333 MHz). The starter is right but too slow: it takes the header into a register and does all the rest in the next clock. Split that rest into two pipeline stages. Press Synthesize before and after: the report shows the longest path and whether it fits. Submit checks the values and the timing in clocks; only Synthesize can say whether the path fits in 3 ns, so it is the judge of where the cut goes.
+
+## The design
+
+Module `hdr_checksum`:
+
+| Port | Direction | Meaning |
+|---|---|---|
+| `clk`, `rst` | in | clock, synchronous reset |
+| `s_hdr[159:0]` | in | an IPv4 header, byte 0 in bits 159:152, its checksum field (bytes 10 and 11) zero |
+| `s_valid` | in | `s_hdr` holds a header in this clock |
+| `m_checksum[15:0]` | out | the header's checksum |
+| `m_valid` | out | `m_checksum` holds a result in this clock |
+
+1. On every clock the header is taken into `hdr_reg` and `s_valid` into `valid_0_reg` (as in the starter).
+2. Stage 1: `total_reg`, 20 bits, the total of the ten words of `hdr_reg` (word 0 is bits 159:144); `valid_1_reg` follows `valid_0_reg`.
+3. Stage 2: `checksum_reg` is the complement of `total_reg` folded twice (`fold_1 = total_reg[15:0] + total_reg[19:16]`, `fold_2 = fold_1[15:0] + fold_1[16]`); `valid_2_reg` follows `valid_1_reg`. `m_checksum` and `m_valid` are these two registers.
+4. A header with `s_valid` high gives `m_valid` high with its checksum exactly three clocks later; a header may come on every clock.
+5. Reset clears the three valid registers, and nothing else.
+
+Why this problem: the core runs at 125 MHz with room to spare, but a faster or shorter design meets its clock sooner or later, and reading the timing report is how you find out where.
+
+## The testbench
+
+Module `tb`. The planted bugs are:
+
+- a pipeline whose `m_valid` is one clock early
+- a pipeline that folds the total only once
+- a pipeline that leaves the last word out of the total and adds the one before it twice
+- a pipeline whose reset leaves the valid registers as they were
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+/*
+ * The checksum of a whole IPv4 header given at once. The header is taken into a register, and
+ * the next clock does all the rest: right, but too slow for the clock of this problem. Split
+ * that rest into two pipeline stages.
+ */
+module hdr_checksum (
+    input  wire         clk,
+    input  wire         rst,
+
+    // the 20 header bytes, byte 0 in bits 159:152, the checksum field (bytes 10 and 11) zero
+    input  wire [159:0] s_hdr,
+    input  wire         s_valid,
+
+    output wire [15:0]  m_checksum,
+    output wire         m_valid
+);
+
+reg [159:0] hdr_reg = 160'd0;
+reg         valid_0_reg = 1'b0;
+reg [15:0] checksum_reg = 16'd0;
+reg        valid_reg = 1'b0;
+
+// all ten words at once: a 20-bit total, folded twice, complemented
+wire [19:0] total = hdr_reg[159:144] + hdr_reg[143:128] + hdr_reg[127:112] + hdr_reg[111:96] + hdr_reg[95:80] +
+                    hdr_reg[79:64] + hdr_reg[63:48] + hdr_reg[47:32] + hdr_reg[31:16] + hdr_reg[15:0];
+wire [16:0] fold_1 = total[15:0] + total[19:16];
+wire [15:0] fold_2 = fold_1[15:0] + fold_1[16];
+
+assign m_checksum = checksum_reg;
+assign m_valid = valid_reg;
+
+always @(posedge clk) begin
+    hdr_reg <= s_hdr;
+    valid_0_reg <= s_valid;
+    checksum_reg <= ~fold_2;
+    valid_reg <= valid_0_reg;
+
+    if (rst) begin
+        valid_0_reg <= 1'b0;
+        valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+/*
+ * The checksum of a whole IPv4 header given at once. The header is taken into a register; then
+ * two pipeline stages: the 20-bit total of the ten words, then the two folds and the complement.
+ * A result leaves three clocks after its header came in, with m_valid beside it.
+ */
+module hdr_checksum (
+    input  wire         clk,
+    input  wire         rst,
+
+    // the 20 header bytes, byte 0 in bits 159:152, the checksum field (bytes 10 and 11) zero
+    input  wire [159:0] s_hdr,
+    input  wire         s_valid,
+
+    output wire [15:0]  m_checksum,
+    output wire         m_valid
+);
+
+// the header, taken in
+reg [159:0] hdr_reg = 160'd0;
+reg         valid_0_reg = 1'b0;
+
+// stage 1: the total of the ten words
+reg [19:0]  total_reg = 20'd0;
+reg         valid_1_reg = 1'b0;
+
+// stage 2: folded twice, complemented
+reg [15:0]  checksum_reg = 16'd0;
+reg         valid_2_reg = 1'b0;
+
+wire [19:0] total = hdr_reg[159:144] + hdr_reg[143:128] + hdr_reg[127:112] + hdr_reg[111:96] + hdr_reg[95:80] +
+                    hdr_reg[79:64] + hdr_reg[63:48] + hdr_reg[47:32] + hdr_reg[31:16] + hdr_reg[15:0];
+wire [16:0] fold_1 = total_reg[15:0] + total_reg[19:16];
+wire [15:0] fold_2 = fold_1[15:0] + fold_1[16];
+
+assign m_checksum = checksum_reg;
+assign m_valid = valid_2_reg;
+
+always @(posedge clk) begin
+    hdr_reg <= s_hdr;
+    valid_0_reg <= s_valid;
+    total_reg <= total;
+    valid_1_reg <= valid_0_reg;
+    checksum_reg <= ~fold_2;
+    valid_2_reg <= valid_1_reg;
+
+    if (rst) begin
+        valid_0_reg <= 1'b0;
+        valid_1_reg <= 1'b0;
+        valid_2_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg clk = 1'b0;
+reg rst = 1'b1;
+always #4 clk = ~clk;
+
+reg  [159:0] s_hdr = 160'd0;
+reg          s_valid = 1'b0;
+wire [15:0]  m_checksum;
+wire         m_valid;
+
+hdr_checksum dut (.clk(clk), .rst(rst), .s_hdr(s_hdr), .s_valid(s_valid),
+                  .m_checksum(m_checksum), .m_valid(m_valid));
+
+integer errors = 0;
+task check(input bad, input [8*64-1:0] what);
+    begin
+        if (bad) begin
+            $display("t=%0d ns: %0s (checksum %h, valid %b)", $time, what, m_checksum, m_valid);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+// the running packet's header, checksum field zero: its checksum is B699 (as ip_eth_tx computes it)
+localparam [159:0] RUNNING = 160'h4500001F_00004000_40110000_C0A80164_C0A80180;
+// three words that add up to 1FFFF: the first fold leaves a carry for the second
+localparam [159:0] TWO_CARRIES = {16'hFFFF, 16'hFFFF, 16'h0001, 112'd0};
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (3) @(negedge clk);
+    rst = 1'b0;
+    @(negedge clk);
+
+    // Story 1: one header in; the result comes out exactly three clocks later, and only then
+    s_hdr = RUNNING;
+    s_valid = 1'b1;
+    @(negedge clk);
+    s_valid = 1'b0;
+    check(m_valid !== 1'b0, "m_valid one clock after the header");
+    @(negedge clk);
+    check(m_valid !== 1'b0, "m_valid two clocks after the header");
+    @(negedge clk);
+    check(m_valid !== 1'b1 || m_checksum !== 16'hB699, "not B699 three clocks after the running header");
+    @(negedge clk);
+    check(m_valid !== 1'b0, "m_valid still high four clocks after the header");
+
+    // Story 2: a sum that needs both folds
+    s_hdr = TWO_CARRIES;
+    s_valid = 1'b1;
+    @(negedge clk);
+    s_valid = 1'b0;
+    repeat (2) @(negedge clk);
+    check(m_valid !== 1'b1 || m_checksum !== 16'hFFFE, "not FFFE for a sum of 1FFFF");
+
+    // Story 3: three headers on three clocks: three results on three clocks
+    s_valid = 1'b1;
+    s_hdr = RUNNING;
+    @(negedge clk);
+    s_hdr = TWO_CARRIES;
+    @(negedge clk);
+    s_hdr = 160'd0;
+    @(negedge clk);
+    s_valid = 1'b0;
+    check(m_valid !== 1'b1 || m_checksum !== 16'hB699, "the first of three results");
+    @(negedge clk);
+    check(m_valid !== 1'b1 || m_checksum !== 16'hFFFE, "the second of three results");
+    @(negedge clk);
+    check(m_valid !== 1'b1 || m_checksum !== 16'hFFFF, "the third of three results (all zeros: FFFF)");
+
+    // Story 4: a reset while a header is in the pipeline: nothing comes out after it
+    s_hdr = RUNNING;
+    s_valid = 1'b1;
+    @(negedge clk);
+    s_valid = 1'b0;
+    @(negedge clk);
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+    check(m_valid !== 1'b0, "m_valid right after a reset");
+    @(negedge clk);
+    check(m_valid !== 1'b0, "m_valid one clock after a reset");
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The cut goes between the sum and the folds because that is where the report says the delay divides: the starter's path is 4.16 ns, this design's 2.42 ns, while a cut after five pair sums leaves 3.85 ns and one after three four-word sums 3.40 ns (Synthesize on the KR260's part with Vivado 2025.1.1, out of context, after synthesis). The folds are two carry chains in a row, and they need a clock of their own.
+
+The model testbench checks the timing as strictly as the values. Story 1 looks at `m_valid` on four clocks in a row, which catches a valid that is not delayed with the data. Story 2 is the one sum that needs the second fold, `1FFFF`: random headers almost never produce it, so a pipeline that folds once passes a test made of random headers. Story 3 sends headers on three consecutive clocks, which is what a pipeline is for. Story 4 asserts the reset while a header is in the pipeline.
+
+> **For advanced readers:** Synthesize reports the longest path after synthesis, before placement, from Vivado's estimate of the wires. A full implementation (place and route) gives the real number, usually somewhat longer; the board's build in stage 11 runs it.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg clk = 1'b0;
+reg rst = 1'b1;
+always #4 clk = ~clk;
+
+reg  [159:0] s_hdr = 160'd0;
+reg          s_valid = 1'b0;
+wire [15:0]  m_checksum;
+wire         m_valid;
+
+hdr_checksum dut (.clk(clk), .rst(rst), .s_hdr(s_hdr), .s_valid(s_valid),
+                  .m_checksum(m_checksum), .m_valid(m_valid));
+
+integer errors = 0;
+integer i, k, seed = 5;
+reg [15:0] want [0:3];
+reg        sent [0:3];
+
+function [15:0] model(input [159:0] h);
+    reg [16:0] acc;
+    begin
+        acc = 17'd0;
+        for (k = 0; k < 10; k = k + 1) begin
+            acc = acc + h[159 - 16 * k -: 16];
+            acc = acc[15:0] + acc[16];
+        end
+        model = ~acc[15:0];
+    end
+endfunction
+task check(input bad, input [8*64-1:0] what);
+    begin
+        if (bad) begin
+            $display("t=%0d ns: %0s (checksum %h, valid %b)", $time, what, m_checksum, m_valid);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+// the running packet's header, checksum field zero: its checksum is B699 (as ip_eth_tx computes it)
+localparam [159:0] RUNNING = 160'h4500001F_00004000_40110000_C0A80164_C0A80180;
+// three words that add up to 1FFFF: the first fold leaves a carry for the second
+localparam [159:0] TWO_CARRIES = {16'hFFFF, 16'hFFFF, 16'h0001, 112'd0};
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (3) @(negedge clk);
+    rst = 1'b0;
+    @(negedge clk);
+
+    // Story 1: one header in; the result comes out exactly three clocks later, and only then
+    s_hdr = RUNNING;
+    s_valid = 1'b1;
+    @(negedge clk);
+    s_valid = 1'b0;
+    check(m_valid !== 1'b0, "m_valid one clock after the header");
+    @(negedge clk);
+    check(m_valid !== 1'b0, "m_valid two clocks after the header");
+    @(negedge clk);
+    check(m_valid !== 1'b1 || m_checksum !== 16'hB699, "not B699 three clocks after the running header");
+    @(negedge clk);
+    check(m_valid !== 1'b0, "m_valid still high four clocks after the header");
+
+    // Story 2: a sum that needs both folds
+    s_hdr = TWO_CARRIES;
+    s_valid = 1'b1;
+    @(negedge clk);
+    s_valid = 1'b0;
+    repeat (2) @(negedge clk);
+    check(m_valid !== 1'b1 || m_checksum !== 16'hFFFE, "not FFFE for a sum of 1FFFF");
+
+    // Story 3: three headers on three clocks: three results on three clocks
+    s_valid = 1'b1;
+    s_hdr = RUNNING;
+    @(negedge clk);
+    s_hdr = TWO_CARRIES;
+    @(negedge clk);
+    s_hdr = 160'd0;
+    @(negedge clk);
+    s_valid = 1'b0;
+    check(m_valid !== 1'b1 || m_checksum !== 16'hB699, "the first of three results");
+    @(negedge clk);
+    check(m_valid !== 1'b1 || m_checksum !== 16'hFFFE, "the second of three results");
+    @(negedge clk);
+    check(m_valid !== 1'b1 || m_checksum !== 16'hFFFF, "the third of three results (all zeros: FFFF)");
+
+    // Story 4: a reset while a header is in the pipeline: nothing comes out after it
+    s_hdr = RUNNING;
+    s_valid = 1'b1;
+    @(negedge clk);
+    s_valid = 1'b0;
+    @(negedge clk);
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+    check(m_valid !== 1'b0, "m_valid right after a reset");
+    @(negedge clk);
+    check(m_valid !== 1'b0, "m_valid one clock after a reset");
+
+    sent[0] = 1'b0; sent[1] = 1'b0; sent[2] = 1'b0; sent[3] = 1'b0;
+    // random headers on random clocks against a model that adds the header two bytes at a time
+    // with the carry wrapped around after every word; a header set before one clock edge comes out
+    // after the third, which is two steps of this loop later
+    $dumpoff;
+    for (i = 0; i < 2000; i = i + 1) begin
+        s_hdr = {$random(seed), $random(seed), $random(seed), $random(seed), $random(seed)};
+        s_hdr[79:64] = 16'd0;                   // the checksum field
+        s_valid = ($random(seed) & 3) != 0;
+        if (s_valid) want[(i + 2) % 4] = model(s_hdr);
+        sent[(i + 2) % 4] = s_valid;
+        @(negedge clk);
+        check(m_valid !== sent[i % 4], "m_valid is not its header's, three clocks later");
+        check(sent[i % 4] && m_checksum !== want[i % 4], "a checksum differs from the model's");
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ mutant m_valid is one clock early: it is not delayed with the second stage
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+/*
+ * The checksum of a whole IPv4 header given at once. The header is taken into a register; then
+ * two pipeline stages: the 20-bit total of the ten words, then the two folds and the complement.
+ * A result leaves three clocks after its header came in, with m_valid beside it.
+ */
+module hdr_checksum (
+    input  wire         clk,
+    input  wire         rst,
+
+    // the 20 header bytes, byte 0 in bits 159:152, the checksum field (bytes 10 and 11) zero
+    input  wire [159:0] s_hdr,
+    input  wire         s_valid,
+
+    output wire [15:0]  m_checksum,
+    output wire         m_valid
+);
+
+// the header, taken in
+reg [159:0] hdr_reg = 160'd0;
+reg         valid_0_reg = 1'b0;
+
+// stage 1: the total of the ten words
+reg [19:0]  total_reg = 20'd0;
+reg         valid_1_reg = 1'b0;
+
+// stage 2: folded twice, complemented
+reg [15:0]  checksum_reg = 16'd0;
+reg         valid_2_reg = 1'b0;
+
+wire [19:0] total = hdr_reg[159:144] + hdr_reg[143:128] + hdr_reg[127:112] + hdr_reg[111:96] + hdr_reg[95:80] +
+                    hdr_reg[79:64] + hdr_reg[63:48] + hdr_reg[47:32] + hdr_reg[31:16] + hdr_reg[15:0];
+wire [16:0] fold_1 = total_reg[15:0] + total_reg[19:16];
+wire [15:0] fold_2 = fold_1[15:0] + fold_1[16];
+
+assign m_checksum = checksum_reg;
+assign m_valid = valid_1_reg;
+
+always @(posedge clk) begin
+    hdr_reg <= s_hdr;
+    valid_0_reg <= s_valid;
+    total_reg <= total;
+    valid_1_reg <= valid_0_reg;
+    checksum_reg <= ~fold_2;
+    valid_2_reg <= valid_1_reg;
+
+    if (rst) begin
+        valid_0_reg <= 1'b0;
+        valid_1_reg <= 1'b0;
+        valid_2_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The total is folded once, so a sum that carries twice gives a wrong checksum
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+/*
+ * The checksum of a whole IPv4 header given at once. The header is taken into a register; then
+ * two pipeline stages: the 20-bit total of the ten words, then the two folds and the complement.
+ * A result leaves three clocks after its header came in, with m_valid beside it.
+ */
+module hdr_checksum (
+    input  wire         clk,
+    input  wire         rst,
+
+    // the 20 header bytes, byte 0 in bits 159:152, the checksum field (bytes 10 and 11) zero
+    input  wire [159:0] s_hdr,
+    input  wire         s_valid,
+
+    output wire [15:0]  m_checksum,
+    output wire         m_valid
+);
+
+// the header, taken in
+reg [159:0] hdr_reg = 160'd0;
+reg         valid_0_reg = 1'b0;
+
+// stage 1: the total of the ten words
+reg [19:0]  total_reg = 20'd0;
+reg         valid_1_reg = 1'b0;
+
+// stage 2: folded twice, complemented
+reg [15:0]  checksum_reg = 16'd0;
+reg         valid_2_reg = 1'b0;
+
+wire [19:0] total = hdr_reg[159:144] + hdr_reg[143:128] + hdr_reg[127:112] + hdr_reg[111:96] + hdr_reg[95:80] +
+                    hdr_reg[79:64] + hdr_reg[63:48] + hdr_reg[47:32] + hdr_reg[31:16] + hdr_reg[15:0];
+wire [16:0] fold_1 = total_reg[15:0] + total_reg[19:16];
+wire [15:0] fold_2 = fold_1[15:0] + fold_1[16];
+
+assign m_checksum = checksum_reg;
+assign m_valid = valid_2_reg;
+
+always @(posedge clk) begin
+    hdr_reg <= s_hdr;
+    valid_0_reg <= s_valid;
+    total_reg <= total;
+    valid_1_reg <= valid_0_reg;
+    checksum_reg <= ~fold_1[15:0];
+    valid_2_reg <= valid_1_reg;
+
+    if (rst) begin
+        valid_0_reg <= 1'b0;
+        valid_1_reg <= 1'b0;
+        valid_2_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The last word of the header is left out of the total, and the one before it is added twice
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+/*
+ * The checksum of a whole IPv4 header given at once. The header is taken into a register; then
+ * two pipeline stages: the 20-bit total of the ten words, then the two folds and the complement.
+ * A result leaves three clocks after its header came in, with m_valid beside it.
+ */
+module hdr_checksum (
+    input  wire         clk,
+    input  wire         rst,
+
+    // the 20 header bytes, byte 0 in bits 159:152, the checksum field (bytes 10 and 11) zero
+    input  wire [159:0] s_hdr,
+    input  wire         s_valid,
+
+    output wire [15:0]  m_checksum,
+    output wire         m_valid
+);
+
+// the header, taken in
+reg [159:0] hdr_reg = 160'd0;
+reg         valid_0_reg = 1'b0;
+
+// stage 1: the total of the ten words
+reg [19:0]  total_reg = 20'd0;
+reg         valid_1_reg = 1'b0;
+
+// stage 2: folded twice, complemented
+reg [15:0]  checksum_reg = 16'd0;
+reg         valid_2_reg = 1'b0;
+
+wire [19:0] total = hdr_reg[159:144] + hdr_reg[143:128] + hdr_reg[127:112] + hdr_reg[111:96] + hdr_reg[95:80] +
+                    hdr_reg[79:64] + hdr_reg[63:48] + hdr_reg[47:32] + hdr_reg[31:16] + hdr_reg[31:16];
+wire [16:0] fold_1 = total_reg[15:0] + total_reg[19:16];
+wire [15:0] fold_2 = fold_1[15:0] + fold_1[16];
+
+assign m_checksum = checksum_reg;
+assign m_valid = valid_2_reg;
+
+always @(posedge clk) begin
+    hdr_reg <= s_hdr;
+    valid_0_reg <= s_valid;
+    total_reg <= total;
+    valid_1_reg <= valid_0_reg;
+    checksum_reg <= ~fold_2;
+    valid_2_reg <= valid_1_reg;
+
+    if (rst) begin
+        valid_0_reg <= 1'b0;
+        valid_1_reg <= 1'b0;
+        valid_2_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Reset leaves the valid registers as they were
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+/*
+ * The checksum of a whole IPv4 header given at once. The header is taken into a register; then
+ * two pipeline stages: the 20-bit total of the ten words, then the two folds and the complement.
+ * A result leaves three clocks after its header came in, with m_valid beside it.
+ */
+module hdr_checksum (
+    input  wire         clk,
+    input  wire         rst,
+
+    // the 20 header bytes, byte 0 in bits 159:152, the checksum field (bytes 10 and 11) zero
+    input  wire [159:0] s_hdr,
+    input  wire         s_valid,
+
+    output wire [15:0]  m_checksum,
+    output wire         m_valid
+);
+
+// the header, taken in
+reg [159:0] hdr_reg = 160'd0;
+reg         valid_0_reg = 1'b0;
+
+// stage 1: the total of the ten words
+reg [19:0]  total_reg = 20'd0;
+reg         valid_1_reg = 1'b0;
+
+// stage 2: folded twice, complemented
+reg [15:0]  checksum_reg = 16'd0;
+reg         valid_2_reg = 1'b0;
+
+wire [19:0] total = hdr_reg[159:144] + hdr_reg[143:128] + hdr_reg[127:112] + hdr_reg[111:96] + hdr_reg[95:80] +
+                    hdr_reg[79:64] + hdr_reg[63:48] + hdr_reg[47:32] + hdr_reg[31:16] + hdr_reg[15:0];
+wire [16:0] fold_1 = total_reg[15:0] + total_reg[19:16];
+wire [15:0] fold_2 = fold_1[15:0] + fold_1[16];
+
+assign m_checksum = checksum_reg;
+assign m_valid = valid_2_reg;
+
+always @(posedge clk) begin
+    hdr_reg <= s_hdr;
+    valid_0_reg <= s_valid;
+    total_reg <= total;
+    valid_1_reg <= valid_0_reg;
+    checksum_reg <= ~fold_2;
+    valid_2_reg <= valid_1_reg;
+
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+Keep the input register as it is. Add a 20-bit register for the total, and make the two folds start from it.
+
+@@ hint
+Each stage gets its own valid register, so that `m_valid` comes three clocks after `s_valid`. For the testbench, a header whose words add up to `1FFFF` needs both folds: random headers almost never do, so make one on purpose.
+
+@@ hint
+```verilog
+total_reg <= total;           // total from hdr_reg, as in the starter
+valid_1_reg <= valid_0_reg;
+checksum_reg <= ~fold_2;      // fold_1 = total_reg[15:0] + total_reg[19:16]
+valid_2_reg <= valid_1_reg;
+```

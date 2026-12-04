@@ -1,0 +1,507 @@
+@@ meta
+title: Loops inside always blocks
+top: popcount
+clock: none
+source: rtl/lfsr.v uses loops like this one to work out which bits feed each XOR gate of the CRC.
+
+@@ lesson
+## The problem: count the ones
+
+How many of these 8 bits are 1? Questions like this come up constantly in hardware. With what you know so far, you would write one long expression:
+
+```verilog
+assign count = in[0] + in[1] + in[2] + in[3] + in[4] + in[5] + in[6] + in[7];
+```
+
+That works for 8 bits. For `WIDTH` bits you cannot type it at all. The last lesson's tool, a generate loop, can do it, but look at what it takes. Each copy has to add one bit to the result of the copy before it, so you need a named wire between every pair of copies:
+
+```verilog
+wire [3:0] sum [0:8];
+
+assign sum[0] = 4'd0;
+
+genvar i;
+generate
+    for (i = 0; i < 8; i = i + 1) begin : g_add
+        assign sum[i+1] = sum[i] + in[i];
+    end
+endgenerate
+
+assign count = sum[8];
+```
+
+It is correct, and it takes nine intermediate wires to say one simple thing.
+
+## A loop inside an always block
+
+Verilog has a second kind of loop that lives inside procedural code:
+
+```verilog
+integer i;
+
+always @* begin
+    count = 0;
+    for (i = 0; i < 8; i = i + 1)
+        count = count + in[i];
+end
+```
+
+This reads like software, and that is exactly the danger. It is still hardware. The loop does not take eight clock cycles. It takes no time at all. The synthesis tool unrolls it, which means it writes the body out eight times in a row:
+
+```verilog
+count = 0;
+count = count + in[0];
+count = count + in[1];
+// ...
+count = count + in[7];
+```
+
+Then it builds what those lines describe: a chain of eight adders. That is the same circuit as the generate version, described in four lines.
+
+## Why `=` here and not `<=`
+
+In clocked blocks you write `<=`. Here every line has to see the result of the line before it, and that is what the plain `=` means: do this now, before moving on. It is called a blocking assignment.
+
+With `<=`, all eight lines would read the old value of `count`, and only the last one would take effect. You would get `count = old count + in[7]`, which is not what anyone wants.
+
+> **Rule:** use `=` in combinational blocks and `<=` in clocked blocks, and never mix the two in one block.
+
+## The first line is not decoration
+
+Delete `count = 0;` and look at what remains. The first step becomes `count = count + in[0]`, which uses the value `count` had before. Now the block needs to remember something, and a combinational block that remembers is a latch. In simulation it is worse: `count` starts as `x`, and `x` plus anything is `x`, forever.
+
+Every signal that a combinational block assigns must get a value on every pass through the block. The easy way to guarantee that is a default on the first line.
+
+## What `@*` means
+
+`always @*` means: run this block again whenever anything it reads changes. Older code lists the signals by hand, as in `always @(in)`. Leave one out and the simulation stops matching the hardware. Write `@*` and the question never comes up.
+
+## Which loop, when?
+
+A **generate loop** makes copies of *things*: instances, `assign`s, whole `always` blocks. It lives outside any `always` block and counts with a `genvar`.
+
+A **for loop inside an always block** describes one computation that has repeated steps, where each step can build on the one before. It counts with an `integer`.
+
+Both are unrolled while the circuit is built, so both need limits that are constants or parameters.
+
+## Testing: corners first, then random
+
+For 8 bits you can try all 256 inputs. For 13 bits, 8192 is still fine. For 64 bits it is hopeless, and most real modules are like that. The usual answer has two parts.
+
+First, the corner cases, chosen by thinking about where a design is likely to break: all zeros, all ones, and a single 1 walked through every position.
+
+```verilog
+in = 8'h00;  check;
+in = 8'hff;  check;
+for (i = 0; i < 8; i = i + 1) begin
+    in = 8'd1 << i;
+    check;
+end
+```
+
+Second, a few hundred random values, for the cases you did not think of:
+
+```verilog
+in = $random;
+```
+
+`$random` returns a new 32-bit number on every call. It produces the same sequence on every run, so a failure you see once is a failure you can see again.
+
+The testbench also needs its own opinion about the right answer. A function that counts with an `if` does it without copying the design:
+
+```verilog
+function integer ones;
+    input [7:0] v;
+    integer k;
+    begin
+        ones = 0;
+        for (k = 0; k < 8; k = k + 1)
+            if (v[k])
+                ones = ones + 1;
+    end
+endfunction
+```
+
+Functions get their own lesson next. For now, read it as "a named piece of calculation that hands back a number".
+
+**The plan for your testbench.** From the shell: two instances, 8 and 13 bits wide, the `ones` function made wide enough for both, and a `check` task that sets nothing but compares each `count` with `ones` of its input after `#1`. Then, in order: all zeros and all ones, a single 1 walked through every position of each width, and a few hundred random values. The walking 1 is what finds a top bit that is never counted, and the 13-bit instance finds a design that stops after eight bits.
+
+## Summary
+
+- A `for` loop inside `always @*` is unrolled into hardware. It takes no time.
+- Use `=` in combinational blocks so that each step sees the previous one.
+- Give every assigned signal a default at the top of the block.
+- Generate loops copy things. Procedural loops repeat steps of one calculation.
+- Test the corners you can think of, then random values for the ones you cannot.
+
+:::quiz
+You delete the line `count = 0;` from the loop above. What does `count` show in simulation, and why?
+:::answer
+It shows `x` forever. Each pass computes the new `count` from the old one, the old one starts as `x`, and adding to `x` gives `x`. On an FPGA the tool would build latches, or a combinational loop, to hold the old value.
+:::
+
+@@ task
+Count the ones in a vector of any width, and test it at two widths.
+
+## The design
+
+Module `popcount`:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `WIDTH` | 8 | number of input bits, 1 or more |
+| `CWIDTH` | `$clog2(WIDTH + 1)` | width of `count`, not meant to be overridden |
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `in` | input | `WIDTH` | bits to count |
+| `count` | output | `CWIDTH` | how many bits of `in` are 1 |
+
+There is no clock. Use one `always @*` block with a `for` loop. The answer can be anything from 0 to `WIDTH`, which is `WIDTH + 1` different values. That is where the `+ 1` in `CWIDTH` comes from.
+
+## The testbench
+
+Your part of the design is only six lines, so the weight of this problem is on the testbench. Module `tb`. Use two widths. Test all zeros, all ones, a single 1 in every position, and then random values. The planted bugs are:
+
+- the top input bit is never counted
+- the top bit of `count` is stuck at 0
+- zeros are counted instead of ones
+- only the low 8 input bits are counted, whatever `WIDTH` is
+
+@@ starter design
+`timescale 1ns / 1ps
+
+module popcount #(
+    parameter WIDTH  = 8,
+    parameter CWIDTH = $clog2(WIDTH + 1)
+) (
+    input  wire [WIDTH-1:0]  in,
+    output reg  [CWIDTH-1:0] count
+);
+
+// Your code here: an integer, and an always @* block with a for loop.
+
+endmodule
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`timescale 1ns / 1ps
+
+module popcount #(
+    parameter WIDTH  = 8,
+    parameter CWIDTH = $clog2(WIDTH + 1)
+) (
+    input  wire [WIDTH-1:0]  in,
+    output reg  [CWIDTH-1:0] count
+);
+
+integer i;
+
+always @* begin
+    count = 0;
+    for (i = 0; i < WIDTH; i = i + 1)
+        count = count + in[i];
+end
+
+endmodule
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg  [7:0]  in8;
+wire [3:0]  count8;
+reg  [12:0] in13;
+wire [3:0]  count13;
+
+integer errors = 0;
+integer i;
+
+popcount #(.WIDTH(8)) dut8 (
+    .in(in8), .count(count8)
+);
+
+popcount #(.WIDTH(13)) dut13 (
+    .in(in13), .count(count13)
+);
+
+// the testbench's own way of counting ones
+function integer ones;
+    input [12:0] v;
+    integer k;
+    begin
+        ones = 0;
+        for (k = 0; k < 13; k = k + 1)
+            if (v[k])
+                ones = ones + 1;
+    end
+endfunction
+
+task check;
+    begin
+        #1;
+        if (count8 !== ones({5'd0, in8})) begin
+            $display("WIDTH=8:  in = %b, count = %0d, expected %0d", in8, count8, ones({5'd0, in8}));
+            errors = errors + 1;
+        end
+        if (count13 !== ones(in13)) begin
+            $display("WIDTH=13: in = %b, count = %0d, expected %0d", in13, count13, ones(in13));
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    // corners: nothing set, everything set
+    in8  = 8'h00;
+    in13 = 13'h0000;
+    check;
+    in8  = 8'hff;
+    in13 = 13'h1fff;
+    check;
+
+    // a single 1 walked through every position
+    for (i = 0; i < 13; i = i + 1) begin
+        in8  = 8'd1 << (i % 8);
+        in13 = 13'd1 << i;
+        check;
+    end
+
+    // random values
+    for (i = 0; i < 300; i = i + 1) begin
+        in8  = $random;
+        in13 = $random;
+        check;
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The design is the four-line loop from the lesson with `8` replaced by `WIDTH`. `count + in[i]` adds a single bit, so each step adds 0 or 1.
+
+Each part of the model testbench is aimed at one kind of mistake:
+
+- **All ones** is the only input that needs the top bit of `count` when `WIDTH` is 8. Every other 8-bit value has seven ones or fewer and fits in three bits. Random values hit all ones about once in 256 tries, so a testbench without this line usually misses a `count` that is one bit short.
+- **The walking 1** proves that every input bit is connected. A loop that stops one bit early fails when the 1 reaches the top position.
+- **The 13-bit instance** catches a loop limit that was typed as `8` instead of `WIDTH`.
+- **Random values** cover everything in between, including the mistake of counting zeros.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg  [7:0]  in8;
+wire [3:0]  count8;
+reg  [12:0] in13;
+wire [3:0]  count13;
+reg  [31:0] in32;
+wire [5:0]  count32;
+reg  [0:0]  in1;
+wire [0:0]  count1;
+
+integer errors = 0;
+integer i;
+
+popcount #(.WIDTH(8))  dut8  (.in(in8),  .count(count8));
+popcount #(.WIDTH(13)) dut13 (.in(in13), .count(count13));
+popcount #(.WIDTH(32)) dut32 (.in(in32), .count(count32));
+popcount #(.WIDTH(1))  dut1  (.in(in1),  .count(count1));
+
+function integer ones;
+    input [31:0] v;
+    integer k;
+    begin
+        ones = 0;
+        for (k = 0; k < 32; k = k + 1)
+            if (v[k])
+                ones = ones + 1;
+    end
+endfunction
+
+task wrong;
+    input integer w;
+    input [31:0]  from;
+    input integer got;
+    input integer want;
+    begin
+        if (errors < 6)
+            $display("WIDTH=%0d: in = %h, count = %0d, expected %0d", w, from, got, want);
+        errors = errors + 1;
+    end
+endtask
+
+task check;
+    begin
+        #1;
+        if (count8 !== ones({24'd0, in8}))
+            wrong(8, {24'd0, in8}, count8, ones({24'd0, in8}));
+        if (count13 !== ones({19'd0, in13}))
+            wrong(13, {19'd0, in13}, count13, ones({19'd0, in13}));
+        if (count32 !== ones(in32))
+            wrong(32, in32, count32, ones(in32));
+        if (count1 !== ones({31'd0, in1}))
+            wrong(1, {31'd0, in1}, count1, ones({31'd0, in1}));
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    in8 = 8'h00;  in13 = 13'h0000;  in32 = 32'h00000000;  in1 = 1'b0;
+    check;
+    in8 = 8'hff;  in13 = 13'h1fff;  in32 = 32'hffffffff;  in1 = 1'b1;
+    check;
+
+    for (i = 0; i < 32; i = i + 1) begin
+        in8  = 8'd1 << (i % 8);
+        in13 = 13'd1 << (i % 13);
+        in32 = 32'd1 << i;
+        in1  = i;
+        check;
+    end
+
+    for (i = 0; i < 256; i = i + 1) begin
+        in8  = i;
+        in13 = ~i;
+        in32 = {i[7:0], i[7:0], ~i[7:0], i[7:0]};
+        in1  = i;
+        check;
+    end
+
+    for (i = 0; i < 2000; i = i + 1) begin
+        in8  = $random;
+        in13 = $random;
+        in32 = $random;
+        in1  = $random;
+        check;
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches", errors);
+    $finish;
+end
+
+endmodule
+
+@@ mutant The top input bit is never counted: the loop stops one bit early
+`timescale 1ns / 1ps
+
+module popcount #(
+    parameter WIDTH  = 8,
+    parameter CWIDTH = $clog2(WIDTH + 1)
+) (
+    input  wire [WIDTH-1:0]  in,
+    output reg  [CWIDTH-1:0] count
+);
+
+integer i;
+
+always @* begin
+    count = 0;
+    for (i = 0; i < WIDTH - 1; i = i + 1)
+        count = count + in[i];
+end
+
+endmodule
+
+@@ mutant The top bit of count is stuck at 0, so the largest counts come out wrong
+`timescale 1ns / 1ps
+
+module popcount #(
+    parameter WIDTH  = 8,
+    parameter CWIDTH = $clog2(WIDTH + 1)
+) (
+    input  wire [WIDTH-1:0]  in,
+    output reg  [CWIDTH-1:0] count
+);
+
+integer i;
+
+always @* begin
+    count = 0;
+    for (i = 0; i < WIDTH; i = i + 1)
+        count = count + in[i];
+    count[CWIDTH-1] = 1'b0;
+end
+
+endmodule
+
+@@ mutant Counts zeros instead of ones
+`timescale 1ns / 1ps
+
+module popcount #(
+    parameter WIDTH  = 8,
+    parameter CWIDTH = $clog2(WIDTH + 1)
+) (
+    input  wire [WIDTH-1:0]  in,
+    output reg  [CWIDTH-1:0] count
+);
+
+integer i;
+
+always @* begin
+    count = 0;
+    for (i = 0; i < WIDTH; i = i + 1)
+        count = count + !in[i];
+end
+
+endmodule
+
+@@ mutant Only the low 8 input bits are counted, whatever WIDTH is
+`timescale 1ns / 1ps
+
+module popcount #(
+    parameter WIDTH  = 8,
+    parameter CWIDTH = $clog2(WIDTH + 1)
+) (
+    input  wire [WIDTH-1:0]  in,
+    output reg  [CWIDTH-1:0] count
+);
+
+integer i;
+
+always @* begin
+    count = 0;
+    for (i = 0; i < WIDTH && i < 8; i = i + 1)
+        count = count + in[i];
+end
+
+endmodule
+
+@@ hint
+The whole design is one `always @*` block. Start it with `count = 0;`, then loop over the bits of `in` and add each one to `count`. Declare the loop variable as `integer i;` outside the block.
+
+@@ hint
+Use `=` inside the block, not `<=`, and make the loop limit `WIDTH`, not a number.
+
+In the testbench, ask which single input needs the highest bit of `count`. With `WIDTH = 8` there is exactly one such input. Random values will almost never find it for you, so write it in by hand.
+
+@@ hint
+Design:
+
+```verilog
+integer i;
+
+always @* begin
+    count = 0;
+    for (i = 0; i < WIDTH; i = i + 1)
+        count = count + in[i];
+end
+```
+
+Testbench: check `8'h00` and `8'hff`, then `8'd1 << i` for every `i`, then a few hundred `$random` values. Add a `popcount #(.WIDTH(13))` instance and give it the same treatment with a 13-bit input.

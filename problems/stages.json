@@ -1,0 +1,14 @@
+[
+  {"dir": "00-toolbox",  "short": "Toolbox", "title": "Verilog toolbox"},
+  {"dir": "01-streams",  "short": "Streams", "title": "AXI-Stream and FIFOs"},
+  {"dir": "02-crc",      "short": "CRC",     "title": "Frames, GMII and CRC-32"},
+  {"dir": "03-mac-tx",   "short": "MAC TX",  "title": "MAC transmit"},
+  {"dir": "04-mac-rx",   "short": "MAC RX",  "title": "MAC receive and FIFOs"},
+  {"dir": "05-rgmii",    "short": "RGMII",   "title": "RGMII: reaching the PHY"},
+  {"dir": "06-ethernet", "short": "Frames",  "title": "Ethernet frame layer"},
+  {"dir": "07-arp",      "short": "ARP",     "title": "ARP"},
+  {"dir": "08-ipv4",     "short": "IPv4",    "title": "IPv4"},
+  {"dir": "09-udp",      "short": "UDP",     "title": "UDP"},
+  {"dir": "10-echo",     "short": "Echo",    "title": "UDP echo and the packet walk"},
+  {"dir": "11-fast",     "short": "Fast",    "title": "Latency: measure it, then cut it"}
+]

@@ -1,0 +1,814 @@
+@@ meta
+title: Registering a stream, and why tready is hard
+top: axis_register
+clock: clk
+source: lib/axis/rtl/axis_register.v with REG_TYPE = 1, the "simple register, inserts bubble cycles"; REG_TYPE = 2 is the skid buffer of the next problem.
+
+@@ lesson
+## Long wires need registers
+
+A stream that crosses a large chip, or passes through several blocks in one cycle, eventually runs out of time: the logic between two flip-flops is longer than the 8 ns of a 125 MHz clock. The usual cure is a **pipeline register**: put flip-flops in the middle of the path, so each half has a whole cycle.
+
+For `tdata`, `tvalid`, `tlast` and `tuser` that is easy: they flow forwards, so a register on each simply delays the stream by a cycle. `tready` is the problem. It flows *backwards*, from the receiver to the sender, and the sender has to act on it in the same cycle. Register it, and the sender learns about "stop" one cycle late.
+
+## The plain flop on tready breaks
+
+Here is the obvious attempt: register the forward signals, and register `tready` on its way back:
+
+```verilog
+always @(posedge clk) begin
+    s_axis_tready_reg <= m_axis_tready;           // tready, one cycle late
+    if (s_axis_tready_reg) begin
+        m_axis_tvalid_reg <= s_axis_tvalid;
+        m_axis_tdata_reg  <= s_axis_tdata;        // overwrite the output
+    end
+end
+```
+
+Follow it through a stall. The receiver drops `m_axis_tready` while the register holds byte `A`. For one more cycle the sender still sees `s_axis_tready` high, so it hands over byte `B`, and `B` lands on top of `A`, which was never taken. `A` is lost, without a single warning. With a receiver that is always ready, the bug never shows.
+
+## Accept only when empty
+
+The safe version asks a different question. Instead of "is the receiver ready?", it asks "will my output register be empty after this edge?" Only then does it say yes to the sender:
+
+```verilog
+// ready for the next byte only if the output will hold nothing
+wire s_axis_tready_early = !m_axis_tvalid_next;
+
+always @* begin
+    m_axis_tvalid_next = m_axis_tvalid_reg;
+    store_axis_input_to_output = 1'b0;
+    if (s_axis_tready_reg) begin
+        m_axis_tvalid_next = s_axis_tvalid;      // take whatever is offered
+        store_axis_input_to_output = 1'b1;
+    end else if (m_axis_tready) begin
+        m_axis_tvalid_next = 1'b0;               // the byte we held was taken
+    end
+end
+```
+
+The clocked block registers `s_axis_tready_reg <= s_axis_tready_early`, and copies data, `tlast` and `tuser` into the output registers when `store_axis_input_to_output` is set. `tready` is still a register, so the backward path is cut. And no byte can be overwritten, because the register only says yes when it is going to be empty.
+
+## Bubbles
+
+The price shows up in a trace. Here the sender always has a byte and the receiver is always ready:
+
+```wave
+clk      pppppppp
+s_valid  1.......
+s_ready  01010101
+m_valid  00101010
+m_data   x.=.=.=. A B C
+```
+
+`s_ready` is high every other cycle. Each byte goes into the register, out to the receiver, and only then is the register ready again. The empty cycles are **bubbles**, and they halve the throughput: one byte every two cycles.
+
+> **Key insight:** a register on `tready` is safe only if it never says yes to a byte it might not have room for. With one place to keep a byte, that means one byte every two cycles.
+
+## Where it stops working
+
+Gigabit Ethernet moves one byte every 8 ns, which at 125 MHz is one byte *every* cycle. A path with this register in it delivers 62.5 million bytes a second, half of what the wire needs. So this register is fine for slow paths, like a status stream, but on the main data path it would make the MAC drop frames. The next problem adds a second register and gets the full rate back.
+
+## Why not just leave tready unregistered?
+
+Often you can: Forencich's register has a bypass setting for exactly that, where every signal goes straight through:
+
+```verilog
+assign s_axis_tready = m_axis_tready;   // no register anywhere
+assign m_axis_tvalid = s_axis_tvalid;
+assign m_axis_tdata  = s_axis_tdata;
+```
+
+But in a long chain of blocks each one's `tready` depends on the next one's, all in the same cycle, and that combinational path grows with every block until it misses timing. Cutting it somewhere is unavoidable in a big design.
+
+## Testing a register
+
+The question a testbench must answer is "did every byte come out, once, in order, unchanged?" Keep a **scoreboard**: a list of the bytes the register took in, and check each byte that comes out against the front of the list:
+
+```verilog
+always @(posedge clk) begin
+    if (s_axis_tvalid && s_axis_tready) begin
+        sb_data[wr] = s_axis_tdata;  wr = wr + 1;     // went in
+    end
+    if (m_axis_tvalid && m_axis_tready) begin
+        if (m_axis_tdata !== sb_data[rd]) errors = errors + 1;
+        rd = rd + 1;                                  // came out
+    end
+end
+```
+
+Store `tlast` and `tuser` in the list too, and give every byte different values for them. Then apply random backpressure: a stall is where the plain flop loses a byte. And on every edge, check that a byte which waited is still there and unchanged:
+
+```verilog
+if (stalled && (m_axis_tvalid !== 1'b1 || m_axis_tdata !== held_data)) errors = errors + 1;
+stalled   = m_axis_tvalid && !m_axis_tready;   // remember for the next edge
+held_data = m_axis_tdata;
+```
+
+Finally, check that bytes moved at all. A register that never says ready loses nothing and duplicates nothing, and an empty scoreboard balances perfectly.
+
+**The plan for your testbench.** From the shell: the clock, `rst`, the input stream, the register, `m_axis_tready`, and the scoreboard and stall check above, in one `always @(posedge clk)` block. Byte `n` carries the data `20 + n`, with `tlast` and `tuser` taken from two of its bits so that both change from byte to byte. Offer twelve bytes back to back, each held until it is taken, while the receiver is ready, then stalls for three cycles, then is ready again. At the end, check that twelve bytes came out.
+
+## Summary
+
+- Forward signals can be registered freely; `tready` flows backwards and cannot.
+- Registering `tready` naively lets a byte in when there is no room, and a byte is lost.
+- The simple register says ready only when its output will be empty.
+- That costs a bubble after every byte: half the throughput.
+- Test with a scoreboard of everything that went in, and random backpressure.
+
+:::quiz
+The sender always has a byte and the receiver is always ready. How many bytes does the simple register pass in 100 cycles?
+:::answer
+About 50: it is ready every other cycle, so it takes one byte every two cycles.
+:::
+
+@@ task
+Build `axis_register` with the behaviour of verilog-ethernet's `REG_TYPE = 1`: a registered stage on an 8-bit stream with `tlast` and `tuser`.
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk`, `rst` | input | 1 | clock, synchronous reset |
+| `s_axis_tdata`, `s_axis_tvalid`, `s_axis_tlast`, `s_axis_tuser` | input | 8, 1, 1, 1 | the input stream |
+| `s_axis_tready` | output | 1 | the input is ready |
+| `m_axis_tdata`, `m_axis_tvalid`, `m_axis_tlast`, `m_axis_tuser` | output | 8, 1, 1, 1 | the output stream |
+| `m_axis_tready` | input | 1 | the receiver is ready |
+
+1. Every output comes from a register, and so does `s_axis_tready`.
+2. `s_axis_tready` is high in a cycle exactly when the output register will be empty after the edge that started the cycle: `s_axis_tready_reg <= !m_axis_tvalid_next`.
+3. On an edge where `s_axis_tready` is high, `m_axis_tvalid` takes the value of `s_axis_tvalid`, and the output registers take `s_axis_tdata`, `s_axis_tlast` and `s_axis_tuser`.
+4. On an edge where `s_axis_tready` is low and `m_axis_tready` is high, `m_axis_tvalid` becomes 0.
+5. Otherwise the output registers keep their values.
+6. `rst` clears `m_axis_tvalid` and `s_axis_tready`.
+
+Why this module: it is the first half of the register you need on every long stream path; the next problem completes it.
+
+## The testbench
+
+Module `tb`. Keep a scoreboard of data, `tlast` and `tuser`, with values that change from byte to byte, and use random backpressure. The planted bugs are:
+
+- a register that never clears `m_axis_tvalid`, so the stream stops after one byte and that byte repeats
+- a register whose `tready` is a plain flop of `m_axis_tready`
+- a register that drops `tlast`
+- a register that copies `s_axis_tuser` on every edge, not only with the data
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_register (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+reg       s_axis_tready_reg = 1'b0;
+
+reg [7:0] m_axis_tdata_reg  = 8'd0;
+reg       m_axis_tvalid_reg = 1'b0, m_axis_tvalid_next;
+reg       m_axis_tlast_reg  = 1'b0;
+reg       m_axis_tuser_reg  = 1'b0;
+
+reg store_axis_input_to_output;
+
+assign s_axis_tready = s_axis_tready_reg;
+assign m_axis_tdata  = m_axis_tdata_reg;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tlast  = m_axis_tlast_reg;
+assign m_axis_tuser  = m_axis_tuser_reg;
+
+// Your code here: s_axis_tready_early, an always @* block that sets m_axis_tvalid_next
+// and store_axis_input_to_output, and a clocked block with the reset at the end.
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_register (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+reg       s_axis_tready_reg = 1'b0;
+
+reg [7:0] m_axis_tdata_reg  = 8'd0;
+reg       m_axis_tvalid_reg = 1'b0, m_axis_tvalid_next;
+reg       m_axis_tlast_reg  = 1'b0;
+reg       m_axis_tuser_reg  = 1'b0;
+
+reg store_axis_input_to_output;
+
+assign s_axis_tready = s_axis_tready_reg;
+assign m_axis_tdata  = m_axis_tdata_reg;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tlast  = m_axis_tlast_reg;
+assign m_axis_tuser  = m_axis_tuser_reg;
+
+// ready for the next byte only if the output register will be empty
+wire s_axis_tready_early = !m_axis_tvalid_next;
+
+always @* begin
+    m_axis_tvalid_next = m_axis_tvalid_reg;
+    store_axis_input_to_output = 1'b0;
+
+    if (s_axis_tready_reg) begin
+        // we said ready: take whatever is offered
+        m_axis_tvalid_next = s_axis_tvalid;
+        store_axis_input_to_output = 1'b1;
+    end else if (m_axis_tready) begin
+        // the byte we held has been taken
+        m_axis_tvalid_next = 1'b0;
+    end
+end
+
+always @(posedge clk) begin
+    s_axis_tready_reg <= s_axis_tready_early;
+    m_axis_tvalid_reg <= m_axis_tvalid_next;
+
+    if (store_axis_input_to_output) begin
+        m_axis_tdata_reg <= s_axis_tdata;
+        m_axis_tlast_reg <= s_axis_tlast;
+        m_axis_tuser_reg <= s_axis_tuser;
+    end
+
+    if (rst) begin
+        s_axis_tready_reg <= 1'b0;
+        m_axis_tvalid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk     = 1'b0;
+reg        rst     = 1'b0;
+reg  [7:0] s_data  = 8'd0;
+reg        s_valid = 1'b0;
+reg        s_last  = 1'b0;
+reg        s_user  = 1'b0;
+wire       s_ready;
+wire [7:0] m_data;
+wire       m_valid;
+reg        m_ready = 1'b1;
+wire       m_last;
+wire       m_user;
+
+integer errors = 0;
+integer sent = 0;
+integer got = 0;
+integer i;
+
+axis_register dut (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_data), .s_axis_tvalid(s_valid), .s_axis_tready(s_ready),
+    .s_axis_tlast(s_last), .s_axis_tuser(s_user),
+    .m_axis_tdata(m_data), .m_axis_tvalid(m_valid), .m_axis_tready(m_ready),
+    .m_axis_tlast(m_last), .m_axis_tuser(m_user)
+);
+
+always #4 clk = ~clk;
+
+// byte n is 20 + n; its tlast is bit 0 of n and its tuser bit 1, so both change from byte to byte
+always @(posedge clk) begin
+    if (m_valid && m_ready) begin
+        if (m_data !== 8'h20 + got || m_last !== got[0] || m_user !== got[1]) begin
+            $display("t=%0d ns: byte %0d came out as %h last=%b user=%b", $time, got, m_data, m_last, m_user);
+            errors = errors + 1;
+        end
+        got = got + 1;
+    end
+end
+
+// the receiver: ready, then three cycles of backpressure, then ready again
+initial begin
+    m_ready = 1'b1;
+    repeat (9) @(negedge clk);
+    m_ready = 1'b0;
+    repeat (3) @(negedge clk);
+    m_ready = 1'b1;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    @(negedge clk);
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+
+    // twelve bytes, always offered: the stall in the middle is where a plain
+    // flop on tready lets a byte overwrite one that was never taken
+    while (sent < 12) begin
+        s_valid = 1'b1;
+        s_data = 8'h20 + sent;
+        s_last = sent[0];
+        s_user = sent[1];
+        @(posedge clk);
+        if (s_ready) sent = sent + 1;
+        @(negedge clk);
+    end
+    s_valid = 1'b0;
+    repeat (6) @(negedge clk);
+
+    // every byte out once: a register that never clears m_axis_tvalid repeats the first
+    if (got != 12) begin
+        $display("%0d bytes came out, expected 12", got);
+        errors = errors + 1;
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The whole module is one question asked every cycle: will the output register be empty after this edge? That is `!m_axis_tvalid_next`, and it becomes next cycle's `s_axis_tready`. When the register said ready, it takes whatever is on the input, valid or not; when it did not, it only waits for its own byte to be taken. Data, `tlast` and `tuser` are copied together, and only when `store_axis_input_to_output` says so.
+
+The model testbench sends twelve numbered bytes whose `tlast` and `tuser` change from byte to byte, through a receiver that stalls for three cycles in the middle:
+
+- **Counting the bytes out** catches the register that never clears `m_axis_tvalid`: the stream stops and the first byte repeats.
+- **The stall** catches the plain flop on `tready`: a byte arrives while the output still holds one, and the scoreboard sees a byte missing.
+- **`tlast` from bit 0 of the byte number** catches the register that drops it.
+- **`tuser` from bit 1** catches the register that copies `tuser` on every edge: the next byte's `tuser` lands on the byte that is still waiting.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk     = 1'b0;
+reg        rst     = 1'b0;
+reg  [7:0] s_data  = 8'd0;
+reg        s_valid = 1'b0;
+reg        s_last  = 1'b0;
+reg        s_user  = 1'b0;
+wire       s_ready;
+wire [7:0] m_data;
+wire       m_valid;
+reg        m_ready = 1'b0;
+wire       m_last;
+wire       m_user;
+
+axis_register dut (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_data), .s_axis_tvalid(s_valid), .s_axis_tready(s_ready),
+    .s_axis_tlast(s_last), .s_axis_tuser(s_user),
+    .m_axis_tdata(m_data), .m_axis_tvalid(m_valid), .m_axis_tready(m_ready),
+    .m_axis_tlast(m_last), .m_axis_tuser(m_user)
+);
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer checks = 0;
+integer i, k;
+integer seed = 103;
+integer next_byte = 0;
+integer bp = 0;      // backpressure: m_ready low one cycle in bp + 1 (never when 0)
+integer gaps = 0;    // gaps: s_valid low one cycle in gaps + 1 (never when 0)
+
+// model: a scoreboard of every byte that went in, with its tlast and tuser
+reg [9:0] sb [0:8191];
+integer wr = 0, rd = 0;
+integer total_in = 0;    // across resets: a register that takes nothing must not pass
+
+reg       stalled = 1'b0;
+reg [9:0] held;
+
+task fail;
+    input [8*48-1:0] what;
+    begin
+        if (errors < 6)
+            $display("t=%0d ns: %0s (out %h last=%b user=%b, expected %h last=%b user=%b)",
+                     $time, what, m_data, m_last, m_user, sb[rd][7:0], sb[rd][8], sb[rd][9]);
+        errors = errors + 1;
+    end
+endtask
+
+always @(posedge clk) begin
+    if (rst) begin
+        wr = 0; rd = 0; stalled = 1'b0;
+    end else begin
+        if (s_valid && s_ready) begin
+            sb[wr] = {s_user, s_last, s_data};
+            wr = wr + 1;
+            total_in = total_in + 1;
+        end
+        if (m_valid && m_ready) begin
+            checks = checks + 1;
+            if (rd >= wr) fail("a byte came out that never went in");
+            else if ({m_user, m_last, m_data} !== sb[rd]) fail("wrong byte out");
+            rd = rd + 1;
+        end
+        // a byte that waited on the last edge must still be there, unchanged
+        if (stalled && (m_valid !== 1'b1 || {m_user, m_last, m_data} !== held)) fail("a waiting byte changed");
+        stalled = m_valid && !m_ready;
+        held = {m_user, m_last, m_data};
+    end
+end
+
+// whether the byte on offer was taken on the last rising edge
+reg s_ready_seen = 1'b0;
+reg stop = 1'b0;
+always @(posedge clk) s_ready_seen = s_ready && !rst;
+
+// the sender: a new byte only after the last one was taken (or when nothing was offered)
+always @(negedge clk) begin
+    if (!s_valid || s_ready_seen) begin
+        if (!stop && (gaps == 0 || ($unsigned($random(seed)) % (gaps + 1)) != 0)) begin
+            s_valid = 1'b1;
+            s_data = next_byte * 37 + 5;
+            s_last = ($unsigned($random(seed)) % 3) == 0;
+            s_user = ($unsigned($random(seed)) % 2) == 0;
+            next_byte = next_byte + 1;
+        end else begin
+            s_valid = 1'b0;
+        end
+    end
+    m_ready = (bp == 0) || ($unsigned($random(seed)) % (bp + 1)) != 0;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    rst = 1'b1;
+    repeat (2) @(negedge clk);
+    rst = 1'b0;
+
+    // directed and random phases: no backpressure, then light, heavy and very heavy,
+    // each with and without gaps on the sender's side
+    for (k = 0; k < 8; k = k + 1) begin
+        bp = k % 4;
+        gaps = k / 4;
+        repeat (500) @(negedge clk);
+    end
+
+    // a reset in the middle of the stream
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+    bp = 1; gaps = 1;
+    repeat (300) @(negedge clk);
+
+    // drain: stop sending, let everything out
+    stop = 1'b1;
+    bp = 0;
+    repeat (10) @(negedge clk);
+    checks = checks + 1;
+    if (rd != wr) begin
+        if (errors < 6) $display("%0d bytes went in and %0d came out", wr, rd);
+        errors = errors + 1;
+    end
+    checks = checks + 1;
+    if (total_in < 500) begin
+        if (errors < 6) $display("only %0d bytes went through in the whole run", total_in);
+        errors = errors + 1;
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches in %0d checks", errors, checks);
+    $finish;
+end
+
+endmodule
+
+@@ mutant m_axis_tvalid is never cleared, so the stream stops after one byte and that byte repeats
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_register (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+reg       s_axis_tready_reg = 1'b0;
+
+reg [7:0] m_axis_tdata_reg  = 8'd0;
+reg       m_axis_tvalid_reg = 1'b0, m_axis_tvalid_next;
+reg       m_axis_tlast_reg  = 1'b0;
+reg       m_axis_tuser_reg  = 1'b0;
+
+reg store_axis_input_to_output;
+
+assign s_axis_tready = s_axis_tready_reg;
+assign m_axis_tdata  = m_axis_tdata_reg;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tlast  = m_axis_tlast_reg;
+assign m_axis_tuser  = m_axis_tuser_reg;
+
+wire s_axis_tready_early = !m_axis_tvalid_next;
+
+always @* begin
+    m_axis_tvalid_next = m_axis_tvalid_reg;
+    store_axis_input_to_output = 1'b0;
+
+    if (s_axis_tready_reg) begin
+        m_axis_tvalid_next = s_axis_tvalid;
+        store_axis_input_to_output = 1'b1;
+    end
+end
+
+always @(posedge clk) begin
+    s_axis_tready_reg <= s_axis_tready_early;
+    m_axis_tvalid_reg <= m_axis_tvalid_next;
+
+    if (store_axis_input_to_output) begin
+        m_axis_tdata_reg <= s_axis_tdata;
+        m_axis_tlast_reg <= s_axis_tlast;
+        m_axis_tuser_reg <= s_axis_tuser;
+    end
+
+    if (rst) begin
+        s_axis_tready_reg <= 1'b0;
+        m_axis_tvalid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant tready is a plain flop of m_axis_tready, so a byte can overwrite one that was never taken
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_register (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+reg       s_axis_tready_reg = 1'b0;
+
+reg [7:0] m_axis_tdata_reg  = 8'd0;
+reg       m_axis_tvalid_reg = 1'b0, m_axis_tvalid_next;
+reg       m_axis_tlast_reg  = 1'b0;
+reg       m_axis_tuser_reg  = 1'b0;
+
+reg store_axis_input_to_output;
+
+assign s_axis_tready = s_axis_tready_reg;
+assign m_axis_tdata  = m_axis_tdata_reg;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tlast  = m_axis_tlast_reg;
+assign m_axis_tuser  = m_axis_tuser_reg;
+
+always @* begin
+    m_axis_tvalid_next = m_axis_tvalid_reg;
+    store_axis_input_to_output = 1'b0;
+
+    if (s_axis_tready_reg) begin
+        m_axis_tvalid_next = s_axis_tvalid;
+        store_axis_input_to_output = 1'b1;
+    end else if (m_axis_tready) begin
+        m_axis_tvalid_next = 1'b0;
+    end
+end
+
+always @(posedge clk) begin
+    s_axis_tready_reg <= m_axis_tready;
+    m_axis_tvalid_reg <= m_axis_tvalid_next;
+
+    if (store_axis_input_to_output) begin
+        m_axis_tdata_reg <= s_axis_tdata;
+        m_axis_tlast_reg <= s_axis_tlast;
+        m_axis_tuser_reg <= s_axis_tuser;
+    end
+
+    if (rst) begin
+        s_axis_tready_reg <= 1'b0;
+        m_axis_tvalid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant tlast is dropped: m_axis_tlast is never copied from the input
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_register (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+reg       s_axis_tready_reg = 1'b0;
+
+reg [7:0] m_axis_tdata_reg  = 8'd0;
+reg       m_axis_tvalid_reg = 1'b0, m_axis_tvalid_next;
+reg       m_axis_tlast_reg  = 1'b0;
+reg       m_axis_tuser_reg  = 1'b0;
+
+reg store_axis_input_to_output;
+
+assign s_axis_tready = s_axis_tready_reg;
+assign m_axis_tdata  = m_axis_tdata_reg;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tlast  = m_axis_tlast_reg;
+assign m_axis_tuser  = m_axis_tuser_reg;
+
+wire s_axis_tready_early = !m_axis_tvalid_next;
+
+always @* begin
+    m_axis_tvalid_next = m_axis_tvalid_reg;
+    store_axis_input_to_output = 1'b0;
+
+    if (s_axis_tready_reg) begin
+        m_axis_tvalid_next = s_axis_tvalid;
+        store_axis_input_to_output = 1'b1;
+    end else if (m_axis_tready) begin
+        m_axis_tvalid_next = 1'b0;
+    end
+end
+
+always @(posedge clk) begin
+    s_axis_tready_reg <= s_axis_tready_early;
+    m_axis_tvalid_reg <= m_axis_tvalid_next;
+
+    if (store_axis_input_to_output) begin
+        m_axis_tdata_reg <= s_axis_tdata;
+        m_axis_tuser_reg <= s_axis_tuser;
+    end
+
+    if (rst) begin
+        s_axis_tready_reg <= 1'b0;
+        m_axis_tvalid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant tuser is copied on every edge, not only with the data, so a waiting byte takes the next byte's tuser
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_register (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+reg       s_axis_tready_reg = 1'b0;
+
+reg [7:0] m_axis_tdata_reg  = 8'd0;
+reg       m_axis_tvalid_reg = 1'b0, m_axis_tvalid_next;
+reg       m_axis_tlast_reg  = 1'b0;
+reg       m_axis_tuser_reg  = 1'b0;
+
+reg store_axis_input_to_output;
+
+assign s_axis_tready = s_axis_tready_reg;
+assign m_axis_tdata  = m_axis_tdata_reg;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tlast  = m_axis_tlast_reg;
+assign m_axis_tuser  = m_axis_tuser_reg;
+
+wire s_axis_tready_early = !m_axis_tvalid_next;
+
+always @* begin
+    m_axis_tvalid_next = m_axis_tvalid_reg;
+    store_axis_input_to_output = 1'b0;
+
+    if (s_axis_tready_reg) begin
+        m_axis_tvalid_next = s_axis_tvalid;
+        store_axis_input_to_output = 1'b1;
+    end else if (m_axis_tready) begin
+        m_axis_tvalid_next = 1'b0;
+    end
+end
+
+always @(posedge clk) begin
+    s_axis_tready_reg <= s_axis_tready_early;
+    m_axis_tvalid_reg <= m_axis_tvalid_next;
+    m_axis_tuser_reg <= s_axis_tuser;
+
+    if (store_axis_input_to_output) begin
+        m_axis_tdata_reg <= s_axis_tdata;
+        m_axis_tlast_reg <= s_axis_tlast;
+    end
+
+    if (rst) begin
+        s_axis_tready_reg <= 1'b0;
+        m_axis_tvalid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+Ask one question every cycle: will the output register be empty after this edge? That answer, registered, is `s_axis_tready`.
+
+@@ hint
+If `s_axis_tready_reg` is high, take the input: `m_axis_tvalid_next = s_axis_tvalid` and set `store_axis_input_to_output`. Otherwise, if `m_axis_tready` is high, the held byte is gone: `m_axis_tvalid_next = 0`. Register `s_axis_tready_early = !m_axis_tvalid_next`. For the testbench: keep a scoreboard of data, `tlast` and `tuser` taken in; stall the receiver for a few cycles while the sender keeps offering bytes, and make `tlast` and `tuser` differ between neighbouring bytes.
+
+@@ hint
+```verilog
+wire s_axis_tready_early = !m_axis_tvalid_next;
+always @(posedge clk) begin
+    s_axis_tready_reg <= s_axis_tready_early;
+    m_axis_tvalid_reg <= m_axis_tvalid_next;
+    if (store_axis_input_to_output) begin
+        m_axis_tdata_reg <= s_axis_tdata; m_axis_tlast_reg <= s_axis_tlast; m_axis_tuser_reg <= s_axis_tuser;
+    end
+    if (rst) begin s_axis_tready_reg <= 1'b0; m_axis_tvalid_reg <= 1'b0; end
+end
+```

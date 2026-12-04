@@ -1,0 +1,639 @@
+@@ meta
+title: Memories: an array of registers
+top: ram_sdp
+clock: clk
+source: lib/axis/rtl/axis_fifo.v keeps its frames in reg [WIDTH-1:0] mem[(2**ADDR_WIDTH)-1:0], written in one clocked block and read into a register in another.
+
+@@ lesson
+## Sixteen registers by hand
+
+A FIFO, which you will build in the next stage, has to hold bytes until someone takes them: sixteen bytes, or two thousand. You could declare sixteen 8-bit registers, write each one when its address comes up, and build a sixteen-way multiplexer to read them back:
+
+```verilog
+reg [7:0] r0, r1, r2, r3;     // ... and twelve more
+
+always @(posedge clk)
+    if (wr_en && wr_addr == 4'd0) r0 <= wr_data;
+// ... sixteen of these, then a sixteen-way case to read
+```
+
+That is fifty lines for sixteen bytes, and a different fifty for 32. Verilog has a shorter way to say "many registers of the same width, picked by an index".
+
+## An array of registers
+
+```verilog
+reg [7:0] mem [0:15];        // 16 words of 8 bits
+reg [7:0] mem [(2**ADDR_WIDTH)-1:0];   // the same, sized by a parameter
+```
+
+The range before the name is the width of one word. The range after it is the number of words. `mem[5]` is one whole 8-bit word, and the index can be a signal, which is what makes this a memory and not just sixteen names.
+
+Writing is one line, because only the word at the address changes:
+
+```verilog
+always @(posedge clk) begin
+    if (wr_en) begin
+        mem[wr_addr] <= wr_data;
+    end
+end
+```
+
+## Reading through a register
+
+You could read with `assign rd_data = mem[rd_addr];`, and in simulation that works. But think about what the tools have to build. An FPGA's large memories, its **block RAMs**, can only be read through a register: the address goes in on one clock edge and the data comes out after it. A block RAM on the Kria's device holds 36 kilobits, so it is where every FIFO in this course will keep its data.
+
+So read the way a block RAM reads:
+
+```verilog
+reg [7:0] rd_data_reg;
+
+always @(posedge clk) begin
+    if (rd_en) begin
+        rd_data_reg <= mem[rd_addr];
+    end
+end
+```
+
+Written like this, the tools recognize the pattern and place a block RAM. This is called **inference**: you describe the behaviour, and the tools pick the part. Read without the register and they can only use small memories built from LUTs.
+
+## Reading and writing the same word
+
+What happens when one cycle writes address 5 and reads address 5? Both assignments are nonblocking. On the clock edge, `rd_data_reg` takes the value `mem[5]` had *before* the edge, and `mem[5]` takes the new value. The read returns the old word; the next read returns the new one. Here address 5 held `3F` and is written with `8A`:
+
+```wave
+clk      pppppp
+wr_en    010...
+wr_addr  x=x... 5
+wr_data  x=x... 8A
+rd_en    0110..
+rd_addr  x=.x.. 5
+rd_data  x.==.. 3F 8A
+```
+
+`rd_data` shows `3F` after the first read, then `8A` after the second, and holds while `rd_en` is low. This is **read during write**, and the answer has to be in the specification, because a module that uses the memory depends on it.
+
+> **In the real code:** `lib/axis/rtl/axis_fifo.v` declares `reg [WIDTH-1:0] mem[(2**ADDR_WIDTH)-1:0]` and marks it `(* ramstyle = "no_rw_check" *)`. That tells Intel's tools not to add logic for a read and a write to the same word, because the FIFO never reads a word in the cycle it writes it.
+
+## Where it stops working
+
+A memory has no reset. Try giving it one:
+
+```verilog
+always @(posedge clk)
+    if (rst)
+        for (i = 0; i < 16; i = i + 1) mem[i] <= 0;
+```
+
+Why does that hurt? A block RAM cannot clear all its words in one cycle: it changes one word per clock, at the address. To honour this code the tools have to build sixteen separate registers again, and for two thousand words they run out of them. Clear the things that say what the memory holds, such as a FIFO's pointers, and leave the words alone.
+
+## Why not use the vendor's memory?
+
+Vivado can generate a memory core for you. That ties the design to one vendor and one version of the tools, and it cannot be read or changed as text. A few lines that the tools recognize do the same job on any FPGA. Every memory in verilog-ethernet is written this way.
+
+## Testing a memory
+
+Keep a second copy of the memory in the testbench, and work out the expected read the way the specification says it, one step at a time:
+
+```verilog
+// before the edge: a read sees the memory as it is now
+if (rd_en) expected = shadow[rd_addr];
+// then this cycle's write lands
+if (wr_en) shadow[wr_addr] = wr_data;
+@(negedge clk);
+if (rd_data !== expected) errors = errors + 1;
+```
+
+The order of those two lines *is* the read-during-write rule, written as a recipe instead of as hardware. Words that were never written are `x` in both copies, and `!==` treats two `x` as equal, so they cause no false alarms. Then aim at the corners: a read and a write to the same address in one cycle, `rd_en` low while the address changes, and an instance with more than sixteen words.
+
+**The plan for your testbench.** From the shell: the clock, two memories (16 words of 8 bits, and 64 words of 12 bits) each with a shadow copy, and small `write` and `read` tasks built on the recipe above. Then, in order: write two words, try a write with `wr_en` low and read both back, change `rd_addr` and look before the next edge, read and write one address in the same cycle, and finally write and read back all 64 words of the larger memory.
+
+## Summary
+
+- `reg [W-1:0] mem [0:N-1];` declares N words of W bits; the index can be a signal.
+- Write one word per clock, at the address.
+- Read through a register, so that the tools can use a block RAM.
+- A read and a write to the same address in one cycle return the old word.
+- Never reset a memory's contents.
+
+:::quiz
+Why does a memory with `assign rd_data = mem[rd_addr];` not become a block RAM?
+:::answer
+A block RAM only gives its data after a clock edge. A read with no register needs the data in the same cycle, so the tools have to build the memory from LUTs instead.
+:::
+
+@@ task
+Build `ram_sdp`, a simple dual-port memory: one port that writes and one that reads, on the same clock.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `DATA_WIDTH` | 8 | bits per word, 1 or more |
+| `ADDR_WIDTH` | 4 | address bits, 1 or more; the memory holds `2**ADDR_WIDTH` words |
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk` | input | 1 | clock |
+| `wr_en` | input | 1 | write `wr_data` at `wr_addr` on this edge |
+| `wr_addr` | input | `ADDR_WIDTH` | write address |
+| `wr_data` | input | `DATA_WIDTH` | word to write |
+| `rd_en` | input | 1 | read `rd_addr` on this edge |
+| `rd_addr` | input | `ADDR_WIDTH` | read address |
+| `rd_data` | output | `DATA_WIDTH` | the word read |
+
+1. On a rising edge with `wr_en` high, the word at `wr_addr` becomes `wr_data`. With `wr_en` low nothing is written.
+2. On a rising edge with `rd_en` high, `rd_data` takes the word at `rd_addr`. It appears after the edge, not before.
+3. With `rd_en` low, `rd_data` keeps its value.
+4. A read and a write to the same address on the same edge: `rd_data` gets the old word.
+5. There is no reset. Words that were never written read as `x`.
+
+Why this module: the FIFOs in the next stage, and the frame FIFOs in the MAC, keep their data in it.
+
+## The testbench
+
+Your part of the design is only thirteen lines, so the weight of this problem is on the testbench. Module `tb`. Test two sizes, one of them larger than 16 words. The planted bugs are:
+
+- a memory that writes on every edge, ignoring `wr_en`
+- a memory whose read has no register, so `rd_data` follows `rd_addr` at once
+- a memory that returns the new word on a read during a write to the same address
+- a memory that always has 16 words, whatever `ADDR_WIDTH` says
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module ram_sdp #(
+    parameter DATA_WIDTH = 8,
+    parameter ADDR_WIDTH = 4
+) (
+    input  wire                  clk,
+    input  wire                  wr_en,
+    input  wire [ADDR_WIDTH-1:0] wr_addr,
+    input  wire [DATA_WIDTH-1:0] wr_data,
+    input  wire                  rd_en,
+    input  wire [ADDR_WIDTH-1:0] rd_addr,
+    output wire [DATA_WIDTH-1:0] rd_data
+);
+
+// Your code here: the array, a write port, and a read port with a register.
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module ram_sdp #(
+    parameter DATA_WIDTH = 8,
+    parameter ADDR_WIDTH = 4
+) (
+    input  wire                  clk,
+    input  wire                  wr_en,
+    input  wire [ADDR_WIDTH-1:0] wr_addr,
+    input  wire [DATA_WIDTH-1:0] wr_data,
+    input  wire                  rd_en,
+    input  wire [ADDR_WIDTH-1:0] rd_addr,
+    output wire [DATA_WIDTH-1:0] rd_data
+);
+
+reg [DATA_WIDTH-1:0] mem [(2**ADDR_WIDTH)-1:0];
+reg [DATA_WIDTH-1:0] rd_data_reg;
+
+assign rd_data = rd_data_reg;
+
+// write port
+always @(posedge clk) begin
+    if (wr_en) begin
+        mem[wr_addr] <= wr_data;
+    end
+end
+
+// read port: through a register, so that a block RAM can be used
+always @(posedge clk) begin
+    if (rd_en) begin
+        rd_data_reg <= mem[rd_addr];
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk     = 1'b0;
+reg         wr_en   = 1'b0;
+reg  [5:0]  wr_addr = 6'd0;
+reg  [11:0] wr_data = 12'h000;
+reg         rd_en   = 1'b0;
+reg  [5:0]  rd_addr = 6'd0;
+wire [7:0]  rd_data16;
+wire [11:0] rd_data64;
+
+integer errors = 0;
+integer i;
+
+// 16 words of 8 bits, and 64 words of 12 bits: a 16-word memory is wrong at 64
+ram_sdp #(.DATA_WIDTH(8), .ADDR_WIDTH(4)) dut16 (
+    .clk(clk),
+    .wr_en(wr_en), .wr_addr(wr_addr[3:0]), .wr_data(wr_data[7:0]),
+    .rd_en(rd_en), .rd_addr(rd_addr[3:0]), .rd_data(rd_data16)
+);
+
+ram_sdp #(.DATA_WIDTH(12), .ADDR_WIDTH(6)) dut64 (
+    .clk(clk),
+    .wr_en(wr_en), .wr_addr(wr_addr), .wr_data(wr_data),
+    .rd_en(rd_en), .rd_addr(rd_addr), .rd_data(rd_data64)
+);
+
+always #4 clk = ~clk;
+
+task write;
+    input [5:0]  addr;
+    input [11:0] value;
+    begin
+        wr_en = 1'b1; wr_addr = addr; wr_data = value; rd_en = 1'b0;
+        @(negedge clk);
+        wr_en = 1'b0;
+    end
+endtask
+
+task check64;
+    input [11:0] expected;
+    begin
+        if (rd_data64 !== expected) begin
+            $display("t=%0d ns: rd_data = %h, expected %h", $time, rd_data64, expected);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    @(negedge clk);
+
+    // wr_en low must not write: address 2 keeps A00
+    write(6'd2, 12'hA00);
+    wr_addr = 6'd2; wr_data = 12'hBAD;
+    @(negedge clk);
+    rd_en = 1'b1; rd_addr = 6'd2;
+    @(negedge clk);
+    check64(12'hA00);
+
+    // the read is registered: a new address shows nothing until the next edge
+    write(6'd3, 12'hA03);
+    rd_en = 1'b1; rd_addr = 6'd3;
+    #1 check64(12'hA00);          // still the last word read
+    @(negedge clk);
+    check64(12'hA03);
+    rd_en = 1'b0; rd_addr = 6'd2; // and rd_en low holds it
+    @(negedge clk);
+    check64(12'hA03);
+
+    // read during write to one address: the old word, then the new one
+    wr_en = 1'b1; wr_addr = 6'd3; wr_data = 12'hB03;
+    rd_en = 1'b1; rd_addr = 6'd3;
+    @(negedge clk);
+    wr_en = 1'b0;
+    check64(12'hA03);
+    @(negedge clk);
+    check64(12'hB03);
+
+    // every one of the 64 words, which a 16-word memory cannot hold
+    for (i = 0; i < 64; i = i + 1)
+        write(i, 12'h400 + i);
+    for (i = 0; i < 64; i = i + 1) begin
+        rd_en = 1'b1; rd_addr = i;
+        @(negedge clk);
+        check64(12'h400 + i);
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+Two short clocked blocks, one per port. The write port changes one word per edge. The read port copies one word into `rd_data_reg`, which is what lets Vivado use a block RAM. Because both assignments are nonblocking, a read and a write to the same word on the same edge return the old word without any extra logic: the behaviour in rule 4 is simply what this code means.
+
+The model testbench drives two instances from the same signals (16 words of 8 bits, 64 words of 12 bits) and checks the larger one. Each part is aimed at one planted bug:
+
+- **`wr_en` low with new data at the address** catches the memory that writes on every edge.
+- **The `#1` check just after a new address** catches a read without a register: the word may not appear until the edge. The next check, with `rd_en` low, makes sure it then holds.
+- **A read and a write to address 3 in one cycle** catches the memory that returns the new word.
+- **All 64 words** catch a memory that has 16, whatever the parameter says.
+
+> **For advanced readers:** Vivado also understands `(* ram_style = "block" *)` and `"distributed"` on the array, for when you want to choose the kind of memory yourself. `lib/axis/rtl/axis_fifo.v` uses `"distributed"` for its small side buffers.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk     = 1'b0;
+reg         wr_en   = 1'b0;
+reg  [5:0]  wr_addr = 6'd0;
+reg  [11:0] wr_data = 12'h000;
+reg         rd_en   = 1'b0;
+reg  [5:0]  rd_addr = 6'd0;
+wire [7:0]  rd_data_a;
+wire [11:0] rd_data_b;
+
+integer errors = 0;
+integer checks = 0;
+integer i;
+integer seed = 7;
+
+// the smallest legal memory (2 words of 8 bits) and a large one (64 words of 12 bits)
+ram_sdp #(.DATA_WIDTH(8), .ADDR_WIDTH(1)) dut_a (
+    .clk(clk),
+    .wr_en(wr_en), .wr_addr(wr_addr[0:0]), .wr_data(wr_data[7:0]),
+    .rd_en(rd_en), .rd_addr(rd_addr[0:0]), .rd_data(rd_data_a)
+);
+
+ram_sdp #(.DATA_WIDTH(12), .ADDR_WIDTH(6)) dut_b (
+    .clk(clk),
+    .wr_en(wr_en), .wr_addr(wr_addr), .wr_data(wr_data),
+    .rd_en(rd_en), .rd_addr(rd_addr), .rd_data(rd_data_b)
+);
+
+always #4 clk = ~clk;
+
+// model: a shadow copy of each memory, updated in the order the rules give.
+// A read sees the memory as it is before the edge; then the write lands.
+reg [7:0]  shadow_a [0:1];
+reg [11:0] shadow_b [0:63];
+reg [7:0]  expected_a = 8'hxx;
+reg [11:0] expected_b = 12'hxxx;
+
+// one clock cycle with the inputs as they are now, then a check of both outputs
+task cycle;
+    begin
+        if (rd_en) begin
+            expected_a = shadow_a[rd_addr[0]];
+            expected_b = shadow_b[rd_addr];
+        end
+        if (wr_en) begin
+            shadow_a[wr_addr[0]] = wr_data[7:0];
+            shadow_b[wr_addr] = wr_data;
+        end
+        @(negedge clk);
+        checks = checks + 1;
+        if (rd_data_a !== expected_a || rd_data_b !== expected_b) begin
+            if (errors < 6)
+                $display("t=%0d ns: wr_en=%b wr_addr=%0d wr_data=%h rd_en=%b rd_addr=%0d: got %h / %h, expected %h / %h",
+                         $time, wr_en, wr_addr, wr_data, rd_en, rd_addr, rd_data_a, rd_data_b, expected_a, expected_b);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+// a check halfway through a cycle: a registered read must not have changed yet
+task check_held;
+    begin
+        #1;
+        checks = checks + 1;
+        if (rd_data_a !== expected_a || rd_data_b !== expected_b) begin
+            if (errors < 6)
+                $display("t=%0d ns: rd_data changed before the clock edge: got %h / %h, expected %h / %h",
+                         $time, rd_data_a, rd_data_b, expected_a, expected_b);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    @(negedge clk);
+
+    // directed: fill every word of both memories
+    rd_en = 1'b0;
+    for (i = 0; i < 64; i = i + 1) begin
+        wr_en = 1'b1; wr_addr = i; wr_data = 12'h300 + i * 7;
+        cycle;
+    end
+
+    // directed: wr_en low with new data on the bus writes nothing
+    wr_en = 1'b0; wr_addr = 6'd1; wr_data = 12'hEEE;
+    cycle;
+
+    // directed: read every word back; each new address is checked before its edge too
+    wr_en = 1'b0;
+    for (i = 0; i < 64; i = i + 1) begin
+        rd_en = 1'b1; rd_addr = i;
+        check_held;
+        cycle;
+    end
+
+    // directed: rd_en low while the address moves on
+    rd_en = 1'b0; rd_addr = 6'd17;
+    check_held;
+    cycle;
+    cycle;
+
+    // directed: read during write to the same word, in both memories
+    wr_en = 1'b1; wr_addr = 6'd33; wr_data = 12'hC33;
+    rd_en = 1'b1; rd_addr = 6'd33;
+    cycle;
+    wr_en = 1'b0;
+    cycle;
+    wr_en = 1'b1; wr_addr = 6'd0; wr_data = 12'hC00;
+    rd_en = 1'b1; rd_addr = 6'd0;
+    cycle;
+    wr_en = 1'b0;
+    cycle;
+
+    // random: reads and writes in every mix, often to the same address
+    for (i = 0; i < 3000; i = i + 1) begin
+        wr_en = $random(seed);
+        rd_en = $random(seed);
+        wr_addr = $random(seed);
+        wr_data = $random(seed);
+        rd_addr = ($unsigned($random(seed)) % 4 == 0) ? wr_addr : $random(seed);
+        cycle;
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches in %0d checks", errors, checks);
+    $finish;
+end
+
+endmodule
+
+@@ mutant Writes on every clock edge: wr_en is ignored
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module ram_sdp #(
+    parameter DATA_WIDTH = 8,
+    parameter ADDR_WIDTH = 4
+) (
+    input  wire                  clk,
+    input  wire                  wr_en,
+    input  wire [ADDR_WIDTH-1:0] wr_addr,
+    input  wire [DATA_WIDTH-1:0] wr_data,
+    input  wire                  rd_en,
+    input  wire [ADDR_WIDTH-1:0] rd_addr,
+    output wire [DATA_WIDTH-1:0] rd_data
+);
+
+reg [DATA_WIDTH-1:0] mem [(2**ADDR_WIDTH)-1:0];
+reg [DATA_WIDTH-1:0] rd_data_reg;
+
+assign rd_data = rd_data_reg;
+
+always @(posedge clk) begin
+    mem[wr_addr] <= wr_data;
+end
+
+always @(posedge clk) begin
+    if (rd_en) begin
+        rd_data_reg <= mem[rd_addr];
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The read has no register: rd_data follows rd_addr at once
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module ram_sdp #(
+    parameter DATA_WIDTH = 8,
+    parameter ADDR_WIDTH = 4
+) (
+    input  wire                  clk,
+    input  wire                  wr_en,
+    input  wire [ADDR_WIDTH-1:0] wr_addr,
+    input  wire [DATA_WIDTH-1:0] wr_data,
+    input  wire                  rd_en,
+    input  wire [ADDR_WIDTH-1:0] rd_addr,
+    output wire [DATA_WIDTH-1:0] rd_data
+);
+
+reg [DATA_WIDTH-1:0] mem [(2**ADDR_WIDTH)-1:0];
+
+assign rd_data = mem[rd_addr];
+
+always @(posedge clk) begin
+    if (wr_en) begin
+        mem[wr_addr] <= wr_data;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant A read during a write to the same address returns the new word instead of the old one
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module ram_sdp #(
+    parameter DATA_WIDTH = 8,
+    parameter ADDR_WIDTH = 4
+) (
+    input  wire                  clk,
+    input  wire                  wr_en,
+    input  wire [ADDR_WIDTH-1:0] wr_addr,
+    input  wire [DATA_WIDTH-1:0] wr_data,
+    input  wire                  rd_en,
+    input  wire [ADDR_WIDTH-1:0] rd_addr,
+    output wire [DATA_WIDTH-1:0] rd_data
+);
+
+reg [DATA_WIDTH-1:0] mem [(2**ADDR_WIDTH)-1:0];
+reg [DATA_WIDTH-1:0] rd_data_reg;
+
+assign rd_data = rd_data_reg;
+
+always @(posedge clk) begin
+    if (wr_en) begin
+        mem[wr_addr] <= wr_data;
+    end
+end
+
+always @(posedge clk) begin
+    if (rd_en) begin
+        if (wr_en && wr_addr == rd_addr) begin
+            rd_data_reg <= wr_data;
+        end else begin
+            rd_data_reg <= mem[rd_addr];
+        end
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Only right when ADDR_WIDTH is 4: the array always has 16 words
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module ram_sdp #(
+    parameter DATA_WIDTH = 8,
+    parameter ADDR_WIDTH = 4
+) (
+    input  wire                  clk,
+    input  wire                  wr_en,
+    input  wire [ADDR_WIDTH-1:0] wr_addr,
+    input  wire [DATA_WIDTH-1:0] wr_data,
+    input  wire                  rd_en,
+    input  wire [ADDR_WIDTH-1:0] rd_addr,
+    output wire [DATA_WIDTH-1:0] rd_data
+);
+
+reg [DATA_WIDTH-1:0] mem [0:15];
+reg [DATA_WIDTH-1:0] rd_data_reg;
+
+assign rd_data = rd_data_reg;
+
+always @(posedge clk) begin
+    if (wr_en) begin
+        mem[wr_addr] <= wr_data;
+    end
+end
+
+always @(posedge clk) begin
+    if (rd_en) begin
+        rd_data_reg <= mem[rd_addr];
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+An array declaration, one clocked block that writes, one clocked block that reads into a register.
+
+@@ hint
+`reg [DATA_WIDTH-1:0] mem [(2**ADDR_WIDTH)-1:0];` sizes the memory from the parameter. Use nonblocking assignments in both blocks and the read-during-write rule takes care of itself. For the testbench: put the expected read in a variable *before* you apply the cycle's write to your own copy, check a moment after a new address that nothing changed yet, and add an instance with 64 words.
+
+@@ hint
+```verilog
+always @(posedge clk) if (wr_en) mem[wr_addr] <= wr_data;
+always @(posedge clk) if (rd_en) rd_data_reg <= mem[rd_addr];
+assign rd_data = rd_data_reg;
+```

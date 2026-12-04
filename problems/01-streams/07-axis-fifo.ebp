@@ -1,0 +1,828 @@
+@@ meta
+title: A FIFO with stream ports
+top: axis_fifo
+clock: clk
+uses: 07-memories, 06-sync-fifo
+source: lib/axis/rtl/axis_fifo.v; its s_axis_tready is !full, it stores tlast and tuser beside the data in one wide memory word, and its output stage reads the memory only when the output can accept a word.
+
+@@ lesson
+## Stream ports on a FIFO
+
+The FIFO from the last problem has plain ports: `wr_en` and `full` on one side, `rd_en`, `empty` and `rd_data` on the other. Everything else in the core speaks AXI-Stream. This problem joins the two, and the result is the FIFO you will put between every pair of blocks that run at different paces.
+
+The input side is almost free. A FIFO can take a byte whenever it has room, so its `tready` is simply "not full", and a handshake is a write:
+
+```verilog
+assign s_axis_tready = !full;
+wire   write = s_axis_tvalid && s_axis_tready;
+```
+
+The output side is where the thinking is.
+
+## One word wide enough for everything
+
+A frame is more than its bytes: `tlast` and `tuser` have to come out of the FIFO next to the byte they belong to. The simple way is to store them in the same memory word. With 8-bit data, the FIFO's words are 10 bits wide:
+
+```verilog
+fifo_sync #(.DATA_WIDTH(10), .ADDR_WIDTH(ADDR_WIDTH)) fifo_inst (
+    .clk(clk), .rst(rst),
+    .wr_en(write), .wr_data({s_axis_tuser, s_axis_tlast, s_axis_tdata}), .full(full),
+    .rd_en(read),  .rd_data({m_axis_tuser, m_axis_tlast, m_axis_tdata}), .empty(empty)
+);
+```
+
+Concatenation packs the three into one word on the way in, and the same concatenation on the left of a port unpacks them on the way out.
+
+## The read comes a cycle early
+
+A memory with a registered read gives its word one cycle after the read. So the output stage has to read *before* it needs the word, and raise `m_axis_tvalid` in the cycle the word arrives, not in the cycle of the read:
+
+```verilog
+// read when there is a word and the output will be free after this edge
+wire read = !empty && (!m_axis_tvalid_reg || m_axis_tready);
+
+always @(posedge clk) begin
+    if (read)               m_axis_tvalid_reg <= 1'b1;    // the word arrives with this edge
+    else if (m_axis_tready) m_axis_tvalid_reg <= 1'b0;    // the word on offer was taken
+    // reset at the end: m_axis_tvalid_reg <= 1'b0
+end
+```
+
+The memory's read register *is* the output register. While `m_axis_tvalid` is high and the receiver waits, there is no read, so `rd_data` keeps its word: the stream promise is kept without any extra storage.
+
+Here three words are in the FIFO and the receiver is always ready:
+
+```wave
+clk     ppppppp
+empty   1000111
+read    0111000
+tvalid  0011100
+tdata   x.===.. A B C
+```
+
+The reads happen in cycles 1 to 3; each word is on the output one cycle later, so `A`, `B` and `C` leave on consecutive cycles: one word per cycle, the full rate.
+
+## Where it stops working
+
+The tempting shortcut is to say the output is valid whenever a read happens:
+
+```verilog
+assign m_axis_tvalid = read;     // valid in the cycle of the read
+```
+
+In that cycle `rd_data` still holds the *previous* word, because the memory has not answered yet. The receiver takes the wrong byte, every time. Any test that looks at the data catches it at once.
+
+The subtler mistake is to read whenever the FIFO is not empty, without asking about the output. Then a word waiting on the output for a busy receiver is replaced by the next one, and a byte vanishes only under backpressure.
+
+> **Rule:** with a registered memory, read only when the output will be free after the edge, and raise valid on that edge.
+
+A receiver that takes one word and then stalls shows the difference between the two read rules. With the right rule, the word it did not take stays put:
+
+```verilog
+// read = !empty && (!m_axis_tvalid_reg || m_axis_tready)
+// a word is on offer and the receiver says no:
+//      = !empty && (!1 || 0) = 0          no read, so rd_data keeps its word
+```
+
+## Why not a memory that answers at once?
+
+A memory with an unregistered read would make the output stage trivial, but as the memories lesson showed, only small LUT memories can be read that way. A frame FIFO of a few kilobytes needs block RAM, and block RAM always answers a cycle later. Matching the valid to that cycle is the price of a large buffer.
+
+## Testing a stream FIFO
+
+Everything from the register problems applies: a scoreboard of data, `tlast` and `tuser`, random gaps and random backpressure, a check that waiting words do not change, and a count to show that bytes moved at all. One detail bites here more than before: start sending only after the reset is over.
+
+```verilog
+@(negedge clk) rst = 1'b1;
+@(negedge clk) rst = 1'b0;
+go = 1'b1;          // the sender waits for this
+```
+
+A byte handed over while `rst` is high is thrown away by the FIFO, quite correctly, and a testbench that counted it as sent then reports a missing byte that was never the design's fault. Add two FIFO corners:
+
+- A receiver that stops for a long time while the sender keeps going, so that the FIFO fills and `s_axis_tready` must fall. A FIFO that keeps saying ready loses everything beyond its size.
+- A sender and receiver that never pause: one byte must come out per cycle.
+
+**The plan for your testbench.** Your skid-buffer testbench is most of it: bring it in with *Copy my testbench from...*, swap the instance, and start the sender only after the reset, as above. Then the receiver stops for twelve cycles while the sender keeps going, takes every other cycle for a while, then takes everything. At the end every byte must have come out once and in order, with its own `tlast` and `tuser`.
+
+## Summary
+
+- `s_axis_tready` is "not full", and an input handshake is a write.
+- Store `tlast` and `tuser` beside the data in one wide word.
+- Read only when the output will be free, and raise `tvalid` on the edge of the read.
+- The memory's read register holds the word while the receiver waits.
+- Test with a full FIFO, full speed, and random backpressure.
+
+:::quiz
+The FIFO is not empty, `m_axis_tvalid` is high and `m_axis_tready` is low. Does a read happen?
+:::answer
+No. The output is holding a word the receiver has not taken, and a read would replace it. `read` needs `!m_axis_tvalid_reg || m_axis_tready`.
+:::
+
+@@ task
+Build `axis_fifo`: an 8-bit stream FIFO with `tlast` and `tuser`, built on your `fifo_sync`. `ram_sdp` and `fifo_sync` are compiled with your design.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `DEPTH` | 16 | words of storage in the memory; a power of two, 2 or more |
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk`, `rst` | input | 1 | clock, synchronous reset |
+| `s_axis_tdata`, `s_axis_tvalid`, `s_axis_tlast`, `s_axis_tuser` | input | 8, 1, 1, 1 | input stream |
+| `s_axis_tready` | output | 1 | room for a byte |
+| `m_axis_tdata`, `m_axis_tvalid`, `m_axis_tlast`, `m_axis_tuser` | output | 8, 1, 1, 1 | output stream |
+| `m_axis_tready` | input | 1 | the receiver takes the byte |
+
+1. `s_axis_tready` is high when the `fifo_sync` is not full. A handshake on the input writes `{tuser, tlast, tdata}` into it.
+2. The output reads the `fifo_sync` on an edge when it is not empty and the output will be free: `m_axis_tvalid` is low, or `m_axis_tready` is high.
+3. `m_axis_tvalid` rises on the edge of a read, so that it comes up together with the word. On an edge with no read and `m_axis_tready` high, it falls.
+4. `m_axis_tdata`, `m_axis_tlast` and `m_axis_tuser` come straight from the `fifo_sync`'s `rd_data`.
+5. Bytes come out in the order they went in, each once, with their own `tlast` and `tuser`.
+6. `rst` empties the FIFO and clears `m_axis_tvalid`.
+
+Use `localparam ADDR_WIDTH = $clog2(DEPTH);` for the `fifo_sync` instance.
+
+Why this module: it sits between the blocks of the core wherever they run at different paces, and the frame FIFO in the next problem is built the same way.
+
+## The testbench
+
+Module `tb`. Fill the FIFO by stopping the receiver while the sender keeps going, run both sides at full speed, and keep a scoreboard of data, `tlast` and `tuser`. The planted bugs are:
+
+- a FIFO whose output is valid in the cycle of the read, before the word has arrived
+- a FIFO that stays ready when it is full
+- a FIFO that does not store `tlast`
+- a FIFO that reads whenever it is not empty, replacing a word the receiver has not taken
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_fifo #(
+    parameter DEPTH = 16
+) (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+localparam ADDR_WIDTH = $clog2(DEPTH);
+
+// Your code here: a fifo_sync with 10-bit words, the write and read signals,
+// s_axis_tready, and m_axis_tvalid_reg in a clocked block.
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_fifo #(
+    parameter DEPTH = 16
+) (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+localparam ADDR_WIDTH = $clog2(DEPTH);
+
+wire full;
+wire empty;
+
+reg m_axis_tvalid_reg = 1'b0;
+
+assign s_axis_tready = !full;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+
+// an input handshake is a write
+wire write = s_axis_tvalid && s_axis_tready;
+// read when there is a word and the output will be free after this edge
+wire read = !empty && (!m_axis_tvalid_reg || m_axis_tready);
+
+// tuser and tlast travel in the same word as the data
+fifo_sync #(
+    .DATA_WIDTH(10),
+    .ADDR_WIDTH(ADDR_WIDTH)
+)
+fifo_inst (
+    .clk(clk),
+    .rst(rst),
+    .wr_en(write),
+    .wr_data({s_axis_tuser, s_axis_tlast, s_axis_tdata}),
+    .full(full),
+    .rd_en(read),
+    .rd_data({m_axis_tuser, m_axis_tlast, m_axis_tdata}),
+    .empty(empty)
+);
+
+always @(posedge clk) begin
+    // the word arrives with the edge that read it
+    if (read) begin
+        m_axis_tvalid_reg <= 1'b1;
+    end else if (m_axis_tready) begin
+        m_axis_tvalid_reg <= 1'b0;
+    end
+
+    if (rst) begin
+        m_axis_tvalid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk     = 1'b0;
+reg        rst     = 1'b0;
+reg  [7:0] s_data  = 8'd0;
+reg        s_valid = 1'b0;
+reg        s_last  = 1'b0;
+reg        s_user  = 1'b0;
+wire       s_ready;
+wire [7:0] m_data;
+wire       m_valid;
+reg        m_ready = 1'b1;
+wire       m_last;
+wire       m_user;
+
+integer errors = 0;
+integer sent = 0;
+integer got = 0;
+
+axis_fifo #(.DEPTH(4)) dut (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_data), .s_axis_tvalid(s_valid), .s_axis_tready(s_ready),
+    .s_axis_tlast(s_last), .s_axis_tuser(s_user),
+    .m_axis_tdata(m_data), .m_axis_tvalid(m_valid), .m_axis_tready(m_ready),
+    .m_axis_tlast(m_last), .m_axis_tuser(m_user)
+);
+
+always #4 clk = ~clk;
+
+// byte n is 70 + n, with tlast = bit 0 of n and tuser = bit 1
+always @(posedge clk) begin
+    if (m_valid && m_ready) begin
+        if (m_data !== 8'h70 + got || m_last !== got[0] || m_user !== got[1]) begin
+            $display("t=%0d ns: byte %0d came out as %h last=%b user=%b", $time, got, m_data, m_last, m_user);
+            errors = errors + 1;
+        end
+        got = got + 1;
+    end
+end
+
+// the sender always offers the next byte and holds it until it is taken; it starts once the
+// reset is over, so that no byte is handed over while the FIFO is being cleared
+reg go = 1'b0;
+always @(negedge clk) begin
+    if (go && sent < 20) begin
+        s_valid = 1'b1;
+        s_data = 8'h70 + sent;
+        s_last = sent[0];
+        s_user = sent[1];
+    end else begin
+        s_valid = 1'b0;
+    end
+end
+always @(posedge clk) if (s_valid && s_ready) sent = sent + 1;
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    @(negedge clk);
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+    go = 1'b1;
+
+    // the receiver stops for twelve cycles: the FIFO fills and must stop saying ready,
+    // and the word waiting on the output must not be replaced
+    m_ready = 1'b0;
+    repeat (12) @(negedge clk);
+    // then it takes every other cycle, then everything
+    repeat (8) begin
+        m_ready = 1'b1;
+        @(negedge clk);
+        m_ready = 1'b0;
+        @(negedge clk);
+    end
+    m_ready = 1'b1;
+    repeat (20) @(negedge clk);
+
+    // every byte out, once, in order: valid in the cycle of the read shows stale bytes,
+    // a FIFO that is always ready loses the bytes beyond its size
+    if (sent != 20 || got != 20) begin
+        $display("%0d bytes went in and %0d came out, expected 20", sent, got);
+        errors = errors + 1;
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The input side is two lines: ready is "not full", and a handshake is a write. The output side reads the FIFO only when the output will be free after the edge, and raises `m_axis_tvalid` on that same edge, which is exactly when the memory's read register delivers the word. While the receiver waits there is no read, so the read register holds the word and the stream promise is kept. `tlast` and `tuser` ride in the same 10-bit word as the data.
+
+The model testbench uses a small FIFO (`DEPTH = 4`) and a sender that never pauses:
+
+- **Every byte checked in order** catches the FIFO whose output is valid in the cycle of the read: its first byte out is stale.
+- **Twelve cycles with the receiver stopped** fill the FIFO. A FIFO that stays ready loses the bytes beyond its size, and the final count shows it.
+- **`tlast` from bit 0 of the byte number** catches the FIFO that does not store it.
+- **A receiver that takes every other cycle** leaves words waiting on the output while the FIFO behind them is not empty; the FIFO that reads anyway replaces them.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk     = 1'b0;
+reg        rst     = 1'b0;
+reg  [7:0] s_data  = 8'd0;
+reg        s_valid = 1'b0;
+reg        s_last  = 1'b0;
+reg        s_user  = 1'b0;
+reg        m_ready = 1'b0;
+
+// the smallest FIFO and a 16-word one, side by side on the same input; each has its own
+// receiver, so the input waits for both
+wire       s_ready_a, s_ready_b;
+wire [7:0] m_data_a, m_data_b;
+wire       m_valid_a, m_valid_b, m_last_a, m_last_b, m_user_a, m_user_b;
+reg        ready_a = 1'b0, ready_b = 1'b0;
+
+wire s_ready = s_ready_a && s_ready_b;
+
+axis_fifo #(.DEPTH(2)) dut_a (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_data), .s_axis_tvalid(s_valid && s_ready), .s_axis_tready(s_ready_a),
+    .s_axis_tlast(s_last), .s_axis_tuser(s_user),
+    .m_axis_tdata(m_data_a), .m_axis_tvalid(m_valid_a), .m_axis_tready(ready_a),
+    .m_axis_tlast(m_last_a), .m_axis_tuser(m_user_a));
+axis_fifo #(.DEPTH(16)) dut_b (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_data), .s_axis_tvalid(s_valid && s_ready), .s_axis_tready(s_ready_b),
+    .s_axis_tlast(s_last), .s_axis_tuser(s_user),
+    .m_axis_tdata(m_data_b), .m_axis_tvalid(m_valid_b), .m_axis_tready(ready_b),
+    .m_axis_tlast(m_last_b), .m_axis_tuser(m_user_b));
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer checks = 0;
+integer k, i;
+integer seed = 107;
+integer next_byte = 0;
+integer mode = 0;     // receivers: 0 always ready, 1 random, 2 stopped, 3 random and slow
+integer gaps = 0;
+reg     stop = 1'b0;
+
+// model: one scoreboard of everything that went in (both FIFOs see the same bytes),
+// read separately by each receiver
+reg [9:0] sb [0:32767];
+integer wr = 0, rd_a = 0, rd_b = 0;
+integer total_in = 0;
+integer out_in_window = 0;
+
+reg       st_a = 1'b0, st_b = 1'b0;
+reg [9:0] h_a, h_b;
+reg       s_ready_seen = 1'b0;
+
+task fail;
+    input [8*48-1:0] what;
+    begin
+        if (errors < 6) $display("t=%0d ns: %0s", $time, what);
+        errors = errors + 1;
+    end
+endtask
+
+always @(posedge clk) begin
+    s_ready_seen = s_ready && !rst;
+    if (rst) begin
+        wr = 0; rd_a = 0; rd_b = 0; st_a = 1'b0; st_b = 1'b0;
+    end else begin
+        if (s_valid && s_ready) begin
+            sb[wr] = {s_user, s_last, s_data};
+            wr = wr + 1;
+            total_in = total_in + 1;
+        end
+        if (m_valid_a && ready_a) begin
+            checks = checks + 1;
+            if (rd_a >= wr) fail("DEPTH=2: a byte came out that never went in");
+            else if ({m_user_a, m_last_a, m_data_a} !== sb[rd_a]) fail("DEPTH=2: wrong byte out");
+            rd_a = rd_a + 1;
+        end
+        if (m_valid_b && ready_b) begin
+            checks = checks + 1;
+            out_in_window = out_in_window + 1;
+            if (rd_b >= wr) fail("DEPTH=16: a byte came out that never went in");
+            else if ({m_user_b, m_last_b, m_data_b} !== sb[rd_b]) fail("DEPTH=16: wrong byte out");
+            rd_b = rd_b + 1;
+        end
+        if (st_a && (m_valid_a !== 1'b1 || {m_user_a, m_last_a, m_data_a} !== h_a)) fail("DEPTH=2: a waiting byte changed");
+        if (st_b && (m_valid_b !== 1'b1 || {m_user_b, m_last_b, m_data_b} !== h_b)) fail("DEPTH=16: a waiting byte changed");
+        st_a = m_valid_a && !ready_a;  h_a = {m_user_a, m_last_a, m_data_a};
+        st_b = m_valid_b && !ready_b;  h_b = {m_user_b, m_last_b, m_data_b};
+    end
+end
+
+// the sender: a new byte only after the last one was taken
+always @(negedge clk) begin
+    if (!s_valid || s_ready_seen) begin
+        if (!stop && (gaps == 0 || ($unsigned($random(seed)) % (gaps + 1)) != 0)) begin
+            s_valid = 1'b1;
+            s_data = next_byte * 41 + 7;
+            s_last = ($unsigned($random(seed)) % 3) == 0;
+            s_user = ($unsigned($random(seed)) % 2) == 0;
+            next_byte = next_byte + 1;
+        end else begin
+            s_valid = 1'b0;
+        end
+    end
+    case (mode)
+        0: begin ready_a = 1'b1; ready_b = 1'b1; end
+        1: begin ready_a = ($unsigned($random(seed)) % 3) != 0; ready_b = ($unsigned($random(seed)) % 3) != 0; end
+        2: begin ready_a = 1'b0; ready_b = 1'b0; end
+        default: begin ready_a = ($unsigned($random(seed)) % 4) == 0; ready_b = ($unsigned($random(seed)) % 4) == 0; end
+    endcase
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    rst = 1'b1;
+    repeat (2) @(negedge clk);
+    rst = 1'b0;
+
+    // full speed: the 16-word FIFO must deliver about one byte per cycle
+    mode = 0; gaps = 0;
+    repeat (10) @(negedge clk);
+    out_in_window = 0;
+    repeat (200) @(negedge clk);
+    checks = checks + 1;
+    if (out_in_window < 195) fail("fewer than one byte per cycle at full speed");
+
+    // fill: both receivers stop until the input closes, then drain. The 2-word FIFO fills
+    // first and closes the shared input, so it is the one that must stop saying ready.
+    mode = 2;
+    repeat (40) @(negedge clk);
+    checks = checks + 1;
+    if (s_ready_a !== 1'b0) fail("DEPTH=2: still ready after forty cycles with nothing taken");
+    mode = 0;
+    repeat (30) @(negedge clk);
+
+    // random stalls, gaps, and long stops
+    for (k = 0; k < 8; k = k + 1) begin
+        mode = (k % 2) ? 3 : 1;
+        gaps = k / 3;
+        repeat (500) @(negedge clk);
+        if (k == 4) begin
+            mode = 2;
+            repeat (25) @(negedge clk);
+        end
+    end
+
+    // a reset with bytes inside empties both FIFOs
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+    mode = 1; gaps = 1;
+    repeat (300) @(negedge clk);
+
+    // drain
+    stop = 1'b1;
+    mode = 0;
+    repeat (40) @(negedge clk);
+    checks = checks + 1;
+    if (rd_a != wr || rd_b != wr) begin
+        if (errors < 6) $display("%0d bytes went in; %0d and %0d came out", wr, rd_a, rd_b);
+        errors = errors + 1;
+    end
+    checks = checks + 1;
+    if (total_in < 1000) begin
+        if (errors < 6) $display("only %0d bytes went through in the whole run", total_in);
+        errors = errors + 1;
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches in %0d checks", errors, checks);
+    $finish;
+end
+
+endmodule
+
+@@ mutant The output is valid in the cycle of the read, before the memory has delivered the word
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_fifo #(
+    parameter DEPTH = 16
+) (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+localparam ADDR_WIDTH = $clog2(DEPTH);
+
+wire full;
+wire empty;
+
+assign s_axis_tready = !full;
+
+wire write = s_axis_tvalid && s_axis_tready;
+wire read = !empty && m_axis_tready;
+
+assign m_axis_tvalid = read;
+
+fifo_sync #(
+    .DATA_WIDTH(10),
+    .ADDR_WIDTH(ADDR_WIDTH)
+)
+fifo_inst (
+    .clk(clk),
+    .rst(rst),
+    .wr_en(write),
+    .wr_data({s_axis_tuser, s_axis_tlast, s_axis_tdata}),
+    .full(full),
+    .rd_en(read),
+    .rd_data({m_axis_tuser, m_axis_tlast, m_axis_tdata}),
+    .empty(empty)
+);
+
+endmodule
+
+`resetall
+
+@@ mutant Stays ready when the FIFO is full, so bytes beyond its size are lost
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_fifo #(
+    parameter DEPTH = 16
+) (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+localparam ADDR_WIDTH = $clog2(DEPTH);
+
+wire full;
+wire empty;
+
+reg m_axis_tvalid_reg = 1'b0;
+
+assign s_axis_tready = 1'b1;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+
+wire write = s_axis_tvalid && s_axis_tready;
+wire read = !empty && (!m_axis_tvalid_reg || m_axis_tready);
+
+fifo_sync #(
+    .DATA_WIDTH(10),
+    .ADDR_WIDTH(ADDR_WIDTH)
+)
+fifo_inst (
+    .clk(clk),
+    .rst(rst),
+    .wr_en(write),
+    .wr_data({s_axis_tuser, s_axis_tlast, s_axis_tdata}),
+    .full(full),
+    .rd_en(read),
+    .rd_data({m_axis_tuser, m_axis_tlast, m_axis_tdata}),
+    .empty(empty)
+);
+
+always @(posedge clk) begin
+    if (read) begin
+        m_axis_tvalid_reg <= 1'b1;
+    end else if (m_axis_tready) begin
+        m_axis_tvalid_reg <= 1'b0;
+    end
+
+    if (rst) begin
+        m_axis_tvalid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant tlast is not stored: m_axis_tlast is always 0
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_fifo #(
+    parameter DEPTH = 16
+) (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+localparam ADDR_WIDTH = $clog2(DEPTH);
+
+wire full;
+wire empty;
+
+reg m_axis_tvalid_reg = 1'b0;
+
+assign s_axis_tready = !full;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tlast = 1'b0;
+
+wire write = s_axis_tvalid && s_axis_tready;
+wire read = !empty && (!m_axis_tvalid_reg || m_axis_tready);
+
+wire unused_last;
+
+fifo_sync #(
+    .DATA_WIDTH(10),
+    .ADDR_WIDTH(ADDR_WIDTH)
+)
+fifo_inst (
+    .clk(clk),
+    .rst(rst),
+    .wr_en(write),
+    .wr_data({s_axis_tuser, 1'b0, s_axis_tdata}),
+    .full(full),
+    .rd_en(read),
+    .rd_data({m_axis_tuser, unused_last, m_axis_tdata}),
+    .empty(empty)
+);
+
+always @(posedge clk) begin
+    if (read) begin
+        m_axis_tvalid_reg <= 1'b1;
+    end else if (m_axis_tready) begin
+        m_axis_tvalid_reg <= 1'b0;
+    end
+
+    if (rst) begin
+        m_axis_tvalid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Reads whenever the FIFO is not empty, replacing a word that waits on the output
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_fifo #(
+    parameter DEPTH = 16
+) (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+localparam ADDR_WIDTH = $clog2(DEPTH);
+
+wire full;
+wire empty;
+
+reg m_axis_tvalid_reg = 1'b0;
+
+assign s_axis_tready = !full;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+
+wire write = s_axis_tvalid && s_axis_tready;
+wire read = !empty;
+
+fifo_sync #(
+    .DATA_WIDTH(10),
+    .ADDR_WIDTH(ADDR_WIDTH)
+)
+fifo_inst (
+    .clk(clk),
+    .rst(rst),
+    .wr_en(write),
+    .wr_data({s_axis_tuser, s_axis_tlast, s_axis_tdata}),
+    .full(full),
+    .rd_en(read),
+    .rd_data({m_axis_tuser, m_axis_tlast, m_axis_tdata}),
+    .empty(empty)
+);
+
+always @(posedge clk) begin
+    if (read) begin
+        m_axis_tvalid_reg <= 1'b1;
+    end else if (m_axis_tready) begin
+        m_axis_tvalid_reg <= 1'b0;
+    end
+
+    if (rst) begin
+        m_axis_tvalid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+Three parts: a `fifo_sync` with 10-bit words, two one-line signals for write and read, and one register for `m_axis_tvalid`.
+
+@@ hint
+`s_axis_tready = !full` and `write = s_axis_tvalid && s_axis_tready`. Read only when the output will be free: `read = !empty && (!m_axis_tvalid_reg || m_axis_tready)`, and set `m_axis_tvalid_reg` on the edge of a read, clearing it when the receiver takes the word and no read comes. For the testbench: stop the receiver for longer than the FIFO's size while the sender keeps going, then let it take every other cycle; keep a scoreboard of data, `tlast` and `tuser`, and count the bytes at the end.
+
+@@ hint
+```verilog
+always @(posedge clk) begin
+    if (read)               m_axis_tvalid_reg <= 1'b1;
+    else if (m_axis_tready) m_axis_tvalid_reg <= 1'b0;
+    if (rst) m_axis_tvalid_reg <= 1'b0;
+end
+```

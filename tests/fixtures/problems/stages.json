@@ -1,0 +1,4 @@
+[
+  {"dir": "00-fixture", "short": "Fixture", "title": "Fixture problems for the tests"},
+  {"dir": "01-empty",   "short": "Empty",   "title": "A stage with no problems yet"}
+]

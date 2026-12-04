@@ -1,0 +1,730 @@
+@@ meta
+title: RGMII receive: nibbles and a control wire
+top: rgmii_rx_if
+clock: phy_rgmii_rx_clk
+uses: 01-ddr-basics
+source: rtl/rgmii_phy_if.v takes {phy_rgmii_rxd, phy_rgmii_rx_ctl} through ssio_ddr_in (an iddr five bits wide), decodes rx_dv and rx_er from rgmii_rx_ctl_1 and rgmii_rx_ctl_2, and releases mac_gmii_rx_rst through rx_rst_reg.
+
+@@ lesson
+## The receive side of RGMII
+
+Your receiver wants GMII: a byte, `rx_dv` and `rx_er` on every rising edge of `rx_clk`. The PHY delivers RGMII: its own receive clock, four data wires `rxd` and one control wire `rx_ctl`, each carrying a value at both edges. This problem builds the small module between them. verilog-ethernet does this job inside `rgmii_phy_if`; here it is a module of its own, `rgmii_rx_if`, and [[05-rgmii-phy-if]] joins it with the transmit side.
+
+## Four wires, one byte
+
+The data wires are the easy part. At the rising edge of the PHY's clock, `rxd` carries bits 3 to 0 of the byte; at the falling edge, bits 7 to 4. That is exactly what `iddr` delivers as `q1` and `q2`, so one `iddr` four bits wide gives the byte as `{q2, q1}`.
+
+## One wire, two flags
+
+The control wire carries two flags, but not plainly. At the rising edge `rx_ctl` is `RX_DV`. At the falling edge it is not `RX_ER` but **`RX_DV` XOR `RX_ER`**. The reason is what the wire does most of the time. Between frames both flags are 0, so `rx_ctl` is a steady 0; inside a good frame `RX_DV` is 1 and `RX_ER` 0, so `rx_ctl` is a steady 1. It changes within a cycle only when there is an error. The RGMII specification chose this encoding so that the wire stays steady in the normal cases, which saves power.
+
+The receiver undoes the XOR. With the control wire in the same `iddr` as the data, five bits wide, the two halves come out as `rgmii_rx_ctl_1` and `rgmii_rx_ctl_2`:
+
+```verilog
+iddr #(
+    .WIDTH(5)
+)
+data_iddr_inst (
+    .clk(phy_rgmii_rx_clk),
+    .d({phy_rgmii_rxd, phy_rgmii_rx_ctl}),
+    .q1({mac_gmii_rxd[3:0], rgmii_rx_ctl_1}),
+    .q2({mac_gmii_rxd[7:4], rgmii_rx_ctl_2})
+);
+
+assign mac_gmii_rx_dv = rgmii_rx_ctl_1;
+assign mac_gmii_rx_er = rgmii_rx_ctl_1 ^ rgmii_rx_ctl_2;
+```
+
+The MAC's receive clock is the PHY's, passed straight through as `mac_gmii_rx_clk`: everything that runs on it runs in step with the bytes.
+
+Here is a byte of the running frame's preamble and the SFD arriving, one column per half cycle, and then a byte with an error:
+
+```wave
+clk       1010101010
+rx_ctl    1....0....
+rxd       =..====... 5 D 3 C 0
+gmii_rxd  =.=.=.=.=. 00 55 D5 C3 00
+rx_dv     0.1.....0.
+rx_er     0.....1.0.
+```
+
+`5` and `5` come in columns 0 and 1 and leave as `55` in columns 2 and 3; `5` and `D` leave as `D5`. With `rx_ctl` high in both halves, `rx_dv` is 1 and `rx_er` 0. In the last byte `rx_ctl` is 1 then 0, which means `RX_DV` 1 and `RX_ER` 1.
+
+## A reset for the PHY's clock
+
+The receive side needs a reset of its own, released on its own clock. The design's reset, `rst`, belongs to another clock, and a reset that ends at an arbitrary moment can reach some of the receiver's registers one cycle and others the next. The fix is a short shift register on `rx_clk` that is set at once by `rst` and empties itself one cycle at a time:
+
+```verilog
+always @(posedge mac_gmii_rx_clk or posedge rst) begin
+    if (rst) begin
+        rx_rst_reg <= 4'hf;
+    end else begin
+        rx_rst_reg <= {1'b0, rx_rst_reg[3:1]};
+    end
+end
+
+assign mac_gmii_rx_rst = rx_rst_reg[0];
+```
+
+The reset starts the moment `rst` rises, with no clock needed, and ends four rising edges of `rx_clk` after `rst` falls, always on an edge of that clock. This is the reset synchronizer of stage 0's `sync_reset`, written out.
+
+> **In the real code:** `rtl/rgmii_phy_if.v` has the same `iddr` (inside `ssio_ddr_in`, which can also put the clock through a `BUFG`, `BUFIO` or `BUFR` on Xilinx parts), the same two `assign`s and the same `rx_rst_reg`. It also handles 10 and 100 Mbit/s, where RGMII carries one nibble per cycle, the same on both edges, and the MAC assembles each byte from two cycles (its MII mode); this course stays at 1 Gbit/s.
+
+## Testing the receive side
+
+The testbench plays the PHY: its clock is `phy_rgmii_rx_clk`, and it drives each half of each byte a quarter of a cycle before the edge that takes it, as in the last problem:
+
+```verilog
+task rgmii_byte;                 // called 2 ns before a rising edge
+    input [7:0] b;
+    input dv, er;
+    begin
+        rxd = b[3:0];              // the low nibble and RX_DV for the rising edge
+        rx_ctl = dv;
+        #4 rxd = b[7:4];           // 2 ns before the falling edge
+        rx_ctl = dv ^ er;
+        #4;
+    end
+endtask
+```
+
+With fixed delays instead of waiting for edges, the bytes follow one another with no gap: call it 2 ns before a rising edge, and it drives both halves and returns 2 ns before the next one. On the GMII side the byte comes out after the next rising edge; check it at the end of the call, 2 ns after the falling edge, when it is steady:
+
+```verilog
+#4;                                  // 2 ns after the falling edge
+if (gmii_rxd !== last_b || gmii_rx_dv !== last_dv || gmii_rx_er !== last_er)
+    errors = errors + 1;             // the byte of the last call
+last_b = b;
+last_dv = dv;
+last_er = er;
+```
+
+Check the reset too: it must rise at once, without waiting for an edge, and fall at the fourth rising edge after `rst` falls:
+
+```verilog
+#1 rst = 1'b1;
+#1 if (gmii_rst !== 1'b1) errors = errors + 1;     // at once
+#20 rst = 1'b0;
+for (n = 1; n <= 5; n = n + 1) begin
+    @(posedge clk);
+    #1;
+    if (gmii_rst !== (n < 4)) errors = errors + 1; // high after edges 1 to 3
+end
+```
+
+**The plan for your testbench.** The PHY's clock at 8 ns, `rgmii_byte`, and a checker that compares each byte, `rx_dv` and `rx_er` a cycle after it was sent. Send idle bytes, the preamble and SFD, a few data bytes whose nibbles differ, a byte with `RX_ER` inside the frame, then idle with `RX_ER` alone (a false carrier). Then test the reset: its rise without a clock edge and its release after exactly four edges.
+
+## Summary
+
+- RGMII carries the low nibble at the rising edge and the high nibble at the falling edge; one five-bit `iddr` takes the nibbles and the control wire.
+- `rx_ctl` is `RX_DV` at the rising edge and `RX_DV ^ RX_ER` at the falling edge, so it is steady unless there is an error; `rx_er` is the XOR of the two halves.
+- The MAC's receive clock is the PHY's clock.
+- `rx_rst_reg` gives the receive side a reset that starts at once and ends on its own clock.
+
+:::quiz
+Between frames a PHY reports a false carrier with `RX_DV` 0 and `RX_ER` 1. What does `rx_ctl` do in each half of the cycle, and what does `rgmii_rx_if` deliver?
+:::answer
+`rx_ctl` is 0 at the rising edge (`RX_DV`) and 1 at the falling edge (`0 ^ 1`). `mac_gmii_rx_dv` is 0 and `mac_gmii_rx_er` is `0 ^ 1 = 1`: an error outside a frame, which the receiver's IDLE ignores.
+:::
+
+@@ task
+Build `rgmii_rx_if`, the receive half of an RGMII interface at 1 Gbit/s. `iddr` from [[01-ddr-basics]] is compiled with your design.
+
+## The design
+
+Module `rgmii_rx_if`:
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `rst` | input | 1 | reset, from any clock |
+| `phy_rgmii_rx_clk` | input | 1 | the PHY's receive clock |
+| `phy_rgmii_rxd` | input | 4 | the data wires, a nibble at each edge |
+| `phy_rgmii_rx_ctl` | input | 1 | `RX_DV` at the rising edge, `RX_DV ^ RX_ER` at the falling edge |
+| `mac_gmii_rx_clk` | output | 1 | the clock for the MAC's receiver |
+| `mac_gmii_rx_rst` | output | 1 | the reset for the MAC's receiver |
+| `mac_gmii_rxd` | output | 8 | the byte |
+| `mac_gmii_rx_dv`, `mac_gmii_rx_er` | output | 1, 1 | the GMII flags |
+
+1. `mac_gmii_rx_clk` is `phy_rgmii_rx_clk`.
+2. An `iddr` named `data_iddr_inst`, `WIDTH` 5, takes `{phy_rgmii_rxd, phy_rgmii_rx_ctl}` on `phy_rgmii_rx_clk`. Its `q1` gives `{mac_gmii_rxd[3:0], rgmii_rx_ctl_1}` and its `q2` gives `{mac_gmii_rxd[7:4], rgmii_rx_ctl_2}`.
+3. `mac_gmii_rx_dv` is `rgmii_rx_ctl_1`; `mac_gmii_rx_er` is `rgmii_rx_ctl_1 ^ rgmii_rx_ctl_2`.
+4. `rx_rst_reg`, four bits, starts at `4'hf`. While `rst` is high it is `4'hf` at once, without waiting for an edge; on each rising edge of `mac_gmii_rx_clk` after that it shifts a zero in at the top. `mac_gmii_rx_rst` is `rx_rst_reg[0]`, so it falls at the fourth rising edge after `rst` falls.
+
+The learner's part is small; the weight of this problem is on the testbench.
+
+Why this module: it is how a frame from the KR260's PHY reaches your receiver.
+
+## The testbench
+
+Module `tb`. Play the PHY: drive each half of each byte a quarter of a cycle before its edge, and check every GMII byte and both flags a cycle later. Include an error inside a frame and a false carrier, and check the reset's rise and release. The planted bugs are:
+
+- an interface with the two nibbles swapped
+- an interface whose `rx_er` is the second half of `rx_ctl`, so every frame byte looks bad
+- an interface whose `rx_dv` is the second half of `rx_ctl`, which differs only when there is an error
+- an interface whose reset is released after two edges instead of four
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// the receive half of an RGMII interface at 1 Gbit/s: four wires on both edges of the PHY's
+// clock become a GMII byte per cycle
+module rgmii_rx_if (
+    input  wire       rst,
+
+    input  wire       phy_rgmii_rx_clk,
+    input  wire [3:0] phy_rgmii_rxd,
+    input  wire       phy_rgmii_rx_ctl,
+
+    output wire       mac_gmii_rx_clk,
+    output wire       mac_gmii_rx_rst,
+    output wire [7:0] mac_gmii_rxd,
+    output wire       mac_gmii_rx_dv,
+    output wire       mac_gmii_rx_er
+);
+
+// Your code here: the PHY's clock passed through, a five-bit iddr named data_iddr_inst for the
+// nibbles and rx_ctl, rx_dv and rx_er from the two halves of rx_ctl, and rx_rst_reg.
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// the receive half of an RGMII interface at 1 Gbit/s: four wires on both edges of the PHY's
+// clock become a GMII byte per cycle
+module rgmii_rx_if (
+    input  wire       rst,
+
+    input  wire       phy_rgmii_rx_clk,
+    input  wire [3:0] phy_rgmii_rxd,
+    input  wire       phy_rgmii_rx_ctl,
+
+    output wire       mac_gmii_rx_clk,
+    output wire       mac_gmii_rx_rst,
+    output wire [7:0] mac_gmii_rxd,
+    output wire       mac_gmii_rx_dv,
+    output wire       mac_gmii_rx_er
+);
+
+wire rgmii_rx_ctl_1;
+wire rgmii_rx_ctl_2;
+
+assign mac_gmii_rx_clk = phy_rgmii_rx_clk;
+
+iddr #(
+    .WIDTH(5)
+)
+data_iddr_inst (
+    .clk(phy_rgmii_rx_clk),
+    .d({phy_rgmii_rxd, phy_rgmii_rx_ctl}),
+    .q1({mac_gmii_rxd[3:0], rgmii_rx_ctl_1}),
+    .q2({mac_gmii_rxd[7:4], rgmii_rx_ctl_2})
+);
+
+assign mac_gmii_rx_dv = rgmii_rx_ctl_1;
+assign mac_gmii_rx_er = rgmii_rx_ctl_1 ^ rgmii_rx_ctl_2;
+
+// the receive side leaves reset four cycles of its own clock after rst falls
+reg [3:0] rx_rst_reg = 4'hf;
+assign mac_gmii_rx_rst = rx_rst_reg[0];
+
+always @(posedge mac_gmii_rx_clk or posedge rst) begin
+    if (rst) begin
+        rx_rst_reg <= 4'hf;
+    end else begin
+        rx_rst_reg <= {1'b0, rx_rst_reg[3:1]};
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk = 1'b0;           // the PHY's receive clock
+always #4 clk = ~clk;
+reg        rst = 1'b1;
+reg  [3:0] rxd = 4'd0;
+reg        rx_ctl = 1'b0;
+wire       gmii_clk, gmii_rst;
+wire [7:0] gmii_rxd;
+wire       gmii_rx_dv, gmii_rx_er;
+
+rgmii_rx_if dut (
+    .rst(rst),
+    .phy_rgmii_rx_clk(clk), .phy_rgmii_rxd(rxd), .phy_rgmii_rx_ctl(rx_ctl),
+    .mac_gmii_rx_clk(gmii_clk), .mac_gmii_rx_rst(gmii_rst),
+    .mac_gmii_rxd(gmii_rxd), .mac_gmii_rx_dv(gmii_rx_dv), .mac_gmii_rx_er(gmii_rx_er)
+);
+
+integer errors = 0;
+integer i, n;
+reg [7:0] last_b = 8'd0;         // the byte sent in the last call, checked in this one
+reg       last_dv = 1'b0, last_er = 1'b0;
+
+// one byte as the PHY sends it: called 2 ns before a rising edge, it drives the low nibble and
+// RX_DV, then 2 ns before the falling edge the high nibble and RX_DV ^ RX_ER. 2 ns after the
+// falling edge the byte sent in the last call is on the GMII side.
+task rgmii_byte;
+    input [7:0] b;
+    input dv, er;
+    begin
+        rxd = b[3:0];
+        rx_ctl = dv;
+        #4 rxd = b[7:4];
+        rx_ctl = dv ^ er;
+        #4;
+        if (gmii_rxd !== last_b || gmii_rx_dv !== last_dv || gmii_rx_er !== last_er) begin
+            $display("t=%0d ns: GMII %h dv %b er %b, expected %h %b %b", $time, gmii_rxd, gmii_rx_dv, gmii_rx_er,
+                     last_b, last_dv, last_er);
+            errors = errors + 1;
+        end
+        last_b = b;
+        last_dv = dv;
+        last_er = er;
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    #20 rst = 1'b0;
+    @(negedge clk);
+    #2;
+
+    // Story 1: idle, the preamble and the SFD, data whose nibbles differ, a byte with RX_ER
+    // inside the frame, idle again, and a false carrier (RX_ER alone). Swapped nibbles show on
+    // every data byte; an rx_er taken from the second half alone shows on every frame byte; an
+    // rx_dv taken from the second half shows on the two error bytes.
+    for (i = 0; i < 3; i = i + 1) rgmii_byte(8'h00, 1'b0, 1'b0);
+    for (i = 0; i < 7; i = i + 1) rgmii_byte(8'h55, 1'b1, 1'b0);
+    rgmii_byte(8'hD5, 1'b1, 1'b0);
+    for (i = 0; i < 6; i = i + 1) rgmii_byte(8'h12 + 8'h22 * i, 1'b1, 1'b0);
+    rgmii_byte(8'hC3, 1'b1, 1'b1);
+    rgmii_byte(8'h3C, 1'b1, 1'b0);
+    for (i = 0; i < 3; i = i + 1) rgmii_byte(8'h00, 1'b0, 1'b0);
+    rgmii_byte(8'h0E, 1'b0, 1'b1);
+    rgmii_byte(8'h00, 1'b0, 1'b0);
+    rgmii_byte(8'h00, 1'b0, 1'b0);
+
+    // Story 2: the reset. It rises without waiting for an edge, and falls after exactly four
+    // rising edges of the PHY's clock once rst is released.
+    #1 rst = 1'b1;
+    #1;
+    if (gmii_rst !== 1'b1) begin
+        $display("t=%0d ns: mac_gmii_rx_rst did not rise with rst", $time);
+        errors = errors + 1;
+    end
+    #20 rst = 1'b0;
+    for (n = 1; n <= 5; n = n + 1) begin
+        @(posedge clk);
+        #1;
+        if (gmii_rst !== (n < 4)) begin
+            $display("t=%0d ns: after %0d edges mac_gmii_rx_rst is %b", $time, n, gmii_rst);
+            errors = errors + 1;
+        end
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+One `iddr` does all the sampling, five bits at a time; two `assign`s undo the XOR of the control wire; the clock passes straight through; a four-bit shift register with an asynchronous set makes a reset that ends on the PHY's clock.
+
+The model testbench drives one byte per call to `rgmii_byte`, back to back, and checks the byte of the call before.
+
+- **Data bytes whose nibbles differ** catch the swapped nibbles. The preamble alone, `55`, cannot.
+- **Any good frame byte** catches the `rx_er` taken from the second half: `RX_DV ^ RX_ER` is 1 there.
+- **A byte with an error and a false carrier** catch the `rx_dv` taken from the second half: only when `RX_ER` is 1 do the two halves differ.
+- **Counting edges after the reset is released** catches the two-stage reset.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk = 1'b0;
+always #4 clk = ~clk;
+reg        rst = 1'b1;
+reg  [3:0] rxd = 4'd0;
+reg        rx_ctl = 1'b0;
+wire       gmii_clk, gmii_rst;
+wire [7:0] gmii_rxd;
+wire       gmii_rx_dv, gmii_rx_er;
+
+rgmii_rx_if dut (
+    .rst(rst),
+    .phy_rgmii_rx_clk(clk), .phy_rgmii_rxd(rxd), .phy_rgmii_rx_ctl(rx_ctl),
+    .mac_gmii_rx_clk(gmii_clk), .mac_gmii_rx_rst(gmii_rst),
+    .mac_gmii_rxd(gmii_rxd), .mac_gmii_rx_dv(gmii_rx_dv), .mac_gmii_rx_er(gmii_rx_er)
+);
+
+integer errors = 0;
+integer seed = 52;
+integer i, n, k;
+reg [7:0] last_b = 8'd0;
+reg       last_dv = 1'b0, last_er = 1'b0;
+reg [7:0] b;
+reg       dv, er;
+
+// one byte per call, back to back: called 2 ns before a rising edge; the byte of the last call
+// is checked 2 ns after the rising edge and 2 ns after the falling edge
+task rgmii_byte;
+    input [7:0] bb;
+    input dvv, err;
+    begin
+        rxd = bb[3:0];
+        rx_ctl = dvv;
+        #4;
+        check;
+        rxd = bb[7:4];
+        rx_ctl = dvv ^ err;
+        #4;
+        check;
+        last_b = bb;
+        last_dv = dvv;
+        last_er = err;
+    end
+endtask
+
+task check;
+    begin
+        if (gmii_clk !== clk || gmii_rxd !== last_b || gmii_rx_dv !== last_dv || gmii_rx_er !== last_er) begin
+            if (errors < 6) $display("t=%0d ns: GMII %h dv %b er %b, expected %h %b %b", $time, gmii_rxd, gmii_rx_dv,
+                                     gmii_rx_er, last_b, last_dv, last_er);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+// the reset: rst rises between edges and must reach mac_gmii_rx_rst at once; once rst falls,
+// mac_gmii_rx_rst stays high through three rising edges and falls at the fourth
+task reset_test;
+    input integer delay;          // where in the cycle rst falls
+    begin
+        #1 rst = 1'b1;
+        #1;
+        if (gmii_rst !== 1'b1) begin
+            if (errors < 6) $display("t=%0d ns: mac_gmii_rx_rst did not rise with rst", $time);
+            errors = errors + 1;
+        end
+        #(17 + delay) rst = 1'b0;
+        for (k = 1; k <= 6; k = k + 1) begin
+            @(posedge clk);
+            #1;
+            if (gmii_rst !== (k < 4)) begin
+                if (errors < 6) $display("t=%0d ns: %0d edges after rst fell, mac_gmii_rx_rst is %b", $time, k, gmii_rst);
+                errors = errors + 1;
+            end
+        end
+        @(negedge clk);
+        #2;
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    #20 rst = 1'b0;
+    repeat (6) @(posedge clk);
+    @(negedge clk);
+    #2;
+
+    // directed: idle, preamble, SFD, bytes with every nibble value in both halves, an error
+    // inside the frame, idle, a false carrier, and every dv/er combination
+    for (i = 0; i < 3; i = i + 1) rgmii_byte(8'h00, 1'b0, 1'b0);
+    for (i = 0; i < 7; i = i + 1) rgmii_byte(8'h55, 1'b1, 1'b0);
+    rgmii_byte(8'hD5, 1'b1, 1'b0);
+    for (i = 0; i < 16; i = i + 1) rgmii_byte({i[3:0], ~i[3:0]}, 1'b1, 1'b0);
+    rgmii_byte(8'hA6, 1'b1, 1'b1);
+    rgmii_byte(8'h6A, 1'b1, 1'b0);
+    rgmii_byte(8'h00, 1'b0, 1'b0);
+    rgmii_byte(8'h0E, 1'b0, 1'b1);
+    rgmii_byte(8'h0F, 1'b0, 1'b1);
+    rgmii_byte(8'h00, 1'b0, 1'b0);
+    rgmii_byte(8'h00, 1'b0, 1'b0);
+
+    // the reset, released at three places in the cycle
+    reset_test(0);
+    reset_test(2);
+    reset_test(5);
+    rgmii_byte(8'h00, 1'b0, 1'b0);
+    $dumpoff;
+
+    // random bytes with random flags
+    for (n = 0; n < 2000; n = n + 1) begin
+        b = $random(seed);
+        k = $unsigned($random(seed)) % 8;
+        dv = (k != 0 && k != 7);       // 0: idle, 7: false carrier, 1: an error in a frame
+        er = (k == 1 || k == 7);
+        rgmii_byte(b, dv, er);
+    end
+    rgmii_byte(8'h00, 1'b0, 1'b0);
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches", errors);
+    $finish;
+end
+
+endmodule
+
+@@ mutant The two nibbles are swapped
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// the receive half of an RGMII interface at 1 Gbit/s: four wires on both edges of the PHY's
+// clock become a GMII byte per cycle
+module rgmii_rx_if (
+    input  wire       rst,
+
+    input  wire       phy_rgmii_rx_clk,
+    input  wire [3:0] phy_rgmii_rxd,
+    input  wire       phy_rgmii_rx_ctl,
+
+    output wire       mac_gmii_rx_clk,
+    output wire       mac_gmii_rx_rst,
+    output wire [7:0] mac_gmii_rxd,
+    output wire       mac_gmii_rx_dv,
+    output wire       mac_gmii_rx_er
+);
+
+wire rgmii_rx_ctl_1;
+wire rgmii_rx_ctl_2;
+
+assign mac_gmii_rx_clk = phy_rgmii_rx_clk;
+
+iddr #(
+    .WIDTH(5)
+)
+data_iddr_inst (
+    .clk(phy_rgmii_rx_clk),
+    .d({phy_rgmii_rxd, phy_rgmii_rx_ctl}),
+    .q1({mac_gmii_rxd[7:4], rgmii_rx_ctl_1}),
+    .q2({mac_gmii_rxd[3:0], rgmii_rx_ctl_2})
+);
+
+assign mac_gmii_rx_dv = rgmii_rx_ctl_1;
+assign mac_gmii_rx_er = rgmii_rx_ctl_1 ^ rgmii_rx_ctl_2;
+
+// the receive side leaves reset four cycles of its own clock after rst falls
+reg [3:0] rx_rst_reg = 4'hf;
+assign mac_gmii_rx_rst = rx_rst_reg[0];
+
+always @(posedge mac_gmii_rx_clk or posedge rst) begin
+    if (rst) begin
+        rx_rst_reg <= 4'hf;
+    end else begin
+        rx_rst_reg <= {1'b0, rx_rst_reg[3:1]};
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant rx_er is the second half of rx_ctl, so every frame byte looks bad
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// the receive half of an RGMII interface at 1 Gbit/s: four wires on both edges of the PHY's
+// clock become a GMII byte per cycle
+module rgmii_rx_if (
+    input  wire       rst,
+
+    input  wire       phy_rgmii_rx_clk,
+    input  wire [3:0] phy_rgmii_rxd,
+    input  wire       phy_rgmii_rx_ctl,
+
+    output wire       mac_gmii_rx_clk,
+    output wire       mac_gmii_rx_rst,
+    output wire [7:0] mac_gmii_rxd,
+    output wire       mac_gmii_rx_dv,
+    output wire       mac_gmii_rx_er
+);
+
+wire rgmii_rx_ctl_1;
+wire rgmii_rx_ctl_2;
+
+assign mac_gmii_rx_clk = phy_rgmii_rx_clk;
+
+iddr #(
+    .WIDTH(5)
+)
+data_iddr_inst (
+    .clk(phy_rgmii_rx_clk),
+    .d({phy_rgmii_rxd, phy_rgmii_rx_ctl}),
+    .q1({mac_gmii_rxd[3:0], rgmii_rx_ctl_1}),
+    .q2({mac_gmii_rxd[7:4], rgmii_rx_ctl_2})
+);
+
+assign mac_gmii_rx_dv = rgmii_rx_ctl_1;
+assign mac_gmii_rx_er = rgmii_rx_ctl_2;
+
+// the receive side leaves reset four cycles of its own clock after rst falls
+reg [3:0] rx_rst_reg = 4'hf;
+assign mac_gmii_rx_rst = rx_rst_reg[0];
+
+always @(posedge mac_gmii_rx_clk or posedge rst) begin
+    if (rst) begin
+        rx_rst_reg <= 4'hf;
+    end else begin
+        rx_rst_reg <= {1'b0, rx_rst_reg[3:1]};
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant rx_dv is the second half of rx_ctl, which differs from the first only when there is an error
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// the receive half of an RGMII interface at 1 Gbit/s: four wires on both edges of the PHY's
+// clock become a GMII byte per cycle
+module rgmii_rx_if (
+    input  wire       rst,
+
+    input  wire       phy_rgmii_rx_clk,
+    input  wire [3:0] phy_rgmii_rxd,
+    input  wire       phy_rgmii_rx_ctl,
+
+    output wire       mac_gmii_rx_clk,
+    output wire       mac_gmii_rx_rst,
+    output wire [7:0] mac_gmii_rxd,
+    output wire       mac_gmii_rx_dv,
+    output wire       mac_gmii_rx_er
+);
+
+wire rgmii_rx_ctl_1;
+wire rgmii_rx_ctl_2;
+
+assign mac_gmii_rx_clk = phy_rgmii_rx_clk;
+
+iddr #(
+    .WIDTH(5)
+)
+data_iddr_inst (
+    .clk(phy_rgmii_rx_clk),
+    .d({phy_rgmii_rxd, phy_rgmii_rx_ctl}),
+    .q1({mac_gmii_rxd[3:0], rgmii_rx_ctl_1}),
+    .q2({mac_gmii_rxd[7:4], rgmii_rx_ctl_2})
+);
+
+assign mac_gmii_rx_dv = rgmii_rx_ctl_2;
+assign mac_gmii_rx_er = rgmii_rx_ctl_1 ^ rgmii_rx_ctl_2;
+
+// the receive side leaves reset four cycles of its own clock after rst falls
+reg [3:0] rx_rst_reg = 4'hf;
+assign mac_gmii_rx_rst = rx_rst_reg[0];
+
+always @(posedge mac_gmii_rx_clk or posedge rst) begin
+    if (rst) begin
+        rx_rst_reg <= 4'hf;
+    end else begin
+        rx_rst_reg <= {1'b0, rx_rst_reg[3:1]};
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The reset is released two edges after rst falls instead of four
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// the receive half of an RGMII interface at 1 Gbit/s: four wires on both edges of the PHY's
+// clock become a GMII byte per cycle
+module rgmii_rx_if (
+    input  wire       rst,
+
+    input  wire       phy_rgmii_rx_clk,
+    input  wire [3:0] phy_rgmii_rxd,
+    input  wire       phy_rgmii_rx_ctl,
+
+    output wire       mac_gmii_rx_clk,
+    output wire       mac_gmii_rx_rst,
+    output wire [7:0] mac_gmii_rxd,
+    output wire       mac_gmii_rx_dv,
+    output wire       mac_gmii_rx_er
+);
+
+wire rgmii_rx_ctl_1;
+wire rgmii_rx_ctl_2;
+
+assign mac_gmii_rx_clk = phy_rgmii_rx_clk;
+
+iddr #(
+    .WIDTH(5)
+)
+data_iddr_inst (
+    .clk(phy_rgmii_rx_clk),
+    .d({phy_rgmii_rxd, phy_rgmii_rx_ctl}),
+    .q1({mac_gmii_rxd[3:0], rgmii_rx_ctl_1}),
+    .q2({mac_gmii_rxd[7:4], rgmii_rx_ctl_2})
+);
+
+assign mac_gmii_rx_dv = rgmii_rx_ctl_1;
+assign mac_gmii_rx_er = rgmii_rx_ctl_1 ^ rgmii_rx_ctl_2;
+
+// the receive side leaves reset four cycles of its own clock after rst falls
+reg [3:0] rx_rst_reg = 4'hf;
+assign mac_gmii_rx_rst = rx_rst_reg[0];
+
+always @(posedge mac_gmii_rx_clk or posedge rst) begin
+    if (rst) begin
+        rx_rst_reg <= 4'hf;
+    end else begin
+        rx_rst_reg <= {2'b00, rx_rst_reg[3:2]};
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+One `iddr` for five wires, two `assign`s for the flags, one for the clock, and a shift register with an asynchronous set for the reset.
+
+@@ hint
+`iddr #(.WIDTH(5)) data_iddr_inst (.clk(phy_rgmii_rx_clk), .d({phy_rgmii_rxd, phy_rgmii_rx_ctl}), .q1({mac_gmii_rxd[3:0], rgmii_rx_ctl_1}), .q2({mac_gmii_rxd[7:4], rgmii_rx_ctl_2}));` For the reset: `always @(posedge mac_gmii_rx_clk or posedge rst)`.
+
+For the testbench: let `rgmii_byte` work with delays, 2 ns before each edge, so that bytes follow one another without a gap. Make the two nibbles of every data byte different, and send one byte with `RX_ER` both inside a frame and outside one.
+
+@@ hint
+```verilog
+reg [3:0] rx_rst_reg = 4'hf;
+assign mac_gmii_rx_rst = rx_rst_reg[0];
+
+always @(posedge mac_gmii_rx_clk or posedge rst) begin
+    if (rst) begin
+        rx_rst_reg <= 4'hf;
+    end else begin
+        rx_rst_reg <= {1'b0, rx_rst_reg[3:1]};
+    end
+end
+```

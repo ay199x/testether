@@ -1,0 +1,46 @@
+{
+ "name": "steady",
+ "order": 2,
+ "title": "Steady",
+ "about": "64-byte datagrams at a fixed rate: 10, 50, 90 and 100 percent of the line rate. At 100 percent each frame follows the one before after the shortest gap, 12 idle bytes.",
+ "pattern": "load",
+ "sizes": [
+  [
+   64,
+   1
+  ]
+ ],
+ "clock": {
+  "rx_ppm": -5,
+  "rx_phase_ns": 1.37
+ },
+ "seed": 1,
+ "quick": 3000,
+ "full": 10000,
+ "variants": [
+  {
+   "key": "10",
+   "label": "10 percent",
+   "load": 0.1
+  },
+  {
+   "key": "50",
+   "label": "50 percent",
+   "load": 0.5
+  },
+  {
+   "key": "90",
+   "label": "90 percent",
+   "load": 0.9
+  },
+  {
+   "key": "100",
+   "label": "100 percent",
+   "load": 1.0
+  }
+ ],
+ "why": {
+  "baseline": "At every rate up to 100 percent the core keeps up with 64-byte frames: each module is done with a frame before the next one comes, so no datagram waits for another, and the delays stay within one clock of the floor (1850.0 to 1858.0 ns at 100 percent, the shortest gap). There is no tail.",
+  "fast": "506.0 ns for every packet at every rate, as when alone: its transmitter is free whenever an echo starts."
+ }
+}

@@ -1,0 +1,820 @@
+@@ meta
+title: State machines in two blocks
+top: sfd_detect
+clock: clk
+source: rtl/axis_gmii_rx.v runs its receiver as state_reg and state_next, with STATE_IDLE waiting for the D5 byte, defaults at the top of its always @* block and the reset at the end of its clocked block.
+
+@@ lesson
+## Remembering what came before
+
+Every Ethernet frame on the wire starts with seven bytes of `55`, the **preamble**, followed by one byte of `D5`, the **start frame delimiter** or SFD. The byte after the `D5` is the first byte of the frame. A receiver gets one byte every 8 ns and has to say "the frame starts now" at exactly the right one.
+
+Checking for `D5` alone is not enough, because `D5` can appear anywhere inside a frame. So try remembering the byte before:
+
+```verilog
+reg [7:0] prev = 8'h00;
+
+always @(posedge clk)
+    if (valid) prev <= data;
+
+assign found = valid && prev == 8'h55 && data == 8'hD5;
+```
+
+This finds the start of a clean frame. Now let a frame carry the two bytes `55 D5` somewhere in its payload, which any data can. `found` fires again in the middle of the frame. One byte of history cannot tell "I am in the preamble" from "I am in the middle of a frame". What you need is a register that says *where you are*.
+
+## A register that says where you are
+
+That register is the **state** of a **state machine**. Give each value a name with `localparam`, so that nobody has to remember that 2 means "inside a frame":
+
+```verilog
+localparam [1:0]
+    STATE_IDLE     = 2'd0,   // waiting for a 55
+    STATE_PREAMBLE = 2'd1,   // seen one or more 55
+    STATE_FRAME    = 2'd2;   // after the D5, until valid drops
+
+reg [1:0] state_reg = STATE_IDLE, state_next;
+reg       found_reg = 1'b0,       found_next;
+```
+
+Each register comes as a pair. `state_reg` is the flip-flops: the state *now*. `state_next` is plain logic: the state *after the next clock edge*. The same goes for `found`. This is how every module in verilog-ethernet is written, and you will write it that way from here on.
+
+## One block decides, one block remembers
+
+The pair splits the machine into two blocks. The combinational block looks at the inputs and the current state and decides the next values:
+
+```verilog
+always @* begin
+    state_next = STATE_IDLE;   // defaults first
+    found_next = 1'b0;
+    case (state_reg)
+        STATE_PREAMBLE: begin
+            if (valid && data == 8'h55) begin
+                state_next = STATE_PREAMBLE;
+            end else if (valid && data == 8'hD5) begin
+                found_next = 1'b1;
+                state_next = STATE_FRAME;
+            end
+        end
+        // STATE_IDLE and STATE_FRAME follow the same pattern
+    endcase
+end
+```
+
+The clocked block does nothing but copy the decision into the flip-flops on each edge:
+
+```verilog
+always @(posedge clk) begin
+    state_reg <= state_next;
+    found_reg <= found_next;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        found_reg <= 1'b0;
+    end
+end
+```
+
+Here is the start of a frame, cycle by cycle, with I, P and F for the three states. Each byte is taken on the rising edge at the end of its cycle, so the state changes one cycle after the byte that caused it. Watch `found`: it is high in the cycle after the `D5`, because it comes out of a flip-flop.
+
+```wave
+clk    pppppppp
+valid  01111110
+data   x======x 12 55 55 D5 7A 3C
+state  =..=.=.. I P F
+found  0....10.
+```
+
+## Why the defaults come first
+
+Leave out the default line for `state_next` and look at the `PREAMBLE` case again. When the byte is neither `55` nor `D5`, no line assigns `state_next`. The tools must then build something that keeps the old value of a combinational signal, and that is a **latch**: a memory that nobody asked for, with timing that nobody checks. With the default at the top, every path through the block assigns every signal, so there is nothing to remember. A missing case simply falls back to `STATE_IDLE`, which here is exactly the rule: a wrong byte restarts the search.
+
+> **Rule:** every signal assigned in an `always @*` block gets a value on the first lines of that block, before any `if` or `case`.
+
+## Why the reset comes last
+
+Inside a clocked block, when two nonblocking assignments hit the same register, the last one wins. Put the reset at the end and it overrides everything above it. That has a useful side effect: you reset only what must start at a known value. The state and `found` must; a data register that is always written before it is read does not need a reset, and leaving it out saves logic. In `rtl/axis_gmii_rx.v` the `if (rst)` block at the bottom resets the state and the valid flags, but not the data.
+
+## Make typos loud
+
+Verilog has a dangerous habit. Use a name that was never declared, in a port connection or on the left of an `assign`, and it quietly creates a one-bit wire of that name:
+
+```verilog
+assign fuond = found_reg;   // a typo: a new wire called fuond
+```
+
+It compiles, and `found` floats at `z`. Every file in verilog-ethernet turns this habit off:
+
+```verilog
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// the module goes here
+
+`resetall
+```
+
+With `` `default_nettype none `` the typo is an error that names the line. The `` `resetall `` at each end keeps those settings from leaking into the next file. Write your designs this way from now on.
+
+## Testing a pulse
+
+A one-cycle output is easy to miss and easy to see twice. Check it on every cycle, not just once. A task that sends one byte and then checks `found` makes that cheap:
+
+```verilog
+task send;
+    input [7:0] value;
+    input       expect_found;
+    begin
+        data = value;
+        valid = 1'b1;
+        @(negedge clk);
+        if (found !== expect_found) begin
+            $display("t=%0d ns: sent %h, found = %b, expected %b", $time, value, found, expect_found);
+            errors = errors + 1;
+        end
+    end
+endtask
+```
+
+The byte goes out on a falling edge, the design takes it on the rising edge, and on the next falling edge `found` says what the design made of it. Now the interesting cases are one line each: a `D5` with no preamble, a payload that contains `55 D5`, a preamble broken by a wrong byte, and a second frame after a gap.
+
+**The plan for your testbench.** From the shell: the clock, reset, `data` and `valid`, the instance, and the `send` task above. After reset, tell short stories one byte at a time, with each byte's expected `found` written next to it: a `D5` with no preamble, a proper `55 55 D5` followed by a payload that carries `55 55 D5` again, a preamble broken by a wrong byte, and a second frame after a gap. Each planted bug in the task fails exactly one of those stories.
+
+## Summary
+
+- A state machine is a state register plus logic that decides the next state.
+- Write each register as a `_reg` and `_next` pair: one `always @*` block decides, one clocked block copies.
+- Give every signal a default at the top of the combinational block, so no latch can form.
+- Put the reset at the end of the clocked block, and reset only what needs it.
+- Start every design with `` `default_nettype none `` and end it with `` `resetall ``.
+
+:::quiz
+Why does `found` rise one cycle after the `D5` byte is on the input, and not in the same cycle?
+:::answer
+`found` comes from `found_reg`, a flip-flop. The decision `found_next = 1` is made while the `D5` is on the input, and the flip-flop takes it on that clock edge, so the output shows it during the following cycle.
+:::
+
+:::quiz
+A frame carries the payload bytes `55 55 D5`. Which state is the machine in when they arrive, and what happens?
+:::answer
+It is in `STATE_FRAME`, which only leaves when `valid` goes low. The bytes are payload, and `found` stays low.
+:::
+
+@@ task
+Build `sfd_detect`, which watches a byte stream and says when a frame starts.
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk` | input | 1 | clock, one byte per cycle |
+| `rst` | input | 1 | synchronous reset, active high |
+| `data` | input | 8 | the byte on the line |
+| `valid` | input | 1 | high when `data` holds a byte |
+| `found` | output | 1 | high for one cycle when a frame starts |
+
+1. On each rising edge where `valid` is high, `data` holds the next byte. While `valid` is low there is no byte.
+2. A frame starts with one or more bytes of `55` followed directly by a `D5`, all with `valid` high.
+3. `found` is high for exactly one clock cycle: the cycle after the rising edge that took the `D5`.
+4. After that `D5` the frame is under way. Nothing is detected until `valid` has been low for at least one cycle.
+5. A byte other than `55` or `D5` during the preamble ends the search; the machine waits for the next `55`.
+6. `valid` going low during the preamble also ends the search.
+7. While `rst` is high on a rising edge, the machine goes back to waiting for a `55` and `found` goes low.
+
+Use `state_reg` and `state_next` with the three states named in the starter, one `always @*` block with defaults, and one clocked block with the reset at the end.
+
+Why this module: the MAC receiver in stage 4 is this state machine with more states. Getting the start of the frame right is the first thing it does.
+
+## The testbench
+
+Module `tb`. Check `found` on every cycle. The planted bugs are:
+
+- a machine with no frame state, so that `55 D5` inside a payload is found again
+- a machine that accepts a `D5` with no `55` before it
+- a machine that stays in the preamble when a wrong byte arrives
+- a machine that never leaves the frame state, so that only the first frame is found
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module sfd_detect (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire [7:0] data,
+    input  wire       valid,
+    output wire       found
+);
+
+localparam [1:0]
+    STATE_IDLE     = 2'd0,
+    STATE_PREAMBLE = 2'd1,
+    STATE_FRAME    = 2'd2;
+
+// Your code here: state_reg and state_next, found_reg and found_next,
+// an always @* block with defaults, and a clocked block with the reset at the end.
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module sfd_detect (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire [7:0] data,
+    input  wire       valid,
+    output wire       found
+);
+
+localparam [1:0]
+    STATE_IDLE     = 2'd0,
+    STATE_PREAMBLE = 2'd1,
+    STATE_FRAME    = 2'd2;
+
+reg [1:0] state_reg = STATE_IDLE, state_next;
+reg       found_reg = 1'b0,       found_next;
+
+assign found = found_reg;
+
+always @* begin
+    state_next = STATE_IDLE;
+    found_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            if (valid && data == 8'h55) begin
+                state_next = STATE_PREAMBLE;
+            end
+        end
+        STATE_PREAMBLE: begin
+            if (valid && data == 8'h55) begin
+                state_next = STATE_PREAMBLE;
+            end else if (valid && data == 8'hD5) begin
+                found_next = 1'b1;
+                state_next = STATE_FRAME;
+            end
+        end
+        STATE_FRAME: begin
+            if (valid) begin
+                state_next = STATE_FRAME;
+            end
+        end
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    found_reg <= found_next;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        found_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk   = 1'b0;
+reg        rst   = 1'b0;
+reg  [7:0] data  = 8'h00;
+reg        valid = 1'b0;
+wire       found;
+
+integer errors = 0;
+integer i;
+
+sfd_detect dut (
+    .clk(clk),
+    .rst(rst),
+    .data(data),
+    .valid(valid),
+    .found(found)
+);
+
+always #4 clk = ~clk;
+
+// one byte out on a falling edge; found is checked on the next one
+task send;
+    input [7:0] value;
+    input       expect_found;
+    begin
+        data = value;
+        valid = 1'b1;
+        @(negedge clk);
+        if (found !== expect_found) begin
+            $display("t=%0d ns: sent %h, found = %b, expected %b", $time, value, found, expect_found);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+task gap;
+    begin
+        valid = 1'b0;
+        data = 8'h00;
+        @(negedge clk);
+        if (found !== 1'b0) begin
+            $display("t=%0d ns: gap, found = %b, expected 0", $time, found);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+task preamble;
+    begin
+        for (i = 0; i < 7; i = i + 1)
+            send(8'h55, 1'b0);
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    @(negedge clk);
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+
+    // a D5 with no 55 before it
+    send(8'hD5, 1'b0);
+    gap;
+
+    // a frame whose payload carries 55 55 D5: found once, at the real SFD
+    preamble;
+    send(8'hD5, 1'b1);
+    send(8'h55, 1'b0);
+    send(8'h55, 1'b0);
+    send(8'hD5, 1'b0);
+    send(8'h7A, 1'b0);
+    gap;
+
+    // a second frame after the gap: the machine must have left the frame state
+    preamble;
+    send(8'hD5, 1'b1);
+    send(8'h3C, 1'b0);
+    gap;
+
+    // a preamble broken by a wrong byte is not a start
+    send(8'h55, 1'b0);
+    send(8'h55, 1'b0);
+    send(8'h12, 1'b0);
+    send(8'hD5, 1'b0);
+    gap;
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The three states are the three things the machine has to know: whether it has seen part of a preamble, and whether a frame is already under way. `STATE_FRAME` is the one that the one-byte history in the lesson was missing. Because the defaults come first, every "anything else" path falls back to `STATE_IDLE`, which is rule 5 and rule 6 for free.
+
+The model testbench is four short stories, each aimed at one planted bug:
+
+- **A lone `D5`** catches the machine that accepts a `D5` from idle.
+- **`55 55 D5` inside a payload** catches the machine without a frame state. The pattern is right after the real SFD, so a machine that went back to idle would find it.
+- **A second frame** catches the machine that never leaves the frame state. One frame is not enough to see it.
+- **`55 55 12 D5`** catches the machine that stays in the preamble on a wrong byte.
+
+`send` checks `found` after every byte, so a pulse that comes a cycle late, or twice, fails too.
+
+> **For advanced readers:** `rtl/axis_gmii_rx.v` does not count or even check the `55` bytes. Its idle state waits for a `D5` while `gmii_rx_dv` is high, because the PHY may swallow part of the preamble, and a byte with `gmii_rx_er` high is an error whatever it holds.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk   = 1'b0;
+reg        rst   = 1'b0;
+reg  [7:0] data  = 8'h00;
+reg        valid = 1'b0;
+wire       found;
+
+integer errors = 0;
+integer checks = 0;
+integer i;
+integer seed = 6;
+
+sfd_detect dut (
+    .clk(clk),
+    .rst(rst),
+    .data(data),
+    .valid(valid),
+    .found(found)
+);
+
+always #4 clk = ~clk;
+
+// Model, written with two flags instead of states: have_pre says that one or more
+// 55 bytes came last, in_frame that a D5 after them has been taken and valid has
+// not dropped since.
+reg have_pre = 1'b0;
+reg in_frame = 1'b0;
+reg model    = 1'b0;
+
+always @(posedge clk) begin
+    model <= 1'b0;
+    if (rst) begin
+        have_pre <= 1'b0;
+        in_frame <= 1'b0;
+    end else if (!valid) begin
+        have_pre <= 1'b0;
+        in_frame <= 1'b0;
+    end else if (!in_frame) begin
+        if (data == 8'h55) begin
+            have_pre <= 1'b1;
+        end else if (data == 8'hD5 && have_pre) begin
+            model    <= 1'b1;
+            in_frame <= 1'b1;
+            have_pre <= 1'b0;
+        end else begin
+            have_pre <= 1'b0;
+        end
+    end
+end
+
+// compare on every falling edge
+always @(negedge clk) begin
+    checks = checks + 1;
+    if (found !== model) begin
+        if (errors < 6)
+            $display("t=%0d ns: rst = %b, valid = %b, data = %h, found = %b, expected %b",
+                     $time, rst, valid, data, found, model);
+        errors = errors + 1;
+    end
+end
+
+task byte_in;
+    input [7:0] value;
+    begin
+        data = value;
+        valid = 1'b1;
+        @(negedge clk);
+    end
+endtask
+
+task gap;
+    begin
+        valid = 1'b0;
+        data = 8'hxx;
+        @(negedge clk);
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    @(negedge clk);
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+
+    // directed: a lone D5, then garbage
+    byte_in(8'hD5);
+    byte_in(8'h00);
+    byte_in(8'hD5);
+    gap;
+
+    // directed: a clean frame whose payload holds 55 D5 twice
+    for (i = 0; i < 7; i = i + 1) byte_in(8'h55);
+    byte_in(8'hD5);
+    byte_in(8'h55);
+    byte_in(8'hD5);
+    byte_in(8'h55);
+    byte_in(8'h55);
+    byte_in(8'hD5);
+    gap;
+
+    // directed: a second frame after a one-cycle gap, then a third with a short preamble
+    for (i = 0; i < 7; i = i + 1) byte_in(8'h55);
+    byte_in(8'hD5);
+    byte_in(8'h42);
+    gap;
+    byte_in(8'h55);
+    byte_in(8'hD5);
+    gap;
+
+    // directed: broken preambles, by a wrong byte and by valid dropping
+    byte_in(8'h55);
+    byte_in(8'h55);
+    byte_in(8'h12);
+    byte_in(8'hD5);
+    byte_in(8'h55);
+    gap;
+    byte_in(8'hD5);
+    gap;
+
+    // directed: reset in the middle of a frame, then a new frame with no gap
+    byte_in(8'h55);
+    byte_in(8'hD5);
+    byte_in(8'h99);
+    rst = 1'b1;
+    byte_in(8'h99);
+    rst = 1'b0;
+    byte_in(8'h55);
+    byte_in(8'hD5);
+    gap;
+
+    // random: bytes that are often 55 or D5, with gaps
+    for (i = 0; i < 3000; i = i + 1) begin
+        case ($unsigned($random(seed)) % 10)
+            0, 1, 2, 3: data = 8'h55;
+            4, 5:       data = 8'hD5;
+            default:    data = $random(seed);
+        endcase
+        valid = ($unsigned($random(seed)) % 8) != 0;
+        @(negedge clk);
+    end
+    gap;
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches in %0d checks", errors, checks);
+    $finish;
+end
+
+endmodule
+
+@@ mutant No frame state: after the D5 the machine goes back to idle, so 55 D5 inside a payload is found again
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module sfd_detect (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire [7:0] data,
+    input  wire       valid,
+    output wire       found
+);
+
+localparam [1:0]
+    STATE_IDLE     = 2'd0,
+    STATE_PREAMBLE = 2'd1,
+    STATE_FRAME    = 2'd2;
+
+reg [1:0] state_reg = STATE_IDLE, state_next;
+reg       found_reg = 1'b0,       found_next;
+
+assign found = found_reg;
+
+always @* begin
+    state_next = STATE_IDLE;
+    found_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            if (valid && data == 8'h55) begin
+                state_next = STATE_PREAMBLE;
+            end
+        end
+        STATE_PREAMBLE: begin
+            if (valid && data == 8'h55) begin
+                state_next = STATE_PREAMBLE;
+            end else if (valid && data == 8'hD5) begin
+                found_next = 1'b1;
+                state_next = STATE_IDLE;
+            end
+        end
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    found_reg <= found_next;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        found_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant A D5 is accepted straight from idle, with no 55 before it
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module sfd_detect (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire [7:0] data,
+    input  wire       valid,
+    output wire       found
+);
+
+localparam [1:0]
+    STATE_IDLE     = 2'd0,
+    STATE_PREAMBLE = 2'd1,
+    STATE_FRAME    = 2'd2;
+
+reg [1:0] state_reg = STATE_IDLE, state_next;
+reg       found_reg = 1'b0,       found_next;
+
+assign found = found_reg;
+
+always @* begin
+    state_next = STATE_IDLE;
+    found_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            if (valid && data == 8'h55) begin
+                state_next = STATE_PREAMBLE;
+            end else if (valid && data == 8'hD5) begin
+                found_next = 1'b1;
+                state_next = STATE_FRAME;
+            end
+        end
+        STATE_PREAMBLE: begin
+            if (valid && data == 8'h55) begin
+                state_next = STATE_PREAMBLE;
+            end else if (valid && data == 8'hD5) begin
+                found_next = 1'b1;
+                state_next = STATE_FRAME;
+            end
+        end
+        STATE_FRAME: begin
+            if (valid) begin
+                state_next = STATE_FRAME;
+            end
+        end
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    found_reg <= found_next;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        found_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant A wrong byte inside the preamble does not end the search: the machine stays in the preamble state
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module sfd_detect (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire [7:0] data,
+    input  wire       valid,
+    output wire       found
+);
+
+localparam [1:0]
+    STATE_IDLE     = 2'd0,
+    STATE_PREAMBLE = 2'd1,
+    STATE_FRAME    = 2'd2;
+
+reg [1:0] state_reg = STATE_IDLE, state_next;
+reg       found_reg = 1'b0,       found_next;
+
+assign found = found_reg;
+
+always @* begin
+    state_next = STATE_IDLE;
+    found_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            if (valid && data == 8'h55) begin
+                state_next = STATE_PREAMBLE;
+            end
+        end
+        STATE_PREAMBLE: begin
+            if (valid && data == 8'hD5) begin
+                found_next = 1'b1;
+                state_next = STATE_FRAME;
+            end else if (valid) begin
+                state_next = STATE_PREAMBLE;
+            end
+        end
+        STATE_FRAME: begin
+            if (valid) begin
+                state_next = STATE_FRAME;
+            end
+        end
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    found_reg <= found_next;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        found_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The frame state never ends: valid going low does not return to idle, so only the first frame is found
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module sfd_detect (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire [7:0] data,
+    input  wire       valid,
+    output wire       found
+);
+
+localparam [1:0]
+    STATE_IDLE     = 2'd0,
+    STATE_PREAMBLE = 2'd1,
+    STATE_FRAME    = 2'd2;
+
+reg [1:0] state_reg = STATE_IDLE, state_next;
+reg       found_reg = 1'b0,       found_next;
+
+assign found = found_reg;
+
+always @* begin
+    state_next = STATE_IDLE;
+    found_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            if (valid && data == 8'h55) begin
+                state_next = STATE_PREAMBLE;
+            end
+        end
+        STATE_PREAMBLE: begin
+            if (valid && data == 8'h55) begin
+                state_next = STATE_PREAMBLE;
+            end else if (valid && data == 8'hD5) begin
+                found_next = 1'b1;
+                state_next = STATE_FRAME;
+            end
+        end
+        STATE_FRAME: begin
+            state_next = STATE_FRAME;
+        end
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    found_reg <= found_next;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        found_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+Three states are enough: waiting for a `55`, inside the preamble, inside the frame. Write down, for each state, what each kind of byte (and a gap) does.
+
+@@ hint
+With `state_next = STATE_IDLE;` as the default, you only write the cases that go somewhere else: idle to preamble on a `55`, preamble to preamble on a `55`, preamble to frame on a `D5` (and `found_next = 1`), frame to frame while `valid` is high. For the testbench: check `found` after every byte, and give each planted bug its own short story: a lone `D5`, `55 D5` inside a payload, a second frame, and `55 55 12 D5`.
+
+@@ hint
+The `STATE_PREAMBLE` case is in the lesson. The other two are:
+
+```verilog
+STATE_IDLE:  if (valid && data == 8'h55) state_next = STATE_PREAMBLE;
+STATE_FRAME: if (valid)                  state_next = STATE_FRAME;
+```
+
+The clocked block copies `state_next` and `found_next`, with `if (rst)` at the end.

@@ -1,0 +1,1023 @@
+@@ meta
+title: Real packets in, a capture out
+top: eth_swap
+clock: clk
+design: given
+time_limit: 3ms
+uses: 01-eth-axis-rx, 02-eth-axis-tx
+source: eth_axis_rx and eth_axis_tx back to back; verilog-ethernet's own testbenches (tb/*/test_*.py) build their frames with scapy, as tools/frames.py does here.
+
+@@ lesson
+## Frames you did not type
+
+Every frame in your testbenches so far was typed in by hand, byte by byte, or made up by `$random`. Neither is a real packet. A real UDP datagram has an IPv4 header checksum and a UDP checksum that a typo silently breaks, and from stage 8 on your modules check those checksums. You need frames that are right by construction, and a way to look at what your design sends back with the same tool network engineers use, Wireshark.
+
+Two scripts in the course's `tools` folder do the work outside the simulator. `tools/frames.py` builds Ethernet, ARP, IPv4 and UDP frames with correct checksums. The course checks it against scapy, a widely used packet library, byte for byte. `tools/pcap.py` converts between frames and **captures**, the `.pcap` files that Wireshark and tcpdump read and write. The bridge between them and your testbench is a plain text file.
+
+## The hex format
+
+The file has one byte per line, as three hex digits. The low eight bits are the byte. Bit 8 is set on the last byte of each frame, so the file carries `tlast` along with the data. This problem gives you `in_frames.hex`, five real frames. The first is the board's ARP reply to the PC, and it starts like this:
+
+```
+002
+000
+000
+000
+000
+001
+```
+
+That is `02:00:00:00:00:01`, the PC's address, at the front of a frame that goes to it. The 42nd line of the file is `164`: bit 8 set, byte `64`, the last byte of the PC's address 192.168.1.100 at the end of the ARP reply.
+
+## Reading it: $readmemh
+
+**`$readmemh`** reads a hex file into a memory, one line per entry:
+
+```verilog
+reg [8:0] in_mem [0:4095];
+integer n_in;
+
+$readmemh("in_frames.hex", in_mem);
+n_in = 0;
+while (in_mem[n_in] !== 9'bx) n_in = n_in + 1;
+```
+
+The memory is larger than any file you will give it, and the entries the file does not fill stay `x`. That is how the loop finds the end: `9'bx` is nine unknown bits, and the first entry that is still all `x` is one past the last byte. Icarus prints a warning that the file has fewer words than the memory. It is expected here, and harmless.
+
+Sending the file is your sender loop with one change: data and `tlast` both come from the entry.
+
+```verilog
+for (i = 0; i < n_in; i = i + 1) begin
+    @(negedge clk);
+    s_axis_tvalid = 1'b1;
+    s_axis_tdata = in_mem[i][7:0];
+    s_axis_tlast = in_mem[i][8];
+    @(posedge clk);
+    while (!s_axis_tready) @(posedge clk);
+end
+```
+
+## Writing it: $fopen, $fwrite, $fclose
+
+The other direction writes what the design sends into a file of the same form. **`$fopen`** opens a file and returns a handle, an integer, and `"w"` starts the file empty. **`$fwrite`** writes formatted text to the handle the way `$display` writes to the screen, without adding a line end. **`$fclose`** finishes the file, so that everything written reaches the disk.
+
+```verilog
+fd = $fopen("out_frames.hex", "w");     // at the start
+...
+$fclose(fd);                            // after the last frame, before $finish
+```
+
+Between the two, one block writes every byte the design hands over:
+
+```verilog
+always @(posedge clk) begin
+    if (m_axis_tvalid && m_axis_tready) begin
+        $fwrite(fd, "%03x\n", {m_axis_tlast, m_axis_tdata});
+    end
+end
+```
+
+`%03x` prints three hex digits with leading zeros, and `\n` ends the line.
+
+When your testbench writes `out_frames.hex`, Run my testbench turns it into a capture and offers **Download capture (.pcap)** under the result. Open it in Wireshark, and every frame is decoded field by field. Running it on the given design shows your five frames coming back. If you run a simulator yourself, outside the site, `python tools/pcap.py to-pcap out_frames.hex out.pcap` makes the same capture.
+
+## The design under test
+
+The design is given: **`eth_swap`**, your `eth_axis_rx` and `eth_axis_tx` back to back, with the two addresses crossed in between. Each frame goes back where it came from, the simplest echo there is, one layer below the UDP echo of stage 10. The planted bugs are in that wiring. The weight of this problem is entirely on the testbench.
+
+## Checking it against the input
+
+The expected output follows from the input: the same frames, with bytes 0 to 5 and 6 to 11 swapped. Find each frame's length from the bit 8 flags, then compare byte by byte:
+
+```verilog
+for (k = 0; k < len; k = k + 1) begin
+    if (k < 6) want = in_mem[start + k + 6];
+    else if (k < 12) want = in_mem[start + k - 6];
+    else want = in_mem[start + k];
+    if (out_mem[start + k] !== want) errors = errors + 1;
+end
+```
+
+`out_mem` is filled by the same block that writes the file. The ninth bit takes part in the comparison, so a frame that ends in the wrong place fails too.
+
+> **In the real code:** verilog-ethernet's own testbenches, such as `tb/eth_axis_rx/test_eth_axis_rx.py`, are written in Python: cocotb drives the simulator, and scapy builds the frames and reads them back. A file of hex bytes does the same job in plain Verilog, with nothing to install.
+
+Both scripts also work for testbenches you run yourself, outside the site: `python tools/frames.py udp --payload hello -o my.hex` makes a frame, and `python tools/pcap.py to-hex capture.pcap my.hex` turns a capture from Wireshark into a hex file.
+
+## Testing it
+
+**The plan for your testbench.** Read `in_frames.hex` and count its bytes. Open `out_frames.hex`, and record every output byte both in the file and in `out_mem`. Send all five frames while the output is not always ready, for example `m_axis_tready = (i % 7) != 3` as each byte goes in. Wait, close the file, then check that as many bytes came out as went in and that every frame is its input with the addresses swapped. Keep a time-out. Then run it, download the capture and look at it in Wireshark.
+
+## Summary
+
+- `tools/frames.py` builds real frames, and `tools/pcap.py` turns hex files into captures and back.
+- The hex format is one byte per line, with bit 8 marking the last byte of a frame.
+- `$readmemh` reads such a file into a memory; the unfilled entries stay `x` and mark the end.
+- `$fopen`, `$fwrite` and `$fclose` write one, and Run my testbench offers it as a capture.
+
+:::quiz
+Your checker compares only the low eight bits of each byte. Which of the planted bugs could it miss, and which would it still catch?
+:::answer
+None of the three planted bugs changes where a frame ends, so all three would still be caught. But a design that moved `tlast` would pass: the bytes would match while the frames were cut in the wrong places. Comparing all nine bits catches that too.
+:::
+
+@@ task
+The design, `eth_swap`, is given and correct: it sends every frame back with its destination and source addresses swapped. Write the testbench. It reads `in_frames.hex`, sends its frames, writes what comes out to `out_frames.hex`, and checks it.
+
+## The design
+
+Module `eth_swap`:
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk`, `rst` | input | 1, 1 | clock and synchronous reset |
+| `s_axis_tdata`, `s_axis_tvalid`, `s_axis_tready`, `s_axis_tlast`, `s_axis_tuser` | in, in, out, in, in | 8, 1, 1, 1, 1 | frames in |
+| `m_axis_tdata`, `m_axis_tvalid`, `m_axis_tready`, `m_axis_tlast`, `m_axis_tuser` | out, out, in, out, out | 8, 1, 1, 1, 1 | the same frames out, addresses swapped |
+
+1. Every frame comes out with bytes 0 to 5 and 6 to 11 swapped, and everything else unchanged.
+2. `in_frames.hex` holds five frames: an ARP reply, the running UDP packet, a UDP datagram with 64 bytes of payload, a frame of type `88B5`, and a UDP datagram with one byte of payload. One byte per line, three hex digits, bit 8 set on the last byte of each frame.
+
+Why this problem: from here on, the problems check real packets with real checksums, and you can look at what your design sends in Wireshark.
+
+## The testbench
+
+Module `tb`. Read the file with `$readmemh`, write `out_frames.hex` with `$fopen`, `$fwrite` and `$fclose`, check every output frame against its input frame with the addresses swapped, then download the capture. The planted bugs are:
+
+- a design that copies the source address into both address fields
+- a design that sends every frame with type `0800`
+- a design that takes payload bytes from `eth_axis_rx` whether or not `eth_axis_tx` is ready for them
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// Sends every frame back where it came from: the header is taken apart, the two addresses
+// change places, and the frame is put back together.
+module eth_swap (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+wire        hdr_valid, hdr_ready;
+wire [47:0] dest_mac, src_mac;
+wire [15:0] eth_type;
+wire [7:0]  pay_tdata;
+wire        pay_tvalid, pay_tready, pay_tlast, pay_tuser;
+
+eth_axis_rx rx_inst (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_axis_tdata), .s_axis_tvalid(s_axis_tvalid), .s_axis_tready(s_axis_tready),
+    .s_axis_tlast(s_axis_tlast), .s_axis_tuser(s_axis_tuser),
+    .m_eth_hdr_valid(hdr_valid), .m_eth_hdr_ready(hdr_ready),
+    .m_eth_dest_mac(dest_mac), .m_eth_src_mac(src_mac), .m_eth_type(eth_type),
+    .m_eth_payload_axis_tdata(pay_tdata), .m_eth_payload_axis_tvalid(pay_tvalid),
+    .m_eth_payload_axis_tready(pay_tready), .m_eth_payload_axis_tlast(pay_tlast),
+    .m_eth_payload_axis_tuser(pay_tuser),
+    .busy(), .error_header_early_termination()
+);
+
+eth_axis_tx tx_inst (
+    .clk(clk), .rst(rst),
+    .s_eth_hdr_valid(hdr_valid), .s_eth_hdr_ready(hdr_ready),
+    .s_eth_dest_mac(src_mac), .s_eth_src_mac(dest_mac), .s_eth_type(eth_type),
+    .s_eth_payload_axis_tdata(pay_tdata), .s_eth_payload_axis_tvalid(pay_tvalid),
+    .s_eth_payload_axis_tready(pay_tready), .s_eth_payload_axis_tlast(pay_tlast),
+    .s_eth_payload_axis_tuser(pay_tuser),
+    .m_axis_tdata(m_axis_tdata), .m_axis_tvalid(m_axis_tvalid), .m_axis_tready(m_axis_tready),
+    .m_axis_tlast(m_axis_tlast), .m_axis_tuser(m_axis_tuser),
+    .busy()
+);
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// Sends every frame back where it came from: the header is taken apart, the two addresses
+// change places, and the frame is put back together.
+module eth_swap (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+wire        hdr_valid, hdr_ready;
+wire [47:0] dest_mac, src_mac;
+wire [15:0] eth_type;
+wire [7:0]  pay_tdata;
+wire        pay_tvalid, pay_tready, pay_tlast, pay_tuser;
+
+eth_axis_rx rx_inst (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_axis_tdata), .s_axis_tvalid(s_axis_tvalid), .s_axis_tready(s_axis_tready),
+    .s_axis_tlast(s_axis_tlast), .s_axis_tuser(s_axis_tuser),
+    .m_eth_hdr_valid(hdr_valid), .m_eth_hdr_ready(hdr_ready),
+    .m_eth_dest_mac(dest_mac), .m_eth_src_mac(src_mac), .m_eth_type(eth_type),
+    .m_eth_payload_axis_tdata(pay_tdata), .m_eth_payload_axis_tvalid(pay_tvalid),
+    .m_eth_payload_axis_tready(pay_tready), .m_eth_payload_axis_tlast(pay_tlast),
+    .m_eth_payload_axis_tuser(pay_tuser),
+    .busy(), .error_header_early_termination()
+);
+
+eth_axis_tx tx_inst (
+    .clk(clk), .rst(rst),
+    .s_eth_hdr_valid(hdr_valid), .s_eth_hdr_ready(hdr_ready),
+    .s_eth_dest_mac(src_mac), .s_eth_src_mac(dest_mac), .s_eth_type(eth_type),
+    .s_eth_payload_axis_tdata(pay_tdata), .s_eth_payload_axis_tvalid(pay_tvalid),
+    .s_eth_payload_axis_tready(pay_tready), .s_eth_payload_axis_tlast(pay_tlast),
+    .s_eth_payload_axis_tuser(pay_tuser),
+    .m_axis_tdata(m_axis_tdata), .m_axis_tvalid(m_axis_tvalid), .m_axis_tready(m_axis_tready),
+    .m_axis_tlast(m_axis_tlast), .m_axis_tuser(m_axis_tuser),
+    .busy()
+);
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk = 1'b0;
+reg        rst = 1'b1;
+reg  [7:0] s_axis_tdata = 8'd0;
+reg        s_axis_tvalid = 1'b0;
+reg        s_axis_tlast = 1'b0;
+wire       s_axis_tready;
+wire [7:0] m_axis_tdata;
+wire       m_axis_tvalid;
+reg        m_axis_tready = 1'b1;
+wire       m_axis_tlast;
+wire       m_axis_tuser;
+
+eth_swap dut (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_axis_tdata), .s_axis_tvalid(s_axis_tvalid), .s_axis_tready(s_axis_tready),
+    .s_axis_tlast(s_axis_tlast), .s_axis_tuser(1'b0),
+    .m_axis_tdata(m_axis_tdata), .m_axis_tvalid(m_axis_tvalid), .m_axis_tready(m_axis_tready),
+    .m_axis_tlast(m_axis_tlast), .m_axis_tuser(m_axis_tuser)
+);
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer i, n_in, start, len, f, k, want;
+
+// the frames to send, one byte per entry, bit 8 set on the last byte of each frame
+reg [8:0] in_mem [0:4095];
+// what came out, in the same form
+reg [8:0] out_mem [0:4095];
+integer   n_out = 0;
+integer   fd;
+
+always @(posedge clk) begin
+    if (m_axis_tvalid && m_axis_tready) begin
+        out_mem[n_out] = {m_axis_tlast, m_axis_tdata};
+        $fwrite(fd, "%03x\n", {m_axis_tlast, m_axis_tdata});
+        n_out = n_out + 1;
+    end
+end
+
+task fail_if;
+    input bad;
+    input [8*60-1:0] what;
+    begin
+        if (bad) begin
+            errors = errors + 1;
+            if (errors <= 6) $display("t=%0d ns: frame %0d: %0s", $time, f, what);
+        end
+    end
+endtask
+
+initial begin
+    #200000;
+    $display("t=%0d ns: the design stopped passing frames", $time);
+    $display("TEST FAILED: timed out");
+    $finish;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    $readmemh("in_frames.hex", in_mem);
+    n_in = 0;
+    while (in_mem[n_in] !== 9'bx) n_in = n_in + 1;
+    fd = $fopen("out_frames.hex", "w");
+    repeat (4) @(posedge clk);
+    @(negedge clk) rst = 1'b0;
+
+    // every byte of the file, frame after frame; the output is not always ready
+    for (i = 0; i < n_in; i = i + 1) begin
+        @(negedge clk);
+        s_axis_tvalid = 1'b1;
+        s_axis_tdata = in_mem[i][7:0];
+        s_axis_tlast = in_mem[i][8];
+        m_axis_tready = (i % 7) != 3;
+        @(posedge clk);
+        while (!s_axis_tready) @(posedge clk);
+    end
+    @(negedge clk);
+    s_axis_tvalid = 1'b0;
+    s_axis_tlast = 1'b0;
+    m_axis_tready = 1'b1;
+    repeat (100) @(posedge clk);
+    $fclose(fd);
+
+    // each frame must come back the same length, with the two addresses swapped
+    fail_if(n_out != n_in, "as many bytes out as in");
+    start = 0;
+    f = 0;
+    while (start < n_in) begin
+        len = 1;
+        while (!in_mem[start + len - 1][8]) len = len + 1;
+        for (k = 0; k < len; k = k + 1) begin
+            if (k < 6) want = in_mem[start + k + 6];          // the source becomes the destination
+            else if (k < 12) want = in_mem[start + k - 6];    // and the destination the source
+            else want = in_mem[start + k];
+            fail_if(out_mem[start + k] !== want, "a byte differs from the swapped frame");
+        end
+        start = start + len;
+        f = f + 1;
+    end
+    $display("%0d frames checked; the capture is in out_frames.hex", f);
+
+    if (errors == 0) $display("TEST PASSED");
+    else $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The expected output is computed from the input itself, so the testbench needs no table of frames: whatever `in_frames.hex` holds, each frame must come back the same length with its first twelve bytes swapped in two halves.
+
+- **Copying the source into both fields** shows in bytes 6 to 11 of every frame.
+- **The type forced to `0800`** shows only in the frames that are not IPv4: the ARP reply and the `88B5` frame. A testbench with only UDP frames misses it.
+- **The payload taken regardless of `eth_axis_tx`** loses the first payload bytes of every frame, because `eth_axis_tx` keeps its payload input closed while it sends the header. The design stops making progress, and the time-out ends the run.
+
+Run the model testbench and download the capture: Wireshark shows the ARP reply going to the board, then the four other frames, each back to its sender.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk = 1'b0;
+reg        rst = 1'b1;
+reg  [7:0] s_axis_tdata = 8'd0;
+reg        s_axis_tvalid = 1'b0;
+reg        s_axis_tlast = 1'b0;
+reg        s_axis_tuser = 1'b0;
+wire       s_axis_tready;
+wire [7:0] m_axis_tdata;
+wire       m_axis_tvalid;
+reg        m_axis_tready = 1'b1;
+wire       m_axis_tlast;
+wire       m_axis_tuser;
+
+eth_swap dut (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_axis_tdata), .s_axis_tvalid(s_axis_tvalid), .s_axis_tready(s_axis_tready),
+    .s_axis_tlast(s_axis_tlast), .s_axis_tuser(s_axis_tuser),
+    .m_axis_tdata(m_axis_tdata), .m_axis_tvalid(m_axis_tvalid), .m_axis_tready(m_axis_tready),
+    .m_axis_tlast(m_axis_tlast), .m_axis_tuser(m_axis_tuser)
+);
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer seed = 605;
+integer i, k, n_in, start, len, f;
+reg     gaps = 1'b0, random_ready = 1'b0;
+
+// every frame sent, in the file's format, then the frames as they must come back
+reg [8:0] mem [0:65535];
+integer   n_mem = 0;
+reg [9:0] exp [0:65535];      // {tuser, tlast, tdata}
+integer   exp_wr = 0, exp_rd = 0;
+reg       bad;
+reg [7:0] rb;
+
+task expect_frame;            // mem[start .. start+len-1] as it must come back
+    begin
+        for (k = 0; k < len; k = k + 1) begin
+            if (k < 6) exp[exp_wr] = {bad && k == len - 1, mem[start + k + 6][8], mem[start + k + 6][7:0]};
+            else if (k < 12) exp[exp_wr] = {bad && k == len - 1, mem[start + k - 6][8], mem[start + k - 6][7:0]};
+            else exp[exp_wr] = {bad && k == len - 1, mem[start + k]};
+            exp_wr = exp_wr + 1;
+        end
+    end
+endtask
+
+task send_frame;              // mem[start .. start+len-1]
+    begin
+        for (k = 0; k < len; k = k + 1) begin
+            while (gaps && ($unsigned($random(seed)) % 4 == 0)) begin
+                @(negedge clk);
+                s_axis_tvalid = 1'b0;
+            end
+            @(negedge clk);
+            s_axis_tvalid = 1'b1;
+            s_axis_tdata = mem[start + k][7:0];
+            s_axis_tlast = mem[start + k][8];
+            s_axis_tuser = bad && (k == len - 1);
+            @(posedge clk);
+            while (!s_axis_tready) @(posedge clk);
+        end
+        @(negedge clk);
+        s_axis_tvalid = 1'b0;
+        s_axis_tlast = 1'b0;
+        s_axis_tuser = 1'b0;
+    end
+endtask
+
+always @(posedge clk) begin
+    if (!rst && m_axis_tvalid && m_axis_tready) begin
+        if (exp_rd >= exp_wr) begin
+            errors = errors + 1;
+            if (errors <= 6) $display("t=%0d ns: a byte came out that no frame explains", $time);
+        end else begin
+            if ({m_axis_tuser, m_axis_tlast, m_axis_tdata} !== exp[exp_rd]) begin
+                errors = errors + 1;
+                if (errors <= 6)
+                    $display("t=%0d ns: output byte %0d is %h (tlast %b), expected %h (tlast %b)", $time, exp_rd,
+                             m_axis_tdata, m_axis_tlast, exp[exp_rd][7:0], exp[exp_rd][8]);
+            end
+            exp_rd = exp_rd + 1;
+        end
+    end
+end
+
+always @(negedge clk) begin
+    if (random_ready) m_axis_tready = ($unsigned($random(seed)) % 3) != 0;
+    else m_axis_tready = 1'b1;
+end
+
+initial begin
+    #2000000;
+    $display("t=%0d ns: the design stopped passing frames", $time);
+    $display("TEST FAILED: timed out");
+    $finish;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    $readmemh("in_frames.hex", mem);
+    n_in = 0;
+    while (mem[n_in] !== 9'bx) n_in = n_in + 1;
+    n_mem = n_in;
+    repeat (4) @(posedge clk);
+    @(negedge clk) rst = 1'b0;
+
+    // the frames of in_frames.hex, every ready high
+    bad = 1'b0;
+    start = 0;
+    while (start < n_in) begin
+        len = 1;
+        while (!mem[start + len - 1][8]) len = len + 1;
+        expect_frame;
+        send_frame;
+        start = start + len;
+    end
+    repeat (100) @(posedge clk);
+
+    // the same frames with the output not always ready, then random frames, some marked bad
+    $dumpoff;
+    random_ready = 1'b1;
+    start = 0;
+    while (start < n_in) begin
+        len = 1;
+        while (!mem[start + len - 1][8]) len = len + 1;
+        expect_frame;
+        send_frame;
+        start = start + len;
+    end
+    gaps = 1'b1;
+    for (f = 0; f < 100; f = f + 1) begin
+        start = n_mem;
+        len = 15 + $unsigned($random(seed)) % 90;
+        for (i = 0; i < len; i = i + 1) begin
+            rb = $random(seed);
+            mem[start + i] = {i == len - 1, rb};
+        end
+        n_mem = n_mem + len;
+        bad = ($unsigned($random(seed)) % 8) == 0;
+        expect_frame;
+        send_frame;
+    end
+    bad = 1'b0;
+    random_ready = 1'b0;
+    repeat (200) @(posedge clk);
+
+    if (exp_rd != exp_wr) begin
+        errors = errors + 1;
+        $display("%0d of %0d bytes came out", exp_rd, exp_wr);
+    end
+    if (errors == 0) $display("TEST PASSED");
+    else $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ data in_frames.hex
+002
+000
+000
+000
+000
+001
+002
+000
+000
+000
+000
+000
+008
+006
+000
+001
+008
+000
+006
+004
+000
+002
+002
+000
+000
+000
+000
+000
+0c0
+0a8
+001
+080
+002
+000
+000
+000
+000
+001
+0c0
+0a8
+001
+164
+002
+000
+000
+000
+000
+000
+002
+000
+000
+000
+000
+001
+008
+000
+045
+000
+000
+01f
+000
+000
+040
+000
+040
+011
+0b6
+099
+0c0
+0a8
+001
+064
+0c0
+0a8
+001
+080
+004
+0d2
+004
+0d2
+000
+00b
+090
+099
+068
+065
+179
+002
+000
+000
+000
+000
+000
+002
+000
+000
+000
+000
+001
+008
+000
+045
+000
+000
+05c
+000
+000
+040
+000
+040
+011
+0b6
+05c
+0c0
+0a8
+001
+064
+0c0
+0a8
+001
+080
+0c3
+050
+004
+0d2
+000
+048
+0c8
+0fc
+030
+031
+032
+033
+034
+035
+036
+037
+038
+039
+03a
+03b
+03c
+03d
+03e
+03f
+040
+041
+042
+043
+044
+045
+046
+047
+048
+049
+04a
+04b
+04c
+04d
+04e
+04f
+050
+051
+052
+053
+054
+055
+056
+057
+058
+059
+05a
+05b
+05c
+05d
+05e
+05f
+060
+061
+062
+063
+064
+065
+066
+067
+068
+069
+06a
+06b
+06c
+06d
+06e
+16f
+002
+000
+000
+000
+000
+000
+002
+000
+000
+000
+000
+001
+088
+0b5
+045
+074
+068
+065
+072
+042
+069
+074
+073
+020
+074
+065
+073
+074
+020
+066
+072
+061
+06d
+165
+002
+000
+000
+000
+000
+000
+002
+000
+000
+000
+000
+001
+008
+000
+045
+000
+000
+01d
+000
+000
+040
+000
+040
+011
+0b6
+09b
+0c0
+0a8
+001
+064
+0c0
+0a8
+001
+080
+004
+0d2
+004
+0d2
+000
+009
+051
+003
+121
+
+@@ mutant The source address is copied into both address fields
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// Sends every frame back where it came from: the header is taken apart, the two addresses
+// change places, and the frame is put back together.
+module eth_swap (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+wire        hdr_valid, hdr_ready;
+wire [47:0] dest_mac, src_mac;
+wire [15:0] eth_type;
+wire [7:0]  pay_tdata;
+wire        pay_tvalid, pay_tready, pay_tlast, pay_tuser;
+
+eth_axis_rx rx_inst (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_axis_tdata), .s_axis_tvalid(s_axis_tvalid), .s_axis_tready(s_axis_tready),
+    .s_axis_tlast(s_axis_tlast), .s_axis_tuser(s_axis_tuser),
+    .m_eth_hdr_valid(hdr_valid), .m_eth_hdr_ready(hdr_ready),
+    .m_eth_dest_mac(dest_mac), .m_eth_src_mac(src_mac), .m_eth_type(eth_type),
+    .m_eth_payload_axis_tdata(pay_tdata), .m_eth_payload_axis_tvalid(pay_tvalid),
+    .m_eth_payload_axis_tready(pay_tready), .m_eth_payload_axis_tlast(pay_tlast),
+    .m_eth_payload_axis_tuser(pay_tuser),
+    .busy(), .error_header_early_termination()
+);
+
+eth_axis_tx tx_inst (
+    .clk(clk), .rst(rst),
+    .s_eth_hdr_valid(hdr_valid), .s_eth_hdr_ready(hdr_ready),
+    .s_eth_dest_mac(src_mac), .s_eth_src_mac(src_mac), .s_eth_type(eth_type),
+    .s_eth_payload_axis_tdata(pay_tdata), .s_eth_payload_axis_tvalid(pay_tvalid),
+    .s_eth_payload_axis_tready(pay_tready), .s_eth_payload_axis_tlast(pay_tlast),
+    .s_eth_payload_axis_tuser(pay_tuser),
+    .m_axis_tdata(m_axis_tdata), .m_axis_tvalid(m_axis_tvalid), .m_axis_tready(m_axis_tready),
+    .m_axis_tlast(m_axis_tlast), .m_axis_tuser(m_axis_tuser),
+    .busy()
+);
+
+endmodule
+
+`resetall
+
+@@ mutant Every frame goes out with type 0800
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// Sends every frame back where it came from: the header is taken apart, the two addresses
+// change places, and the frame is put back together.
+module eth_swap (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+wire        hdr_valid, hdr_ready;
+wire [47:0] dest_mac, src_mac;
+wire [15:0] eth_type;
+wire [7:0]  pay_tdata;
+wire        pay_tvalid, pay_tready, pay_tlast, pay_tuser;
+
+eth_axis_rx rx_inst (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_axis_tdata), .s_axis_tvalid(s_axis_tvalid), .s_axis_tready(s_axis_tready),
+    .s_axis_tlast(s_axis_tlast), .s_axis_tuser(s_axis_tuser),
+    .m_eth_hdr_valid(hdr_valid), .m_eth_hdr_ready(hdr_ready),
+    .m_eth_dest_mac(dest_mac), .m_eth_src_mac(src_mac), .m_eth_type(eth_type),
+    .m_eth_payload_axis_tdata(pay_tdata), .m_eth_payload_axis_tvalid(pay_tvalid),
+    .m_eth_payload_axis_tready(pay_tready), .m_eth_payload_axis_tlast(pay_tlast),
+    .m_eth_payload_axis_tuser(pay_tuser),
+    .busy(), .error_header_early_termination()
+);
+
+eth_axis_tx tx_inst (
+    .clk(clk), .rst(rst),
+    .s_eth_hdr_valid(hdr_valid), .s_eth_hdr_ready(hdr_ready),
+    .s_eth_dest_mac(src_mac), .s_eth_src_mac(dest_mac), .s_eth_type(16'h0800),
+    .s_eth_payload_axis_tdata(pay_tdata), .s_eth_payload_axis_tvalid(pay_tvalid),
+    .s_eth_payload_axis_tready(pay_tready), .s_eth_payload_axis_tlast(pay_tlast),
+    .s_eth_payload_axis_tuser(pay_tuser),
+    .m_axis_tdata(m_axis_tdata), .m_axis_tvalid(m_axis_tvalid), .m_axis_tready(m_axis_tready),
+    .m_axis_tlast(m_axis_tlast), .m_axis_tuser(m_axis_tuser),
+    .busy()
+);
+
+endmodule
+
+`resetall
+
+@@ mutant Payload bytes are taken from eth_axis_rx whether or not eth_axis_tx is ready for them
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// Sends every frame back where it came from: the header is taken apart, the two addresses
+// change places, and the frame is put back together.
+module eth_swap (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] s_axis_tdata,
+    input  wire       s_axis_tvalid,
+    output wire       s_axis_tready,
+    input  wire       s_axis_tlast,
+    input  wire       s_axis_tuser,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    input  wire       m_axis_tready,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser
+);
+
+wire        hdr_valid, hdr_ready;
+wire [47:0] dest_mac, src_mac;
+wire [15:0] eth_type;
+wire [7:0]  pay_tdata;
+wire        pay_tvalid, pay_tready, pay_tlast, pay_tuser;
+
+eth_axis_rx rx_inst (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_axis_tdata), .s_axis_tvalid(s_axis_tvalid), .s_axis_tready(s_axis_tready),
+    .s_axis_tlast(s_axis_tlast), .s_axis_tuser(s_axis_tuser),
+    .m_eth_hdr_valid(hdr_valid), .m_eth_hdr_ready(hdr_ready),
+    .m_eth_dest_mac(dest_mac), .m_eth_src_mac(src_mac), .m_eth_type(eth_type),
+    .m_eth_payload_axis_tdata(pay_tdata), .m_eth_payload_axis_tvalid(pay_tvalid),
+    .m_eth_payload_axis_tready(1'b1), .m_eth_payload_axis_tlast(pay_tlast),
+    .m_eth_payload_axis_tuser(pay_tuser),
+    .busy(), .error_header_early_termination()
+);
+
+eth_axis_tx tx_inst (
+    .clk(clk), .rst(rst),
+    .s_eth_hdr_valid(hdr_valid), .s_eth_hdr_ready(hdr_ready),
+    .s_eth_dest_mac(src_mac), .s_eth_src_mac(dest_mac), .s_eth_type(eth_type),
+    .s_eth_payload_axis_tdata(pay_tdata), .s_eth_payload_axis_tvalid(pay_tvalid),
+    .s_eth_payload_axis_tready(pay_tready), .s_eth_payload_axis_tlast(pay_tlast),
+    .s_eth_payload_axis_tuser(pay_tuser),
+    .m_axis_tdata(m_axis_tdata), .m_axis_tvalid(m_axis_tvalid), .m_axis_tready(m_axis_tready),
+    .m_axis_tlast(m_axis_tlast), .m_axis_tuser(m_axis_tuser),
+    .busy()
+);
+
+endmodule
+
+`resetall
+
+@@ hint
+Four parts: read and count the file, a block that records and writes every output byte, a sender loop over the file, and a checker that walks the frames.
+
+@@ hint
+Find each frame's length by moving forward until an entry has bit 8 set: `while (!in_mem[start + len - 1][8]) len = len + 1;` starting from `len = 1`.
+
+For the testbench: a frame that is not IPv4 is what catches the type forced to `0800`; `in_frames.hex` has two.
+
+@@ hint
+```verilog
+initial begin
+    $readmemh("in_frames.hex", in_mem);
+    n_in = 0;
+    while (in_mem[n_in] !== 9'bx) n_in = n_in + 1;
+    fd = $fopen("out_frames.hex", "w");
+    ...
+    $fclose(fd);
+end
+```

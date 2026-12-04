@@ -1,0 +1,164 @@
+@@ meta
+title: Fixture: an inverter
+top: inv8
+clock: none
+source: none; this problem exists for the tests.
+
+@@ lesson
+## Why this problem exists
+
+The tests need a small problem whose design a later problem can use. This one inverts eight bits.
+
+## Summary
+
+- `out` is `~in`.
+
+:::quiz
+What is `~8'h0f`?
+:::answer
+`8'hf0`.
+:::
+
+@@ task
+Build `inv8`: an 8-bit input `in` and an 8-bit output `out`, with `out` equal to `~in`.
+
+The planted bugs are: a design that copies `in` to `out`, one whose bit 0 is stuck at 1, and one
+whose bit 7 is stuck at 1.
+
+@@ starter design
+`timescale 1ns / 1ps
+
+module inv8 (
+    input  wire [7:0] in,
+    output wire [7:0] out
+);
+
+// Your code here.
+
+endmodule
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`timescale 1ns / 1ps
+
+module inv8 (
+    input  wire [7:0] in,
+    output wire [7:0] out
+);
+
+assign out = ~in;
+
+endmodule
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg  [7:0] in;
+wire [7:0] out;
+integer errors = 0;
+integer i;
+
+inv8 dut (.in(in), .out(out));
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    // every input value: each stuck bit shows up on half of them
+    for (i = 0; i < 256; i = i + 1) begin
+        in = i;
+        #1;
+        if (out !== (8'hff ^ in)) errors = errors + 1;
+    end
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+One `assign`. The model testbench tries every input, which is what catches a stuck bit.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg  [7:0] in;
+wire [7:0] out;
+reg  [7:0] expected;
+integer errors = 0;
+integer i;
+
+inv8 dut (.in(in), .out(out));
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    for (i = 0; i < 256; i = i + 1) begin
+        in = i;
+        expected = 8'd255 - i[7:0];
+        #1;
+        if (out !== expected) begin
+            if (errors < 6)
+                $display("t=%0t ns: in = %h, out = %h, expected %h", $time, in, out, expected);
+            errors = errors + 1;
+        end
+    end
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches", errors);
+    $finish;
+end
+
+endmodule
+
+@@ mutant Copies in to out without inverting it
+`timescale 1ns / 1ps
+
+module inv8 (
+    input  wire [7:0] in,
+    output wire [7:0] out
+);
+
+assign out = in;
+
+endmodule
+
+@@ mutant Bit 0 of out is stuck at 1
+`timescale 1ns / 1ps
+
+module inv8 (
+    input  wire [7:0] in,
+    output wire [7:0] out
+);
+
+assign out = {~in[7:1], 1'b1};
+
+endmodule
+
+@@ mutant Bit 7 of out is stuck at 1
+`timescale 1ns / 1ps
+
+module inv8 (
+    input  wire [7:0] in,
+    output wire [7:0] out
+);
+
+assign out = {1'b1, ~in[6:0]};
+
+endmodule
+
+@@ hint
+One operator does it.
+
+@@ hint
+`~` inverts every bit. For the testbench: a stuck bit only shows on inputs where that bit should be 0.
+
+@@ hint
+`assign out = ~in;`

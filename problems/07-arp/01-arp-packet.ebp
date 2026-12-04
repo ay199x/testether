@@ -1,0 +1,1134 @@
+@@ meta
+title: The 28 bytes of an ARP packet
+top: arp_parse
+clock: clk
+source: the field assignments of rtl/arp_eth_rx.v (its _HEADER_FIELD_ lines), without the Ethernet header, the handshakes and the checks, which the next problem adds.
+
+@@ lesson
+## Who has 192.168.1.128?
+
+The PC wants to send the running packet to 192.168.1.128. Its network card does not deliver IP addresses; it delivers Ethernet frames, and a frame needs a destination MAC address. The PC knows the board's IP address because you typed it in. It does not know the board's MAC address. So before the first UDP datagram, it broadcasts a question to every station on the cable: *who has 192.168.1.128? Tell 192.168.1.100.* The board must answer: *192.168.1.128 is at 02:00:00:00:00:00.*
+
+That exchange is the **Address Resolution Protocol**, ARP. Its packets ride in Ethernet frames of type `0806`, the ones `eth_demux2` sends to its ARP side. This stage builds verilog-ethernet's `arp` module, which answers such questions and asks them itself, and it starts with the packet.
+
+## The 28 bytes
+
+Here is the PC's question, the payload of the running ARP request, as it leaves `eth_axis_rx`:
+
+```
+00 01 08 00 06 04 00 01
+02 00 00 00 00 01 C0 A8 01 64
+00 00 00 00 00 00 C0 A8 01 80
+```
+
+In order: the **hardware type** `0001` (Ethernet), the **protocol type** `0800` (IPv4), the lengths of the two kinds of address, `06` and `04`, and the **operation** `0001`, a request (`0002` is a reply). Then four addresses: the sender's MAC address and IPv4 address, and the target's MAC address and IPv4 address. The target's MAC address is all zeros, because it is exactly what the PC does not know.
+
+ARP was designed for any kind of network and any kind of protocol address, which is why it carries the types and the lengths. On Ethernet with IPv4 they are always the same, and a receiver can check them.
+
+## Reading it into fields
+
+You know the method from `eth_axis_rx`: a counter, `ptr_reg`, says which byte this is, and a `case` puts each byte into its field, most significant byte first:
+
+```verilog
+case (ptr_reg)
+    5'd0:  m_arp_htype_next[15:8] = s_axis_tdata;
+    5'd1:  m_arp_htype_next[7:0]  = s_axis_tdata;
+    ...
+    5'd8:  m_arp_sha_next[47:40]  = s_axis_tdata;
+    ...
+    5'd27: m_arp_tpa_next[7:0]    = s_axis_tdata;
+    default: ;
+endcase
+```
+
+Twenty-eight bytes need a 5-bit counter. The fields cover the bytes without a gap: two each for the types and the operation, one each for the lengths, six for each MAC address and four for each IPv4 address.
+
+## The padding
+
+The request is 42 bytes, with the Ethernet header. A frame on Ethernet must carry at least 60, so the PC's MAC adds 18 zero bytes before the FCS, and your receiver passes them on, because it cannot know they are padding. After `eth_axis_rx`, the ARP payload is 46 bytes long: the packet and then the padding.
+
+So the counter must stop at 28. If it kept counting, a 5-bit counter would wrap after byte 31 and the padding would land on `ptr_reg` 0 to 13, overwriting the types, the lengths and the sender's address with zeros:
+
+```verilog
+if (ptr_reg != 5'd28) ptr_next = ptr_reg + 5'd1;
+```
+
+At 28 it stays, and every byte after the packet goes nowhere, because the `case` has no entry for 28.
+
+## When the packet is complete
+
+The end of the frame decides. If byte 27 has been read, in this cycle or before, the packet is complete and `m_valid` pulses for one cycle; if the frame ended earlier, there is no packet. Either way the counter starts over:
+
+```verilog
+if (s_axis_tlast) begin
+    m_valid_next = (ptr_reg >= 5'd27);
+    ptr_next = 5'd0;
+end
+```
+
+Why `>= 27` and not `== 28`? Because the last byte of an unpadded packet is byte 27 itself: `ptr_reg` is 27 while it is read, and the `case` puts it into place in the same cycle. The fields keep their values after the pulse, so the module that uses them can read them at leisure.
+
+> **In the real code:** `rtl/arp_eth_rx.v`, the next problem, reads the 28 bytes the same way, with a macro for the field assignments, and adds what this warm-up leaves out: the Ethernet header in front, a ready signal, and checks.
+
+## Testing it
+
+The running request is a good first frame, because you know every field. Keep it as one 224-bit number and unpack it into bytes:
+
+```verilog
+request = 224'h0001_0800_06_04_0001_020000000001_C0A80164_000000000000_C0A80180;
+for (k = 0; k < 28; k = k + 1) frame[k] = request[223 - 8 * k -: 8];
+```
+
+`-:` is the indexed part-select counting downwards: `[223 - 8 * k -: 8]` is the 8 bits from bit `223 - 8k` down, byte `k` from the top. Count `m_valid` pulses in an `always` block, as in the last stage, so that you can check "no packet" as well as "one packet".
+
+**The plan for your testbench.** First the request padded to 46 bytes with zeros, as the MAC delivers it: one packet, and every field as above, the target 192.168.1.128 last. Then the request cut to 27 bytes: no packet. Then the request again, 28 bytes without padding: a second packet, which shows that the counter started over after the short frame.
+
+## Summary
+
+- ARP finds the MAC address that belongs to an IPv4 address: a broadcast request, and a reply from the owner.
+- The packet has 28 bytes: two types, two lengths, the operation, and the sender's and target's MAC and IPv4 addresses.
+- Frames are padded to 60 bytes, so 18 bytes of padding follow the packet; the counter stops at 28 and ignores them.
+- The packet is complete if byte 27 was read before the end of the frame.
+
+:::quiz
+The board receives a request whose target IPv4 address is 192.168.1.50. What should it do, and which field tells it?
+:::answer
+Nothing: the question is about another station. The target IPv4 address, `m_arp_tpa`, is not the board's own, 192.168.1.128.
+:::
+
+@@ task
+Finish `arp_parse`. The starter has the ports, the registers, the defaults of the combinational block and the clocked block. Write what happens to each byte.
+
+## The design
+
+Module `arp_parse`:
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk`, `rst` | input | 1, 1 | clock and synchronous reset |
+| `s_axis_tdata`, `s_axis_tvalid`, `s_axis_tlast` | input | 8, 1, 1 | the payload of an ARP frame (always taken) |
+| `m_valid` | output | 1 | one-cycle pulse: the fields hold a whole packet |
+| `m_arp_htype`, `m_arp_ptype` | output | 16, 16 | hardware and protocol type |
+| `m_arp_hlen`, `m_arp_plen` | output | 8, 8 | the two address lengths |
+| `m_arp_oper` | output | 16 | 1 request, 2 reply |
+| `m_arp_sha`, `m_arp_spa` | output | 48, 32 | sender's MAC and IPv4 address |
+| `m_arp_tha`, `m_arp_tpa` | output | 48, 32 | target's MAC and IPv4 address |
+
+1. Each byte with `s_axis_tvalid` goes into its field according to `ptr_reg` (bytes 0 to 27, as in the lesson, most significant byte first).
+2. `ptr_reg` counts up to 28 and stays there; bytes after the 28th are ignored.
+3. On `s_axis_tlast`: `m_valid_next = (ptr_reg >= 27)`, and `ptr_next = 0`.
+
+Why this module: it is the core of `arp_eth_rx`, the next problem, without the handshakes.
+
+## The testbench
+
+Module `tb`. Send the running request with and without padding, and cut short, and check the fields and the number of packets. The planted bugs are:
+
+- a parser that puts the last byte of the target's IPv4 address in the wrong place
+- a parser that takes a frame of 27 bytes for a whole packet
+- a parser whose counter does not stop at 28, so that padding overwrites the fields
+- a parser that does not start over at the end of a frame
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The 28 bytes of an ARP packet, read off a payload stream into their fields. m_valid pulses
+// for one cycle after the last byte of a frame that held all 28; padding after them is ignored.
+module arp_parse (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [15:0] m_arp_htype,
+    output wire [15:0] m_arp_ptype,
+    output wire [7:0]  m_arp_hlen,
+    output wire [7:0]  m_arp_plen,
+    output wire [15:0] m_arp_oper,
+    output wire [47:0] m_arp_sha,
+    output wire [31:0] m_arp_spa,
+    output wire [47:0] m_arp_tha,
+    output wire [31:0] m_arp_tpa
+);
+
+reg [4:0]  ptr_reg = 5'd0, ptr_next;
+reg        m_valid_reg = 1'b0, m_valid_next;
+reg [15:0] m_arp_htype_reg = 16'd0, m_arp_htype_next;
+reg [15:0] m_arp_ptype_reg = 16'd0, m_arp_ptype_next;
+reg [7:0]  m_arp_hlen_reg = 8'd0, m_arp_hlen_next;
+reg [7:0]  m_arp_plen_reg = 8'd0, m_arp_plen_next;
+reg [15:0] m_arp_oper_reg = 16'd0, m_arp_oper_next;
+reg [47:0] m_arp_sha_reg = 48'd0, m_arp_sha_next;
+reg [31:0] m_arp_spa_reg = 32'd0, m_arp_spa_next;
+reg [47:0] m_arp_tha_reg = 48'd0, m_arp_tha_next;
+reg [31:0] m_arp_tpa_reg = 32'd0, m_arp_tpa_next;
+
+assign m_valid = m_valid_reg;
+assign m_arp_htype = m_arp_htype_reg;
+assign m_arp_ptype = m_arp_ptype_reg;
+assign m_arp_hlen = m_arp_hlen_reg;
+assign m_arp_plen = m_arp_plen_reg;
+assign m_arp_oper = m_arp_oper_reg;
+assign m_arp_sha = m_arp_sha_reg;
+assign m_arp_spa = m_arp_spa_reg;
+assign m_arp_tha = m_arp_tha_reg;
+assign m_arp_tpa = m_arp_tpa_reg;
+
+always @* begin
+    ptr_next = ptr_reg;
+    m_valid_next = 1'b0;
+    m_arp_htype_next = m_arp_htype_reg;
+    m_arp_ptype_next = m_arp_ptype_reg;
+    m_arp_hlen_next = m_arp_hlen_reg;
+    m_arp_plen_next = m_arp_plen_reg;
+    m_arp_oper_next = m_arp_oper_reg;
+    m_arp_sha_next = m_arp_sha_reg;
+    m_arp_spa_next = m_arp_spa_reg;
+    m_arp_tha_next = m_arp_tha_reg;
+    m_arp_tpa_next = m_arp_tpa_reg;
+
+    // Your code here: for each byte (s_axis_tvalid), count it in ptr_reg up to 28 and put it
+    // into its field; at tlast, pulse m_valid if the packet was complete, and start over.
+end
+
+always @(posedge clk) begin
+    ptr_reg <= ptr_next;
+    m_valid_reg <= m_valid_next;
+    m_arp_htype_reg <= m_arp_htype_next;
+    m_arp_ptype_reg <= m_arp_ptype_next;
+    m_arp_hlen_reg <= m_arp_hlen_next;
+    m_arp_plen_reg <= m_arp_plen_next;
+    m_arp_oper_reg <= m_arp_oper_next;
+    m_arp_sha_reg <= m_arp_sha_next;
+    m_arp_spa_reg <= m_arp_spa_next;
+    m_arp_tha_reg <= m_arp_tha_next;
+    m_arp_tpa_reg <= m_arp_tpa_next;
+
+    if (rst) begin
+        ptr_reg <= 5'd0;
+        m_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The 28 bytes of an ARP packet, read off a payload stream into their fields. m_valid pulses
+// for one cycle after the last byte of a frame that held all 28; padding after them is ignored.
+module arp_parse (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [15:0] m_arp_htype,
+    output wire [15:0] m_arp_ptype,
+    output wire [7:0]  m_arp_hlen,
+    output wire [7:0]  m_arp_plen,
+    output wire [15:0] m_arp_oper,
+    output wire [47:0] m_arp_sha,
+    output wire [31:0] m_arp_spa,
+    output wire [47:0] m_arp_tha,
+    output wire [31:0] m_arp_tpa
+);
+
+reg [4:0]  ptr_reg = 5'd0, ptr_next;
+reg        m_valid_reg = 1'b0, m_valid_next;
+reg [15:0] m_arp_htype_reg = 16'd0, m_arp_htype_next;
+reg [15:0] m_arp_ptype_reg = 16'd0, m_arp_ptype_next;
+reg [7:0]  m_arp_hlen_reg = 8'd0, m_arp_hlen_next;
+reg [7:0]  m_arp_plen_reg = 8'd0, m_arp_plen_next;
+reg [15:0] m_arp_oper_reg = 16'd0, m_arp_oper_next;
+reg [47:0] m_arp_sha_reg = 48'd0, m_arp_sha_next;
+reg [31:0] m_arp_spa_reg = 32'd0, m_arp_spa_next;
+reg [47:0] m_arp_tha_reg = 48'd0, m_arp_tha_next;
+reg [31:0] m_arp_tpa_reg = 32'd0, m_arp_tpa_next;
+
+assign m_valid = m_valid_reg;
+assign m_arp_htype = m_arp_htype_reg;
+assign m_arp_ptype = m_arp_ptype_reg;
+assign m_arp_hlen = m_arp_hlen_reg;
+assign m_arp_plen = m_arp_plen_reg;
+assign m_arp_oper = m_arp_oper_reg;
+assign m_arp_sha = m_arp_sha_reg;
+assign m_arp_spa = m_arp_spa_reg;
+assign m_arp_tha = m_arp_tha_reg;
+assign m_arp_tpa = m_arp_tpa_reg;
+
+always @* begin
+    ptr_next = ptr_reg;
+    m_valid_next = 1'b0;
+    m_arp_htype_next = m_arp_htype_reg;
+    m_arp_ptype_next = m_arp_ptype_reg;
+    m_arp_hlen_next = m_arp_hlen_reg;
+    m_arp_plen_next = m_arp_plen_reg;
+    m_arp_oper_next = m_arp_oper_reg;
+    m_arp_sha_next = m_arp_sha_reg;
+    m_arp_spa_next = m_arp_spa_reg;
+    m_arp_tha_next = m_arp_tha_reg;
+    m_arp_tpa_next = m_arp_tpa_reg;
+
+    if (s_axis_tvalid) begin
+        // count up to 28 and stay there: everything after the packet is padding
+        if (ptr_reg != 5'd28) ptr_next = ptr_reg + 5'd1;
+        case (ptr_reg)
+            5'd0:  m_arp_htype_next[15:8] = s_axis_tdata;
+            5'd1:  m_arp_htype_next[7:0]  = s_axis_tdata;
+            5'd2:  m_arp_ptype_next[15:8] = s_axis_tdata;
+            5'd3:  m_arp_ptype_next[7:0]  = s_axis_tdata;
+            5'd4:  m_arp_hlen_next        = s_axis_tdata;
+            5'd5:  m_arp_plen_next        = s_axis_tdata;
+            5'd6:  m_arp_oper_next[15:8]  = s_axis_tdata;
+            5'd7:  m_arp_oper_next[7:0]   = s_axis_tdata;
+            5'd8:  m_arp_sha_next[47:40]  = s_axis_tdata;
+            5'd9:  m_arp_sha_next[39:32]  = s_axis_tdata;
+            5'd10: m_arp_sha_next[31:24]  = s_axis_tdata;
+            5'd11: m_arp_sha_next[23:16]  = s_axis_tdata;
+            5'd12: m_arp_sha_next[15:8]   = s_axis_tdata;
+            5'd13: m_arp_sha_next[7:0]    = s_axis_tdata;
+            5'd14: m_arp_spa_next[31:24]  = s_axis_tdata;
+            5'd15: m_arp_spa_next[23:16]  = s_axis_tdata;
+            5'd16: m_arp_spa_next[15:8]   = s_axis_tdata;
+            5'd17: m_arp_spa_next[7:0]    = s_axis_tdata;
+            5'd18: m_arp_tha_next[47:40]  = s_axis_tdata;
+            5'd19: m_arp_tha_next[39:32]  = s_axis_tdata;
+            5'd20: m_arp_tha_next[31:24]  = s_axis_tdata;
+            5'd21: m_arp_tha_next[23:16]  = s_axis_tdata;
+            5'd22: m_arp_tha_next[15:8]   = s_axis_tdata;
+            5'd23: m_arp_tha_next[7:0]    = s_axis_tdata;
+            5'd24: m_arp_tpa_next[31:24]  = s_axis_tdata;
+            5'd25: m_arp_tpa_next[23:16]  = s_axis_tdata;
+            5'd26: m_arp_tpa_next[15:8]   = s_axis_tdata;
+            5'd27: m_arp_tpa_next[7:0]    = s_axis_tdata;
+            default: ;
+        endcase
+        if (s_axis_tlast) begin
+            // a whole packet if byte 27 has been read, this cycle or before
+            m_valid_next = (ptr_reg >= 5'd27);
+            ptr_next = 5'd0;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    ptr_reg <= ptr_next;
+    m_valid_reg <= m_valid_next;
+    m_arp_htype_reg <= m_arp_htype_next;
+    m_arp_ptype_reg <= m_arp_ptype_next;
+    m_arp_hlen_reg <= m_arp_hlen_next;
+    m_arp_plen_reg <= m_arp_plen_next;
+    m_arp_oper_reg <= m_arp_oper_next;
+    m_arp_sha_reg <= m_arp_sha_next;
+    m_arp_spa_reg <= m_arp_spa_next;
+    m_arp_tha_reg <= m_arp_tha_next;
+    m_arp_tpa_reg <= m_arp_tpa_next;
+
+    if (rst) begin
+        ptr_reg <= 5'd0;
+        m_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+reg  [7:0]  s_axis_tdata = 8'd0;
+reg         s_axis_tvalid = 1'b0;
+reg         s_axis_tlast = 1'b0;
+wire        m_valid;
+wire [15:0] m_arp_htype, m_arp_ptype, m_arp_oper;
+wire [7:0]  m_arp_hlen, m_arp_plen;
+wire [47:0] m_arp_sha, m_arp_tha;
+wire [31:0] m_arp_spa, m_arp_tpa;
+
+arp_parse dut (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_axis_tdata), .s_axis_tvalid(s_axis_tvalid), .s_axis_tlast(s_axis_tlast),
+    .m_valid(m_valid), .m_arp_htype(m_arp_htype), .m_arp_ptype(m_arp_ptype), .m_arp_hlen(m_arp_hlen),
+    .m_arp_plen(m_arp_plen), .m_arp_oper(m_arp_oper), .m_arp_sha(m_arp_sha), .m_arp_spa(m_arp_spa),
+    .m_arp_tha(m_arp_tha), .m_arp_tpa(m_arp_tpa)
+);
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer k, len;
+integer packets = 0;
+reg [7:0]   frame [0:63];
+reg [223:0] request;
+
+always @(posedge clk) begin
+    if (m_valid) packets = packets + 1;
+end
+
+// frame[0..len-1], one byte per cycle
+task send;
+    begin
+        for (k = 0; k < len; k = k + 1) begin
+            @(negedge clk);
+            s_axis_tvalid = 1'b1;
+            s_axis_tdata = frame[k];
+            s_axis_tlast = (k == len - 1);
+        end
+        @(negedge clk);
+        s_axis_tvalid = 1'b0;
+        s_axis_tlast = 1'b0;
+        repeat (2) @(negedge clk);
+    end
+endtask
+
+task fail_if;
+    input bad;
+    input [8*60-1:0] what;
+    begin
+        if (bad) begin
+            errors = errors + 1;
+            $display("t=%0d ns: %0s", $time, what);
+        end
+    end
+endtask
+
+initial begin
+    #100000;
+    $display("TEST FAILED: timed out");
+    $finish;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    // the running request: who has 192.168.1.128? tell 192.168.1.100
+    request = 224'h0001_0800_06_04_0001_020000000001_C0A80164_000000000000_C0A80180;
+    for (k = 0; k < 28; k = k + 1) frame[k] = request[223 - 8 * k -: 8];
+    repeat (4) @(posedge clk);
+    @(negedge clk) rst = 1'b0;
+
+    // 1. the request padded to 46 bytes, as the MAC delivers it: every field
+    for (k = 28; k < 46; k = k + 1) frame[k] = 8'h00;
+    len = 46;
+    send;
+    fail_if(packets != 1, "one packet for the padded request");
+    fail_if(m_arp_htype !== 16'h0001 || m_arp_ptype !== 16'h0800, "htype 0001, ptype 0800");
+    fail_if(m_arp_hlen !== 8'd6 || m_arp_plen !== 8'd4 || m_arp_oper !== 16'h0001, "hlen 6, plen 4, oper 1");
+    fail_if(m_arp_sha !== 48'h020000000001 || m_arp_spa !== 32'hC0A80164, "the sender");
+    fail_if(m_arp_tha !== 48'h0 || m_arp_tpa !== 32'hC0A80180, "the target, 192.168.1.128");
+
+    // 2. the same packet cut to 27 bytes: no packet
+    len = 27;
+    send;
+    fail_if(packets != 1, "no packet for 27 bytes");
+
+    // 3. the request again, 28 bytes: the counter started over after the short frame
+    len = 28;
+    send;
+    fail_if(packets != 2 || m_arp_tpa !== 32'hC0A80180, "the request after the short frame");
+
+    if (errors == 0) $display("TEST PASSED");
+    else $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+One counter, one `case`, and one decision at the end of the frame. The counter stopping at 28 is what makes padding harmless, and resetting it at `tlast` is what keeps one frame from leaking into the next.
+
+- **The padded request** catches the counter that wraps: 18 bytes of padding take it past 31, back to 0, and the zeros overwrite the types, the lengths, the operation and the sender; at the end of the frame the counter reads 13, so no packet is reported at all. It also catches the misplaced last byte of the target address.
+- **The 27-byte frame** catches the parser that accepts a frame one byte short.
+- **The request after the short frame** catches the parser that does not start over: without the reset at `tlast`, the counter is still at 28 from the padded frame, every byte of the next frames is ignored, and a packet is reported for the 27-byte frame.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+reg  [7:0]  s_axis_tdata = 8'd0;
+reg         s_axis_tvalid = 1'b0;
+reg         s_axis_tlast = 1'b0;
+wire        m_valid;
+wire [15:0] m_arp_htype, m_arp_ptype, m_arp_oper;
+wire [7:0]  m_arp_hlen, m_arp_plen;
+wire [47:0] m_arp_sha, m_arp_tha;
+wire [31:0] m_arp_spa, m_arp_tpa;
+
+arp_parse dut (
+    .clk(clk), .rst(rst),
+    .s_axis_tdata(s_axis_tdata), .s_axis_tvalid(s_axis_tvalid), .s_axis_tlast(s_axis_tlast),
+    .m_valid(m_valid), .m_arp_htype(m_arp_htype), .m_arp_ptype(m_arp_ptype), .m_arp_hlen(m_arp_hlen),
+    .m_arp_plen(m_arp_plen), .m_arp_oper(m_arp_oper), .m_arp_sha(m_arp_sha), .m_arp_spa(m_arp_spa),
+    .m_arp_tha(m_arp_tha), .m_arp_tpa(m_arp_tpa)
+);
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer seed = 701;
+integer i, k, len;
+reg     gaps = 1'b0;
+reg [7:0] frame [0:63];
+
+// the packets that must come out, as 28 bytes each, in order
+reg [223:0] exp [0:1023];
+integer     exp_wr = 0, exp_rd = 0;
+
+task send;
+    begin
+        if (len >= 28) begin
+            for (k = 0; k < 28; k = k + 1) exp[exp_wr][223 - 8 * k -: 8] = frame[k];
+            exp_wr = exp_wr + 1;
+        end
+        for (k = 0; k < len; k = k + 1) begin
+            while (gaps && ($unsigned($random(seed)) % 4 == 0)) begin
+                @(negedge clk);
+                s_axis_tvalid = 1'b0;
+            end
+            @(negedge clk);
+            s_axis_tvalid = 1'b1;
+            s_axis_tdata = frame[k];
+            s_axis_tlast = (k == len - 1);
+        end
+        @(negedge clk);
+        s_axis_tvalid = 1'b0;
+        s_axis_tlast = 1'b0;
+    end
+endtask
+
+// the running ARP request: who has 192.168.1.128? tell 192.168.1.100 (02:00:00:00:00:01)
+task running_request;
+    reg [223:0] p;
+    begin
+        p = 224'h0001_0800_06_04_0001_020000000001_C0A80164_000000000000_C0A80180;
+        len = 28;
+        for (k = 0; k < 28; k = k + 1) frame[k] = p[223 - 8 * k -: 8];
+    end
+endtask
+
+always @(posedge clk) begin
+    if (!rst && m_valid) begin
+        if (exp_rd >= exp_wr) begin
+            errors = errors + 1;
+            if (errors <= 6) $display("t=%0d ns: m_valid for a frame without a whole packet", $time);
+        end else begin
+            if ({m_arp_htype, m_arp_ptype, m_arp_hlen, m_arp_plen, m_arp_oper, m_arp_sha, m_arp_spa, m_arp_tha, m_arp_tpa} !== exp[exp_rd]) begin
+                errors = errors + 1;
+                if (errors <= 6)
+                    $display("t=%0d ns: packet %0d is %h, expected %h", $time, exp_rd,
+                             {m_arp_htype, m_arp_ptype, m_arp_hlen, m_arp_plen, m_arp_oper, m_arp_sha, m_arp_spa, m_arp_tha, m_arp_tpa},
+                             exp[exp_rd]);
+            end
+            exp_rd = exp_rd + 1;
+        end
+    end
+end
+
+initial begin
+    #1000000;
+    $display("t=%0d ns: the run did not finish", $time);
+    $display("TEST FAILED: timed out");
+    $finish;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (4) @(posedge clk);
+    @(negedge clk) rst = 1'b0;
+
+    // the running request, alone, then padded to 46 bytes as the MAC delivers it
+    running_request;
+    send;
+    running_request;
+    len = 46;
+    for (k = 28; k < 46; k = k + 1) frame[k] = 8'h00;
+    send;
+    // frames cut short: 27 bytes, 26, 1
+    running_request; len = 27; send;
+    running_request; len = 26; send;
+    len = 1; frame[0] = 8'h00; send;
+    // a reply, with padding that is not zero
+    for (k = 0; k < 28; k = k + 1) frame[k] = 8'h40 + k;
+    len = 50;
+    for (k = 28; k < 50; k = k + 1) frame[k] = 8'hEE;
+    send;
+    repeat (5) @(posedge clk);
+    if (exp_rd != exp_wr) begin
+        errors = errors + 1;
+        $display("t=%0d ns: %0d of %0d packets came out after the directed frames", $time, exp_rd, exp_wr);
+    end
+
+    // random frames of every length, with gaps
+    $dumpoff;
+    gaps = 1'b1;
+    for (i = 0; i < 300; i = i + 1) begin
+        len = 1 + $unsigned($random(seed)) % 60;
+        for (k = 0; k < len; k = k + 1) frame[k] = $random(seed);
+        send;
+    end
+    repeat (5) @(posedge clk);
+
+    if (exp_rd != exp_wr) begin
+        errors = errors + 1;
+        $display("%0d of %0d packets came out", exp_rd, exp_wr);
+    end
+    if (errors == 0) $display("TEST PASSED");
+    else $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ mutant The last byte of the target's IPv4 address goes into the wrong place
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The 28 bytes of an ARP packet, read off a payload stream into their fields. m_valid pulses
+// for one cycle after the last byte of a frame that held all 28; padding after them is ignored.
+module arp_parse (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [15:0] m_arp_htype,
+    output wire [15:0] m_arp_ptype,
+    output wire [7:0]  m_arp_hlen,
+    output wire [7:0]  m_arp_plen,
+    output wire [15:0] m_arp_oper,
+    output wire [47:0] m_arp_sha,
+    output wire [31:0] m_arp_spa,
+    output wire [47:0] m_arp_tha,
+    output wire [31:0] m_arp_tpa
+);
+
+reg [4:0]  ptr_reg = 5'd0, ptr_next;
+reg        m_valid_reg = 1'b0, m_valid_next;
+reg [15:0] m_arp_htype_reg = 16'd0, m_arp_htype_next;
+reg [15:0] m_arp_ptype_reg = 16'd0, m_arp_ptype_next;
+reg [7:0]  m_arp_hlen_reg = 8'd0, m_arp_hlen_next;
+reg [7:0]  m_arp_plen_reg = 8'd0, m_arp_plen_next;
+reg [15:0] m_arp_oper_reg = 16'd0, m_arp_oper_next;
+reg [47:0] m_arp_sha_reg = 48'd0, m_arp_sha_next;
+reg [31:0] m_arp_spa_reg = 32'd0, m_arp_spa_next;
+reg [47:0] m_arp_tha_reg = 48'd0, m_arp_tha_next;
+reg [31:0] m_arp_tpa_reg = 32'd0, m_arp_tpa_next;
+
+assign m_valid = m_valid_reg;
+assign m_arp_htype = m_arp_htype_reg;
+assign m_arp_ptype = m_arp_ptype_reg;
+assign m_arp_hlen = m_arp_hlen_reg;
+assign m_arp_plen = m_arp_plen_reg;
+assign m_arp_oper = m_arp_oper_reg;
+assign m_arp_sha = m_arp_sha_reg;
+assign m_arp_spa = m_arp_spa_reg;
+assign m_arp_tha = m_arp_tha_reg;
+assign m_arp_tpa = m_arp_tpa_reg;
+
+always @* begin
+    ptr_next = ptr_reg;
+    m_valid_next = 1'b0;
+    m_arp_htype_next = m_arp_htype_reg;
+    m_arp_ptype_next = m_arp_ptype_reg;
+    m_arp_hlen_next = m_arp_hlen_reg;
+    m_arp_plen_next = m_arp_plen_reg;
+    m_arp_oper_next = m_arp_oper_reg;
+    m_arp_sha_next = m_arp_sha_reg;
+    m_arp_spa_next = m_arp_spa_reg;
+    m_arp_tha_next = m_arp_tha_reg;
+    m_arp_tpa_next = m_arp_tpa_reg;
+
+    if (s_axis_tvalid) begin
+        // count up to 28 and stay there: everything after the packet is padding
+        if (ptr_reg != 5'd28) ptr_next = ptr_reg + 5'd1;
+        case (ptr_reg)
+            5'd0:  m_arp_htype_next[15:8] = s_axis_tdata;
+            5'd1:  m_arp_htype_next[7:0]  = s_axis_tdata;
+            5'd2:  m_arp_ptype_next[15:8] = s_axis_tdata;
+            5'd3:  m_arp_ptype_next[7:0]  = s_axis_tdata;
+            5'd4:  m_arp_hlen_next        = s_axis_tdata;
+            5'd5:  m_arp_plen_next        = s_axis_tdata;
+            5'd6:  m_arp_oper_next[15:8]  = s_axis_tdata;
+            5'd7:  m_arp_oper_next[7:0]   = s_axis_tdata;
+            5'd8:  m_arp_sha_next[47:40]  = s_axis_tdata;
+            5'd9:  m_arp_sha_next[39:32]  = s_axis_tdata;
+            5'd10: m_arp_sha_next[31:24]  = s_axis_tdata;
+            5'd11: m_arp_sha_next[23:16]  = s_axis_tdata;
+            5'd12: m_arp_sha_next[15:8]   = s_axis_tdata;
+            5'd13: m_arp_sha_next[7:0]    = s_axis_tdata;
+            5'd14: m_arp_spa_next[31:24]  = s_axis_tdata;
+            5'd15: m_arp_spa_next[23:16]  = s_axis_tdata;
+            5'd16: m_arp_spa_next[15:8]   = s_axis_tdata;
+            5'd17: m_arp_spa_next[7:0]    = s_axis_tdata;
+            5'd18: m_arp_tha_next[47:40]  = s_axis_tdata;
+            5'd19: m_arp_tha_next[39:32]  = s_axis_tdata;
+            5'd20: m_arp_tha_next[31:24]  = s_axis_tdata;
+            5'd21: m_arp_tha_next[23:16]  = s_axis_tdata;
+            5'd22: m_arp_tha_next[15:8]   = s_axis_tdata;
+            5'd23: m_arp_tha_next[7:0]    = s_axis_tdata;
+            5'd24: m_arp_tpa_next[31:24]  = s_axis_tdata;
+            5'd25: m_arp_tpa_next[23:16]  = s_axis_tdata;
+            5'd26: m_arp_tpa_next[15:8]   = s_axis_tdata;
+            5'd27: m_arp_tpa_next[15:8]   = s_axis_tdata;
+            default: ;
+        endcase
+        if (s_axis_tlast) begin
+            // a whole packet if byte 27 has been read, this cycle or before
+            m_valid_next = (ptr_reg >= 5'd27);
+            ptr_next = 5'd0;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    ptr_reg <= ptr_next;
+    m_valid_reg <= m_valid_next;
+    m_arp_htype_reg <= m_arp_htype_next;
+    m_arp_ptype_reg <= m_arp_ptype_next;
+    m_arp_hlen_reg <= m_arp_hlen_next;
+    m_arp_plen_reg <= m_arp_plen_next;
+    m_arp_oper_reg <= m_arp_oper_next;
+    m_arp_sha_reg <= m_arp_sha_next;
+    m_arp_spa_reg <= m_arp_spa_next;
+    m_arp_tha_reg <= m_arp_tha_next;
+    m_arp_tpa_reg <= m_arp_tpa_next;
+
+    if (rst) begin
+        ptr_reg <= 5'd0;
+        m_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant A frame of 27 bytes counts as a whole packet
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The 28 bytes of an ARP packet, read off a payload stream into their fields. m_valid pulses
+// for one cycle after the last byte of a frame that held all 28; padding after them is ignored.
+module arp_parse (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [15:0] m_arp_htype,
+    output wire [15:0] m_arp_ptype,
+    output wire [7:0]  m_arp_hlen,
+    output wire [7:0]  m_arp_plen,
+    output wire [15:0] m_arp_oper,
+    output wire [47:0] m_arp_sha,
+    output wire [31:0] m_arp_spa,
+    output wire [47:0] m_arp_tha,
+    output wire [31:0] m_arp_tpa
+);
+
+reg [4:0]  ptr_reg = 5'd0, ptr_next;
+reg        m_valid_reg = 1'b0, m_valid_next;
+reg [15:0] m_arp_htype_reg = 16'd0, m_arp_htype_next;
+reg [15:0] m_arp_ptype_reg = 16'd0, m_arp_ptype_next;
+reg [7:0]  m_arp_hlen_reg = 8'd0, m_arp_hlen_next;
+reg [7:0]  m_arp_plen_reg = 8'd0, m_arp_plen_next;
+reg [15:0] m_arp_oper_reg = 16'd0, m_arp_oper_next;
+reg [47:0] m_arp_sha_reg = 48'd0, m_arp_sha_next;
+reg [31:0] m_arp_spa_reg = 32'd0, m_arp_spa_next;
+reg [47:0] m_arp_tha_reg = 48'd0, m_arp_tha_next;
+reg [31:0] m_arp_tpa_reg = 32'd0, m_arp_tpa_next;
+
+assign m_valid = m_valid_reg;
+assign m_arp_htype = m_arp_htype_reg;
+assign m_arp_ptype = m_arp_ptype_reg;
+assign m_arp_hlen = m_arp_hlen_reg;
+assign m_arp_plen = m_arp_plen_reg;
+assign m_arp_oper = m_arp_oper_reg;
+assign m_arp_sha = m_arp_sha_reg;
+assign m_arp_spa = m_arp_spa_reg;
+assign m_arp_tha = m_arp_tha_reg;
+assign m_arp_tpa = m_arp_tpa_reg;
+
+always @* begin
+    ptr_next = ptr_reg;
+    m_valid_next = 1'b0;
+    m_arp_htype_next = m_arp_htype_reg;
+    m_arp_ptype_next = m_arp_ptype_reg;
+    m_arp_hlen_next = m_arp_hlen_reg;
+    m_arp_plen_next = m_arp_plen_reg;
+    m_arp_oper_next = m_arp_oper_reg;
+    m_arp_sha_next = m_arp_sha_reg;
+    m_arp_spa_next = m_arp_spa_reg;
+    m_arp_tha_next = m_arp_tha_reg;
+    m_arp_tpa_next = m_arp_tpa_reg;
+
+    if (s_axis_tvalid) begin
+        // count up to 28 and stay there: everything after the packet is padding
+        if (ptr_reg != 5'd28) ptr_next = ptr_reg + 5'd1;
+        case (ptr_reg)
+            5'd0:  m_arp_htype_next[15:8] = s_axis_tdata;
+            5'd1:  m_arp_htype_next[7:0]  = s_axis_tdata;
+            5'd2:  m_arp_ptype_next[15:8] = s_axis_tdata;
+            5'd3:  m_arp_ptype_next[7:0]  = s_axis_tdata;
+            5'd4:  m_arp_hlen_next        = s_axis_tdata;
+            5'd5:  m_arp_plen_next        = s_axis_tdata;
+            5'd6:  m_arp_oper_next[15:8]  = s_axis_tdata;
+            5'd7:  m_arp_oper_next[7:0]   = s_axis_tdata;
+            5'd8:  m_arp_sha_next[47:40]  = s_axis_tdata;
+            5'd9:  m_arp_sha_next[39:32]  = s_axis_tdata;
+            5'd10: m_arp_sha_next[31:24]  = s_axis_tdata;
+            5'd11: m_arp_sha_next[23:16]  = s_axis_tdata;
+            5'd12: m_arp_sha_next[15:8]   = s_axis_tdata;
+            5'd13: m_arp_sha_next[7:0]    = s_axis_tdata;
+            5'd14: m_arp_spa_next[31:24]  = s_axis_tdata;
+            5'd15: m_arp_spa_next[23:16]  = s_axis_tdata;
+            5'd16: m_arp_spa_next[15:8]   = s_axis_tdata;
+            5'd17: m_arp_spa_next[7:0]    = s_axis_tdata;
+            5'd18: m_arp_tha_next[47:40]  = s_axis_tdata;
+            5'd19: m_arp_tha_next[39:32]  = s_axis_tdata;
+            5'd20: m_arp_tha_next[31:24]  = s_axis_tdata;
+            5'd21: m_arp_tha_next[23:16]  = s_axis_tdata;
+            5'd22: m_arp_tha_next[15:8]   = s_axis_tdata;
+            5'd23: m_arp_tha_next[7:0]    = s_axis_tdata;
+            5'd24: m_arp_tpa_next[31:24]  = s_axis_tdata;
+            5'd25: m_arp_tpa_next[23:16]  = s_axis_tdata;
+            5'd26: m_arp_tpa_next[15:8]   = s_axis_tdata;
+            5'd27: m_arp_tpa_next[7:0]    = s_axis_tdata;
+            default: ;
+        endcase
+        if (s_axis_tlast) begin
+            // a whole packet if byte 27 has been read, this cycle or before
+            m_valid_next = (ptr_reg >= 5'd26);
+            ptr_next = 5'd0;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    ptr_reg <= ptr_next;
+    m_valid_reg <= m_valid_next;
+    m_arp_htype_reg <= m_arp_htype_next;
+    m_arp_ptype_reg <= m_arp_ptype_next;
+    m_arp_hlen_reg <= m_arp_hlen_next;
+    m_arp_plen_reg <= m_arp_plen_next;
+    m_arp_oper_reg <= m_arp_oper_next;
+    m_arp_sha_reg <= m_arp_sha_next;
+    m_arp_spa_reg <= m_arp_spa_next;
+    m_arp_tha_reg <= m_arp_tha_next;
+    m_arp_tpa_reg <= m_arp_tpa_next;
+
+    if (rst) begin
+        ptr_reg <= 5'd0;
+        m_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The counter does not stop at 28, so the padding overwrites the fields
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The 28 bytes of an ARP packet, read off a payload stream into their fields. m_valid pulses
+// for one cycle after the last byte of a frame that held all 28; padding after them is ignored.
+module arp_parse (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [15:0] m_arp_htype,
+    output wire [15:0] m_arp_ptype,
+    output wire [7:0]  m_arp_hlen,
+    output wire [7:0]  m_arp_plen,
+    output wire [15:0] m_arp_oper,
+    output wire [47:0] m_arp_sha,
+    output wire [31:0] m_arp_spa,
+    output wire [47:0] m_arp_tha,
+    output wire [31:0] m_arp_tpa
+);
+
+reg [4:0]  ptr_reg = 5'd0, ptr_next;
+reg        m_valid_reg = 1'b0, m_valid_next;
+reg [15:0] m_arp_htype_reg = 16'd0, m_arp_htype_next;
+reg [15:0] m_arp_ptype_reg = 16'd0, m_arp_ptype_next;
+reg [7:0]  m_arp_hlen_reg = 8'd0, m_arp_hlen_next;
+reg [7:0]  m_arp_plen_reg = 8'd0, m_arp_plen_next;
+reg [15:0] m_arp_oper_reg = 16'd0, m_arp_oper_next;
+reg [47:0] m_arp_sha_reg = 48'd0, m_arp_sha_next;
+reg [31:0] m_arp_spa_reg = 32'd0, m_arp_spa_next;
+reg [47:0] m_arp_tha_reg = 48'd0, m_arp_tha_next;
+reg [31:0] m_arp_tpa_reg = 32'd0, m_arp_tpa_next;
+
+assign m_valid = m_valid_reg;
+assign m_arp_htype = m_arp_htype_reg;
+assign m_arp_ptype = m_arp_ptype_reg;
+assign m_arp_hlen = m_arp_hlen_reg;
+assign m_arp_plen = m_arp_plen_reg;
+assign m_arp_oper = m_arp_oper_reg;
+assign m_arp_sha = m_arp_sha_reg;
+assign m_arp_spa = m_arp_spa_reg;
+assign m_arp_tha = m_arp_tha_reg;
+assign m_arp_tpa = m_arp_tpa_reg;
+
+always @* begin
+    ptr_next = ptr_reg;
+    m_valid_next = 1'b0;
+    m_arp_htype_next = m_arp_htype_reg;
+    m_arp_ptype_next = m_arp_ptype_reg;
+    m_arp_hlen_next = m_arp_hlen_reg;
+    m_arp_plen_next = m_arp_plen_reg;
+    m_arp_oper_next = m_arp_oper_reg;
+    m_arp_sha_next = m_arp_sha_reg;
+    m_arp_spa_next = m_arp_spa_reg;
+    m_arp_tha_next = m_arp_tha_reg;
+    m_arp_tpa_next = m_arp_tpa_reg;
+
+    if (s_axis_tvalid) begin
+        // count up to 28 and stay there: everything after the packet is padding
+        ptr_next = ptr_reg + 5'd1;
+        case (ptr_reg)
+            5'd0:  m_arp_htype_next[15:8] = s_axis_tdata;
+            5'd1:  m_arp_htype_next[7:0]  = s_axis_tdata;
+            5'd2:  m_arp_ptype_next[15:8] = s_axis_tdata;
+            5'd3:  m_arp_ptype_next[7:0]  = s_axis_tdata;
+            5'd4:  m_arp_hlen_next        = s_axis_tdata;
+            5'd5:  m_arp_plen_next        = s_axis_tdata;
+            5'd6:  m_arp_oper_next[15:8]  = s_axis_tdata;
+            5'd7:  m_arp_oper_next[7:0]   = s_axis_tdata;
+            5'd8:  m_arp_sha_next[47:40]  = s_axis_tdata;
+            5'd9:  m_arp_sha_next[39:32]  = s_axis_tdata;
+            5'd10: m_arp_sha_next[31:24]  = s_axis_tdata;
+            5'd11: m_arp_sha_next[23:16]  = s_axis_tdata;
+            5'd12: m_arp_sha_next[15:8]   = s_axis_tdata;
+            5'd13: m_arp_sha_next[7:0]    = s_axis_tdata;
+            5'd14: m_arp_spa_next[31:24]  = s_axis_tdata;
+            5'd15: m_arp_spa_next[23:16]  = s_axis_tdata;
+            5'd16: m_arp_spa_next[15:8]   = s_axis_tdata;
+            5'd17: m_arp_spa_next[7:0]    = s_axis_tdata;
+            5'd18: m_arp_tha_next[47:40]  = s_axis_tdata;
+            5'd19: m_arp_tha_next[39:32]  = s_axis_tdata;
+            5'd20: m_arp_tha_next[31:24]  = s_axis_tdata;
+            5'd21: m_arp_tha_next[23:16]  = s_axis_tdata;
+            5'd22: m_arp_tha_next[15:8]   = s_axis_tdata;
+            5'd23: m_arp_tha_next[7:0]    = s_axis_tdata;
+            5'd24: m_arp_tpa_next[31:24]  = s_axis_tdata;
+            5'd25: m_arp_tpa_next[23:16]  = s_axis_tdata;
+            5'd26: m_arp_tpa_next[15:8]   = s_axis_tdata;
+            5'd27: m_arp_tpa_next[7:0]    = s_axis_tdata;
+            default: ;
+        endcase
+        if (s_axis_tlast) begin
+            // a whole packet if byte 27 has been read, this cycle or before
+            m_valid_next = (ptr_reg >= 5'd27);
+            ptr_next = 5'd0;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    ptr_reg <= ptr_next;
+    m_valid_reg <= m_valid_next;
+    m_arp_htype_reg <= m_arp_htype_next;
+    m_arp_ptype_reg <= m_arp_ptype_next;
+    m_arp_hlen_reg <= m_arp_hlen_next;
+    m_arp_plen_reg <= m_arp_plen_next;
+    m_arp_oper_reg <= m_arp_oper_next;
+    m_arp_sha_reg <= m_arp_sha_next;
+    m_arp_spa_reg <= m_arp_spa_next;
+    m_arp_tha_reg <= m_arp_tha_next;
+    m_arp_tpa_reg <= m_arp_tpa_next;
+
+    if (rst) begin
+        ptr_reg <= 5'd0;
+        m_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The counter does not start over at the end of a frame
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The 28 bytes of an ARP packet, read off a payload stream into their fields. m_valid pulses
+// for one cycle after the last byte of a frame that held all 28; padding after them is ignored.
+module arp_parse (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [15:0] m_arp_htype,
+    output wire [15:0] m_arp_ptype,
+    output wire [7:0]  m_arp_hlen,
+    output wire [7:0]  m_arp_plen,
+    output wire [15:0] m_arp_oper,
+    output wire [47:0] m_arp_sha,
+    output wire [31:0] m_arp_spa,
+    output wire [47:0] m_arp_tha,
+    output wire [31:0] m_arp_tpa
+);
+
+reg [4:0]  ptr_reg = 5'd0, ptr_next;
+reg        m_valid_reg = 1'b0, m_valid_next;
+reg [15:0] m_arp_htype_reg = 16'd0, m_arp_htype_next;
+reg [15:0] m_arp_ptype_reg = 16'd0, m_arp_ptype_next;
+reg [7:0]  m_arp_hlen_reg = 8'd0, m_arp_hlen_next;
+reg [7:0]  m_arp_plen_reg = 8'd0, m_arp_plen_next;
+reg [15:0] m_arp_oper_reg = 16'd0, m_arp_oper_next;
+reg [47:0] m_arp_sha_reg = 48'd0, m_arp_sha_next;
+reg [31:0] m_arp_spa_reg = 32'd0, m_arp_spa_next;
+reg [47:0] m_arp_tha_reg = 48'd0, m_arp_tha_next;
+reg [31:0] m_arp_tpa_reg = 32'd0, m_arp_tpa_next;
+
+assign m_valid = m_valid_reg;
+assign m_arp_htype = m_arp_htype_reg;
+assign m_arp_ptype = m_arp_ptype_reg;
+assign m_arp_hlen = m_arp_hlen_reg;
+assign m_arp_plen = m_arp_plen_reg;
+assign m_arp_oper = m_arp_oper_reg;
+assign m_arp_sha = m_arp_sha_reg;
+assign m_arp_spa = m_arp_spa_reg;
+assign m_arp_tha = m_arp_tha_reg;
+assign m_arp_tpa = m_arp_tpa_reg;
+
+always @* begin
+    ptr_next = ptr_reg;
+    m_valid_next = 1'b0;
+    m_arp_htype_next = m_arp_htype_reg;
+    m_arp_ptype_next = m_arp_ptype_reg;
+    m_arp_hlen_next = m_arp_hlen_reg;
+    m_arp_plen_next = m_arp_plen_reg;
+    m_arp_oper_next = m_arp_oper_reg;
+    m_arp_sha_next = m_arp_sha_reg;
+    m_arp_spa_next = m_arp_spa_reg;
+    m_arp_tha_next = m_arp_tha_reg;
+    m_arp_tpa_next = m_arp_tpa_reg;
+
+    if (s_axis_tvalid) begin
+        // count up to 28 and stay there: everything after the packet is padding
+        if (ptr_reg != 5'd28) ptr_next = ptr_reg + 5'd1;
+        case (ptr_reg)
+            5'd0:  m_arp_htype_next[15:8] = s_axis_tdata;
+            5'd1:  m_arp_htype_next[7:0]  = s_axis_tdata;
+            5'd2:  m_arp_ptype_next[15:8] = s_axis_tdata;
+            5'd3:  m_arp_ptype_next[7:0]  = s_axis_tdata;
+            5'd4:  m_arp_hlen_next        = s_axis_tdata;
+            5'd5:  m_arp_plen_next        = s_axis_tdata;
+            5'd6:  m_arp_oper_next[15:8]  = s_axis_tdata;
+            5'd7:  m_arp_oper_next[7:0]   = s_axis_tdata;
+            5'd8:  m_arp_sha_next[47:40]  = s_axis_tdata;
+            5'd9:  m_arp_sha_next[39:32]  = s_axis_tdata;
+            5'd10: m_arp_sha_next[31:24]  = s_axis_tdata;
+            5'd11: m_arp_sha_next[23:16]  = s_axis_tdata;
+            5'd12: m_arp_sha_next[15:8]   = s_axis_tdata;
+            5'd13: m_arp_sha_next[7:0]    = s_axis_tdata;
+            5'd14: m_arp_spa_next[31:24]  = s_axis_tdata;
+            5'd15: m_arp_spa_next[23:16]  = s_axis_tdata;
+            5'd16: m_arp_spa_next[15:8]   = s_axis_tdata;
+            5'd17: m_arp_spa_next[7:0]    = s_axis_tdata;
+            5'd18: m_arp_tha_next[47:40]  = s_axis_tdata;
+            5'd19: m_arp_tha_next[39:32]  = s_axis_tdata;
+            5'd20: m_arp_tha_next[31:24]  = s_axis_tdata;
+            5'd21: m_arp_tha_next[23:16]  = s_axis_tdata;
+            5'd22: m_arp_tha_next[15:8]   = s_axis_tdata;
+            5'd23: m_arp_tha_next[7:0]    = s_axis_tdata;
+            5'd24: m_arp_tpa_next[31:24]  = s_axis_tdata;
+            5'd25: m_arp_tpa_next[23:16]  = s_axis_tdata;
+            5'd26: m_arp_tpa_next[15:8]   = s_axis_tdata;
+            5'd27: m_arp_tpa_next[7:0]    = s_axis_tdata;
+            default: ;
+        endcase
+        if (s_axis_tlast) begin
+            // a whole packet if byte 27 has been read, this cycle or before
+            m_valid_next = (ptr_reg >= 5'd27);
+        end
+    end
+end
+
+always @(posedge clk) begin
+    ptr_reg <= ptr_next;
+    m_valid_reg <= m_valid_next;
+    m_arp_htype_reg <= m_arp_htype_next;
+    m_arp_ptype_reg <= m_arp_ptype_next;
+    m_arp_hlen_reg <= m_arp_hlen_next;
+    m_arp_plen_reg <= m_arp_plen_next;
+    m_arp_oper_reg <= m_arp_oper_next;
+    m_arp_sha_reg <= m_arp_sha_next;
+    m_arp_spa_reg <= m_arp_spa_next;
+    m_arp_tha_reg <= m_arp_tha_next;
+    m_arp_tpa_reg <= m_arp_tpa_next;
+
+    if (rst) begin
+        ptr_reg <= 5'd0;
+        m_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+Everything is inside `if (s_axis_tvalid)`: the count, the `case`, and the end of the frame.
+
+@@ hint
+The `case` has 28 entries, from `5'd0: m_arp_htype_next[15:8] = s_axis_tdata;` to `5'd27: m_arp_tpa_next[7:0] = s_axis_tdata;`, and a `default`. The count is `if (ptr_reg != 5'd28) ptr_next = ptr_reg + 5'd1;`.
+
+For the testbench: send the request padded to 46 bytes first; it is the frame that shows whether the counter stops.
+
+@@ hint
+```verilog
+if (s_axis_tlast) begin
+    m_valid_next = (ptr_reg >= 5'd27);
+    ptr_next = 5'd0;
+end
+```

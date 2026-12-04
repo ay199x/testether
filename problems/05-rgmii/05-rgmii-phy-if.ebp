@@ -1,0 +1,2101 @@
+@@ meta
+title: rgmii_phy_if and the MAC at the pins
+top: eth_mac_1g_rgmii_fifo
+clock: gtx_clk gtx_clk90 logic_clk rgmii_rx_clk
+synth_params: TARGET=XILINX
+uses: 04-vendor-primitives 09-lfsr-full 05-axis-gmii-rx 07-axis-gmii-tx 06-eth-mac-1g 07-async-fifo-drop 08-eth-mac-1g-fifo
+time_limit: 2ms
+source: rtl/rgmii_phy_if.v (both halves, TARGET passed to iddr and oddr) and rtl/eth_mac_1g_rgmii_fifo.v, which wraps eth_mac_1g_rgmii (the interface, the MAC and a speed detector) in the FIFOs.
+
+@@ lesson
+## The MAC at the pins
+
+You have every piece of the path from the KR260's PHY to the rest of the core: the RGMII halves of [[02-rgmii-rx]] and [[03-rgmii-tx]], the DDR flip-flops of [[04-vendor-primitives]] with their two bodies, and the MAC with its FIFOs from stage 4. This problem puts the RGMII halves into one module, verilog-ethernet's **`rgmii_phy_if`**, and puts it in front of the MAC as **`eth_mac_1g_rgmii_fifo`**, the module the board will instantiate twice, once per port.
+
+## One interface, one parameter
+
+`rgmii_phy_if` is the receive half and the transmit half side by side, as in [[02-rgmii-rx]] and [[03-rgmii-tx]], with one change: every `iddr` and `oddr` gets `TARGET` passed down, so that the same module simulates with the generic bodies and builds the I/O flip-flops for the board:
+
+```verilog
+iddr #(
+    .TARGET(TARGET),
+    .WIDTH(5)
+)
+data_iddr_inst (
+    .clk(phy_rgmii_rx_clk),
+    .d({phy_rgmii_rxd, phy_rgmii_rx_ctl}),
+    .q1({mac_gmii_rxd[3:0], rgmii_rx_ctl_1}),
+    .q2({mac_gmii_rxd[7:4], rgmii_rx_ctl_2})
+);
+```
+
+`clk_oddr_inst` and `data_oddr_inst` get `.TARGET(TARGET)` the same way:
+
+```verilog
+oddr #(
+    .TARGET(TARGET),
+    .WIDTH(5)
+)
+data_oddr_inst (
+    .clk(clk),
+    .d1({mac_gmii_txd[3:0], mac_gmii_tx_en}),
+    .d2({mac_gmii_txd[7:4], mac_gmii_tx_en ^ mac_gmii_tx_er}),
+    .q({phy_rgmii_txd, phy_rgmii_tx_ctl})
+);
+```
+
+A parameter that is forgotten here is the worst kind of bug: simulation, which uses the generic bodies anyway, cannot see it, and the board gets fabric flip-flops at its pins. Synthesize can see it. With `.TARGET` left off `data_oddr_inst`, the KR260 build of this problem reports 471 flip-flops instead of 456, and a longest path of 4.49 ns on `gtx_clk` instead of 2.24: the generic body's falling-edge register, with half a cycle to work in.
+
+## Four clocks
+
+`eth_mac_1g_rgmii_fifo` connects `rgmii_phy_if` to the MAC with FIFOs of stage 4, and with it the design has four clocks:
+
+| Clock | Comes from | Drives |
+|---|---|---|
+| `gtx_clk` | the FPGA's 125 MHz | the transmitter and the transmit side of the interface |
+| `gtx_clk90` | the same, a quarter cycle later | only `clk_oddr_inst`, the PHY's clock |
+| `rgmii_rx_clk` | the PHY, recovered from the link partner | the receive side of the interface and the receiver |
+| `logic_clk` | the rest of the design | both FIFOs' outer sides and the status outputs |
+
+`rgmii_phy_if` hands the MAC its two clocks as `mac_gmii_tx_clk` and `mac_gmii_rx_clk`, and a reset for each, released on that clock:
+
+```verilog
+rgmii_phy_if_inst (
+    .clk(gtx_clk), .clk90(gtx_clk90), .rst(gtx_rst),
+    .mac_gmii_rx_clk(rx_clk), .mac_gmii_rx_rst(rx_rst),
+    .mac_gmii_tx_clk(tx_clk), .mac_gmii_tx_rst(tx_rst),
+    ...
+```
+
+`rx_clk`, `rx_rst`, `tx_clk` and `tx_rst` then go straight to `eth_mac_1g_fifo` as its receive and transmit clocks and resets. The starter has this module complete; you write the inside of `rgmii_phy_if`.
+
+## Loopback at the pins
+
+The test that covers everything at once is loopback at the RGMII pins: connect `rgmii_tx_clk`, `rgmii_txd` and `rgmii_tx_ctl` to the receive pins. The transmit clock then becomes the receive clock, as it would through a PHY set to loop back:
+
+```verilog
+eth_mac_1g_rgmii_fifo dut (
+    .gtx_clk(clk), .gtx_clk90(clk90), .gtx_rst(rst), .logic_clk(logic_clk), .logic_rst(rst),
+    .rgmii_rx_clk(rgmii_clk), .rgmii_rxd(rgmii_d), .rgmii_rx_ctl(rgmii_ctl),
+    .rgmii_tx_clk(rgmii_clk), .rgmii_txd(rgmii_d), .rgmii_tx_ctl(rgmii_ctl),
+    ...
+```
+
+A frame goes in on `tx_axis_*` at `logic_clk`, through the transmit FIFO, the transmitter, the transmit side of `rgmii_phy_if` and the wires, then back through the receive side, the receiver and the receive FIFO, and out on `rx_axis_*`, padded and checked. Every half cycle of the wires is sampled by the receive side on the edges of `rgmii_tx_clk`, a quarter cycle after the data changed, which is why the 90 degree clock matters in simulation too: without it the receive side would sample the wires at the very moment they change.
+
+> **In the real code:** `rtl/eth_mac_1g_rgmii_fifo.v` wraps `eth_mac_1g_rgmii`, which holds `rgmii_phy_if`, `eth_mac_1g` and a circuit that measures `rx_clk` to tell 10, 100 and 1000 Mbit/s apart, with the FIFOs around it. Ours wraps `eth_mac_1g_fifo`, which has the same FIFOs and status crossings, and its `speed` output is always `2'b10`, 1 Gbit/s.
+
+## Testing the whole path
+
+Your testbench from [[08-eth-mac-1g-fifo]] had a stream source and sink on `logic_clk`; they work unchanged. What is new is the clocking: `clk`, a `clk90` 2 ns behind it as in [[03-rgmii-tx]], and `logic_clk`. Check `rgmii_tx_clk` against `clk` as in [[03-rgmii-tx]], on every cycle, in a block of its own:
+
+```verilog
+always @(posedge clk) begin
+    #1;
+    if (!rst && rgmii_clk !== 1'b0) errors = errors + 1;   // still low
+    #2;
+    if (!rst && rgmii_clk !== 1'b1) errors = errors + 1;   // risen
+end
+```
+
+and let every frame make the round trip.
+
+**The plan for your testbench.** The instance in loopback, with your stream source and sink on a 10 ns `logic_clk`. Wait for the resets: both sides need four cycles of their own clock after `rst` falls. Send the running frame, a frame of 100 bytes and a frame of one byte; each must come back, padded to 60 bytes where needed, with `tuser` low, and nothing else may come back. Check the phase of `rgmii_tx_clk` on every rising edge of `clk` while the frames go round.
+
+## Summary
+
+- `rgmii_phy_if` is the receive and transmit halves in one module, with `TARGET` passed to every `iddr` and `oddr`.
+- `eth_mac_1g_rgmii_fifo` puts it in front of `eth_mac_1g_fifo`; the interface supplies the MAC's two clocks and their resets.
+- The design has four clocks: `gtx_clk`, `gtx_clk90`, `rgmii_rx_clk` and `logic_clk`.
+- Loopback at the pins tests the whole path; the 90 degree clock keeps the receive side's samples away from the data's changes.
+
+:::quiz
+In loopback, which clock does the receive side of `rgmii_phy_if` run on, and what would happen in the simulation if `USE_CLK90` were "FALSE"?
+:::answer
+On `rgmii_tx_clk`, wired back as `rgmii_rx_clk`. With "FALSE", `rgmii_tx_clk` changes at the same moment as the data, so the receive side's flip-flops would sample the wires exactly as they change: a race, whose outcome the Verilog standard leaves open.
+:::
+
+@@ task
+Finish `rgmii_phy_if` and with it `eth_mac_1g_rgmii_fifo`, the MAC the KR260 will use. The starter has both modules; `rgmii_phy_if` still lacks its DDR flip-flops. Your `iddr` and `oddr` from [[04-vendor-primitives]] and the MAC with FIFOs from stage 4 are compiled with your design (`uses:`).
+
+## The design
+
+Module `rgmii_phy_if`:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `TARGET` | "GENERIC" | passed to every `iddr` and `oddr` |
+| `USE_CLK90` | "TRUE" | as in [[03-rgmii-tx]] |
+
+Its ports are those of `rgmii_rx_if` and `rgmii_tx_if` together, with `clk`, `clk90` and `rst` shared.
+
+1. The receive half is the one of [[02-rgmii-rx]]: `data_iddr_inst`, `iddr` five bits wide on `phy_rgmii_rx_clk`, giving `mac_gmii_rxd`, `rgmii_rx_ctl_1` and `rgmii_rx_ctl_2`; `mac_gmii_rx_dv` and `mac_gmii_rx_er` from them.
+2. The transmit half is the one of [[03-rgmii-tx]]: `clk_oddr_inst` for the PHY's clock and `data_oddr_inst` for the nibbles and `tx_ctl`.
+3. All three instances get `.TARGET(TARGET)`.
+4. The starter already has both clocks passed through and both reset registers.
+
+Module `eth_mac_1g_rgmii_fifo` is in the starter, complete: its parameters are `TARGET`, `USE_CLK90` and those of `eth_mac_1g_fifo`; its clocks are `gtx_clk`, `gtx_clk90`, `logic_clk` and the PHY's `rgmii_rx_clk`; its `speed` output is always `2'b10`. Synthesize builds it with `TARGET` "XILINX" for the KR260's part.
+
+Why this module: it is the MAC the board build of the last milestone instantiates for each of the KR260's two ports.
+
+## The testbench
+
+Module `tb`. Loop the instance back at its RGMII pins, send frames from `logic_clk` and check that each comes back, and check the phase of `rgmii_tx_clk` on every cycle. The planted bugs are:
+
+- an interface whose receive side swaps the nibbles
+- an interface whose `tx_ctl` carries `TX_ER` in the second half
+- an interface whose `rx_er` is the second half of `rx_ctl`
+- an interface that sends the PHY's clock upside down
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// RGMII to GMII and back, at 1 Gbit/s
+module rgmii_phy_if #(
+    parameter TARGET = "GENERIC",
+    parameter USE_CLK90 = "TRUE"
+) (
+    input  wire       clk,
+    input  wire       clk90,
+    input  wire       rst,
+
+    output wire       mac_gmii_rx_clk,
+    output wire       mac_gmii_rx_rst,
+    output wire [7:0] mac_gmii_rxd,
+    output wire       mac_gmii_rx_dv,
+    output wire       mac_gmii_rx_er,
+    output wire       mac_gmii_tx_clk,
+    output wire       mac_gmii_tx_rst,
+    input  wire [7:0] mac_gmii_txd,
+    input  wire       mac_gmii_tx_en,
+    input  wire       mac_gmii_tx_er,
+
+    input  wire       phy_rgmii_rx_clk,
+    input  wire [3:0] phy_rgmii_rxd,
+    input  wire       phy_rgmii_rx_ctl,
+    output wire       phy_rgmii_tx_clk,
+    output wire [3:0] phy_rgmii_txd,
+    output wire       phy_rgmii_tx_ctl
+);
+
+// Your code here: the receive half (as in rgmii_rx_if) and the transmit half (as in rgmii_tx_if), with
+// TARGET passed to the iddr and to both oddrs: data_iddr_inst, rgmii_rx_ctl_1 and _2, rx_dv,
+// rx_er, clk_oddr_inst and data_oddr_inst.
+
+assign mac_gmii_rx_clk = phy_rgmii_rx_clk;
+
+assign mac_gmii_tx_clk = clk;
+
+// each side leaves reset four cycles of its own clock after rst falls
+reg [3:0] tx_rst_reg = 4'hf;
+assign mac_gmii_tx_rst = tx_rst_reg[0];
+
+always @(posedge mac_gmii_tx_clk or posedge rst) begin
+    if (rst) begin
+        tx_rst_reg <= 4'hf;
+    end else begin
+        tx_rst_reg <= {1'b0, tx_rst_reg[3:1]};
+    end
+end
+
+reg [3:0] rx_rst_reg = 4'hf;
+assign mac_gmii_rx_rst = rx_rst_reg[0];
+
+always @(posedge mac_gmii_rx_clk or posedge rst) begin
+    if (rst) begin
+        rx_rst_reg <= 4'hf;
+    end else begin
+        rx_rst_reg <= {1'b0, rx_rst_reg[3:1]};
+    end
+end
+
+endmodule
+
+// the MAC with its FIFOs behind an RGMII interface
+module eth_mac_1g_rgmii_fifo #(
+    parameter TARGET = "GENERIC",
+    parameter USE_CLK90 = "TRUE",
+    parameter ENABLE_PADDING = 1,
+    parameter MIN_FRAME_LENGTH = 64,
+    parameter TX_FIFO_DEPTH = 4096,
+    parameter TX_FRAME_FIFO = 1,
+    parameter TX_DROP_OVERSIZE_FRAME = TX_FRAME_FIFO,
+    parameter TX_DROP_WHEN_FULL = 0,
+    parameter RX_FIFO_DEPTH = 4096,
+    parameter RX_FRAME_FIFO = 1,
+    parameter RX_DROP_OVERSIZE_FRAME = RX_FRAME_FIFO,
+    parameter RX_DROP_WHEN_FULL = RX_DROP_OVERSIZE_FRAME
+) (
+    input  wire       gtx_clk,
+    input  wire       gtx_clk90,
+    input  wire       gtx_rst,
+    input  wire       logic_clk,
+    input  wire       logic_rst,
+
+    input  wire [7:0] tx_axis_tdata,
+    input  wire       tx_axis_tvalid,
+    output wire       tx_axis_tready,
+    input  wire       tx_axis_tlast,
+    input  wire       tx_axis_tuser,
+
+    output wire [7:0] rx_axis_tdata,
+    output wire       rx_axis_tvalid,
+    input  wire       rx_axis_tready,
+    output wire       rx_axis_tlast,
+    output wire       rx_axis_tuser,
+
+    input  wire       rgmii_rx_clk,
+    input  wire [3:0] rgmii_rxd,
+    input  wire       rgmii_rx_ctl,
+    output wire       rgmii_tx_clk,
+    output wire [3:0] rgmii_txd,
+    output wire       rgmii_tx_ctl,
+
+    output wire       tx_error_underflow,
+    output wire       tx_fifo_overflow,
+    output wire       tx_fifo_bad_frame,
+    output wire       tx_fifo_good_frame,
+    output wire       rx_error_bad_frame,
+    output wire       rx_error_bad_fcs,
+    output wire       rx_fifo_overflow,
+    output wire       rx_fifo_bad_frame,
+    output wire       rx_fifo_good_frame,
+    output wire [1:0] speed,
+
+    input  wire [7:0] cfg_ifg,
+    input  wire       cfg_tx_enable,
+    input  wire       cfg_rx_enable
+);
+
+wire       rx_clk, rx_rst, tx_clk, tx_rst;
+wire [7:0] mac_gmii_rxd, mac_gmii_txd;
+wire       mac_gmii_rx_dv, mac_gmii_rx_er, mac_gmii_tx_en, mac_gmii_tx_er;
+
+// this course runs at 1 Gbit/s only
+assign speed = 2'b10;
+
+rgmii_phy_if #(
+    .TARGET(TARGET),
+    .USE_CLK90(USE_CLK90)
+)
+rgmii_phy_if_inst (
+    .clk(gtx_clk),
+    .clk90(gtx_clk90),
+    .rst(gtx_rst),
+    .mac_gmii_rx_clk(rx_clk),
+    .mac_gmii_rx_rst(rx_rst),
+    .mac_gmii_rxd(mac_gmii_rxd),
+    .mac_gmii_rx_dv(mac_gmii_rx_dv),
+    .mac_gmii_rx_er(mac_gmii_rx_er),
+    .mac_gmii_tx_clk(tx_clk),
+    .mac_gmii_tx_rst(tx_rst),
+    .mac_gmii_txd(mac_gmii_txd),
+    .mac_gmii_tx_en(mac_gmii_tx_en),
+    .mac_gmii_tx_er(mac_gmii_tx_er),
+    .phy_rgmii_rx_clk(rgmii_rx_clk),
+    .phy_rgmii_rxd(rgmii_rxd),
+    .phy_rgmii_rx_ctl(rgmii_rx_ctl),
+    .phy_rgmii_tx_clk(rgmii_tx_clk),
+    .phy_rgmii_txd(rgmii_txd),
+    .phy_rgmii_tx_ctl(rgmii_tx_ctl)
+);
+
+eth_mac_1g_fifo #(
+    .ENABLE_PADDING(ENABLE_PADDING),
+    .MIN_FRAME_LENGTH(MIN_FRAME_LENGTH),
+    .TX_FIFO_DEPTH(TX_FIFO_DEPTH),
+    .TX_FRAME_FIFO(TX_FRAME_FIFO),
+    .TX_DROP_OVERSIZE_FRAME(TX_DROP_OVERSIZE_FRAME),
+    .TX_DROP_WHEN_FULL(TX_DROP_WHEN_FULL),
+    .RX_FIFO_DEPTH(RX_FIFO_DEPTH),
+    .RX_FRAME_FIFO(RX_FRAME_FIFO),
+    .RX_DROP_OVERSIZE_FRAME(RX_DROP_OVERSIZE_FRAME),
+    .RX_DROP_WHEN_FULL(RX_DROP_WHEN_FULL)
+)
+eth_mac_1g_fifo_inst (
+    .rx_clk(rx_clk),
+    .rx_rst(rx_rst),
+    .tx_clk(tx_clk),
+    .tx_rst(tx_rst),
+    .logic_clk(logic_clk),
+    .logic_rst(logic_rst),
+    .tx_axis_tdata(tx_axis_tdata),
+    .tx_axis_tvalid(tx_axis_tvalid),
+    .tx_axis_tready(tx_axis_tready),
+    .tx_axis_tlast(tx_axis_tlast),
+    .tx_axis_tuser(tx_axis_tuser),
+    .rx_axis_tdata(rx_axis_tdata),
+    .rx_axis_tvalid(rx_axis_tvalid),
+    .rx_axis_tready(rx_axis_tready),
+    .rx_axis_tlast(rx_axis_tlast),
+    .rx_axis_tuser(rx_axis_tuser),
+    .gmii_rxd(mac_gmii_rxd),
+    .gmii_rx_dv(mac_gmii_rx_dv),
+    .gmii_rx_er(mac_gmii_rx_er),
+    .gmii_txd(mac_gmii_txd),
+    .gmii_tx_en(mac_gmii_tx_en),
+    .gmii_tx_er(mac_gmii_tx_er),
+    .tx_error_underflow(tx_error_underflow),
+    .tx_fifo_overflow(tx_fifo_overflow),
+    .tx_fifo_bad_frame(tx_fifo_bad_frame),
+    .tx_fifo_good_frame(tx_fifo_good_frame),
+    .rx_error_bad_frame(rx_error_bad_frame),
+    .rx_error_bad_fcs(rx_error_bad_fcs),
+    .rx_fifo_overflow(rx_fifo_overflow),
+    .rx_fifo_bad_frame(rx_fifo_bad_frame),
+    .rx_fifo_good_frame(rx_fifo_good_frame),
+    .cfg_ifg(cfg_ifg),
+    .cfg_tx_enable(cfg_tx_enable),
+    .cfg_rx_enable(cfg_rx_enable)
+);
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// RGMII to GMII and back, at 1 Gbit/s
+module rgmii_phy_if #(
+    parameter TARGET = "GENERIC",
+    parameter USE_CLK90 = "TRUE"
+) (
+    input  wire       clk,
+    input  wire       clk90,
+    input  wire       rst,
+
+    output wire       mac_gmii_rx_clk,
+    output wire       mac_gmii_rx_rst,
+    output wire [7:0] mac_gmii_rxd,
+    output wire       mac_gmii_rx_dv,
+    output wire       mac_gmii_rx_er,
+    output wire       mac_gmii_tx_clk,
+    output wire       mac_gmii_tx_rst,
+    input  wire [7:0] mac_gmii_txd,
+    input  wire       mac_gmii_tx_en,
+    input  wire       mac_gmii_tx_er,
+
+    input  wire       phy_rgmii_rx_clk,
+    input  wire [3:0] phy_rgmii_rxd,
+    input  wire       phy_rgmii_rx_ctl,
+    output wire       phy_rgmii_tx_clk,
+    output wire [3:0] phy_rgmii_txd,
+    output wire       phy_rgmii_tx_ctl
+);
+
+// receive
+wire rgmii_rx_ctl_1;
+wire rgmii_rx_ctl_2;
+
+assign mac_gmii_rx_clk = phy_rgmii_rx_clk;
+
+iddr #(
+    .TARGET(TARGET),
+    .WIDTH(5)
+)
+data_iddr_inst (
+    .clk(phy_rgmii_rx_clk),
+    .d({phy_rgmii_rxd, phy_rgmii_rx_ctl}),
+    .q1({mac_gmii_rxd[3:0], rgmii_rx_ctl_1}),
+    .q2({mac_gmii_rxd[7:4], rgmii_rx_ctl_2})
+);
+
+assign mac_gmii_rx_dv = rgmii_rx_ctl_1;
+assign mac_gmii_rx_er = rgmii_rx_ctl_1 ^ rgmii_rx_ctl_2;
+
+// transmit
+oddr #(
+    .TARGET(TARGET),
+    .WIDTH(1)
+)
+clk_oddr_inst (
+    .clk(USE_CLK90 == "TRUE" ? clk90 : clk),
+    .d1(1'b1),
+    .d2(1'b0),
+    .q(phy_rgmii_tx_clk)
+);
+
+oddr #(
+    .TARGET(TARGET),
+    .WIDTH(5)
+)
+data_oddr_inst (
+    .clk(clk),
+    .d1({mac_gmii_txd[3:0], mac_gmii_tx_en}),
+    .d2({mac_gmii_txd[7:4], mac_gmii_tx_en ^ mac_gmii_tx_er}),
+    .q({phy_rgmii_txd, phy_rgmii_tx_ctl})
+);
+
+assign mac_gmii_tx_clk = clk;
+
+// each side leaves reset four cycles of its own clock after rst falls
+reg [3:0] tx_rst_reg = 4'hf;
+assign mac_gmii_tx_rst = tx_rst_reg[0];
+
+always @(posedge mac_gmii_tx_clk or posedge rst) begin
+    if (rst) begin
+        tx_rst_reg <= 4'hf;
+    end else begin
+        tx_rst_reg <= {1'b0, tx_rst_reg[3:1]};
+    end
+end
+
+reg [3:0] rx_rst_reg = 4'hf;
+assign mac_gmii_rx_rst = rx_rst_reg[0];
+
+always @(posedge mac_gmii_rx_clk or posedge rst) begin
+    if (rst) begin
+        rx_rst_reg <= 4'hf;
+    end else begin
+        rx_rst_reg <= {1'b0, rx_rst_reg[3:1]};
+    end
+end
+
+endmodule
+
+// the MAC with its FIFOs behind an RGMII interface
+module eth_mac_1g_rgmii_fifo #(
+    parameter TARGET = "GENERIC",
+    parameter USE_CLK90 = "TRUE",
+    parameter ENABLE_PADDING = 1,
+    parameter MIN_FRAME_LENGTH = 64,
+    parameter TX_FIFO_DEPTH = 4096,
+    parameter TX_FRAME_FIFO = 1,
+    parameter TX_DROP_OVERSIZE_FRAME = TX_FRAME_FIFO,
+    parameter TX_DROP_WHEN_FULL = 0,
+    parameter RX_FIFO_DEPTH = 4096,
+    parameter RX_FRAME_FIFO = 1,
+    parameter RX_DROP_OVERSIZE_FRAME = RX_FRAME_FIFO,
+    parameter RX_DROP_WHEN_FULL = RX_DROP_OVERSIZE_FRAME
+) (
+    input  wire       gtx_clk,
+    input  wire       gtx_clk90,
+    input  wire       gtx_rst,
+    input  wire       logic_clk,
+    input  wire       logic_rst,
+
+    input  wire [7:0] tx_axis_tdata,
+    input  wire       tx_axis_tvalid,
+    output wire       tx_axis_tready,
+    input  wire       tx_axis_tlast,
+    input  wire       tx_axis_tuser,
+
+    output wire [7:0] rx_axis_tdata,
+    output wire       rx_axis_tvalid,
+    input  wire       rx_axis_tready,
+    output wire       rx_axis_tlast,
+    output wire       rx_axis_tuser,
+
+    input  wire       rgmii_rx_clk,
+    input  wire [3:0] rgmii_rxd,
+    input  wire       rgmii_rx_ctl,
+    output wire       rgmii_tx_clk,
+    output wire [3:0] rgmii_txd,
+    output wire       rgmii_tx_ctl,
+
+    output wire       tx_error_underflow,
+    output wire       tx_fifo_overflow,
+    output wire       tx_fifo_bad_frame,
+    output wire       tx_fifo_good_frame,
+    output wire       rx_error_bad_frame,
+    output wire       rx_error_bad_fcs,
+    output wire       rx_fifo_overflow,
+    output wire       rx_fifo_bad_frame,
+    output wire       rx_fifo_good_frame,
+    output wire [1:0] speed,
+
+    input  wire [7:0] cfg_ifg,
+    input  wire       cfg_tx_enable,
+    input  wire       cfg_rx_enable
+);
+
+wire       rx_clk, rx_rst, tx_clk, tx_rst;
+wire [7:0] mac_gmii_rxd, mac_gmii_txd;
+wire       mac_gmii_rx_dv, mac_gmii_rx_er, mac_gmii_tx_en, mac_gmii_tx_er;
+
+// this course runs at 1 Gbit/s only
+assign speed = 2'b10;
+
+rgmii_phy_if #(
+    .TARGET(TARGET),
+    .USE_CLK90(USE_CLK90)
+)
+rgmii_phy_if_inst (
+    .clk(gtx_clk),
+    .clk90(gtx_clk90),
+    .rst(gtx_rst),
+    .mac_gmii_rx_clk(rx_clk),
+    .mac_gmii_rx_rst(rx_rst),
+    .mac_gmii_rxd(mac_gmii_rxd),
+    .mac_gmii_rx_dv(mac_gmii_rx_dv),
+    .mac_gmii_rx_er(mac_gmii_rx_er),
+    .mac_gmii_tx_clk(tx_clk),
+    .mac_gmii_tx_rst(tx_rst),
+    .mac_gmii_txd(mac_gmii_txd),
+    .mac_gmii_tx_en(mac_gmii_tx_en),
+    .mac_gmii_tx_er(mac_gmii_tx_er),
+    .phy_rgmii_rx_clk(rgmii_rx_clk),
+    .phy_rgmii_rxd(rgmii_rxd),
+    .phy_rgmii_rx_ctl(rgmii_rx_ctl),
+    .phy_rgmii_tx_clk(rgmii_tx_clk),
+    .phy_rgmii_txd(rgmii_txd),
+    .phy_rgmii_tx_ctl(rgmii_tx_ctl)
+);
+
+eth_mac_1g_fifo #(
+    .ENABLE_PADDING(ENABLE_PADDING),
+    .MIN_FRAME_LENGTH(MIN_FRAME_LENGTH),
+    .TX_FIFO_DEPTH(TX_FIFO_DEPTH),
+    .TX_FRAME_FIFO(TX_FRAME_FIFO),
+    .TX_DROP_OVERSIZE_FRAME(TX_DROP_OVERSIZE_FRAME),
+    .TX_DROP_WHEN_FULL(TX_DROP_WHEN_FULL),
+    .RX_FIFO_DEPTH(RX_FIFO_DEPTH),
+    .RX_FRAME_FIFO(RX_FRAME_FIFO),
+    .RX_DROP_OVERSIZE_FRAME(RX_DROP_OVERSIZE_FRAME),
+    .RX_DROP_WHEN_FULL(RX_DROP_WHEN_FULL)
+)
+eth_mac_1g_fifo_inst (
+    .rx_clk(rx_clk),
+    .rx_rst(rx_rst),
+    .tx_clk(tx_clk),
+    .tx_rst(tx_rst),
+    .logic_clk(logic_clk),
+    .logic_rst(logic_rst),
+    .tx_axis_tdata(tx_axis_tdata),
+    .tx_axis_tvalid(tx_axis_tvalid),
+    .tx_axis_tready(tx_axis_tready),
+    .tx_axis_tlast(tx_axis_tlast),
+    .tx_axis_tuser(tx_axis_tuser),
+    .rx_axis_tdata(rx_axis_tdata),
+    .rx_axis_tvalid(rx_axis_tvalid),
+    .rx_axis_tready(rx_axis_tready),
+    .rx_axis_tlast(rx_axis_tlast),
+    .rx_axis_tuser(rx_axis_tuser),
+    .gmii_rxd(mac_gmii_rxd),
+    .gmii_rx_dv(mac_gmii_rx_dv),
+    .gmii_rx_er(mac_gmii_rx_er),
+    .gmii_txd(mac_gmii_txd),
+    .gmii_tx_en(mac_gmii_tx_en),
+    .gmii_tx_er(mac_gmii_tx_er),
+    .tx_error_underflow(tx_error_underflow),
+    .tx_fifo_overflow(tx_fifo_overflow),
+    .tx_fifo_bad_frame(tx_fifo_bad_frame),
+    .tx_fifo_good_frame(tx_fifo_good_frame),
+    .rx_error_bad_frame(rx_error_bad_frame),
+    .rx_error_bad_fcs(rx_error_bad_fcs),
+    .rx_fifo_overflow(rx_fifo_overflow),
+    .rx_fifo_bad_frame(rx_fifo_bad_frame),
+    .rx_fifo_good_frame(rx_fifo_good_frame),
+    .cfg_ifg(cfg_ifg),
+    .cfg_tx_enable(cfg_tx_enable),
+    .cfg_rx_enable(cfg_rx_enable)
+);
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg clk = 1'b0;
+reg clk90 = 1'b0;
+reg logic_clk = 1'b0;
+reg rst = 1'b1;
+always #4 clk = ~clk;
+initial begin
+    #2;
+    forever #4 clk90 = ~clk90;
+end
+always #5 logic_clk = ~logic_clk;
+
+reg  [7:0] tx_axis_tdata = 8'd0;
+reg        tx_axis_tvalid = 1'b0, tx_axis_tlast = 1'b0;
+wire       tx_axis_tready;
+wire [7:0] rx_axis_tdata;
+wire       rx_axis_tvalid, rx_axis_tlast, rx_axis_tuser;
+wire       rgmii_clk, rgmii_ctl;
+wire [3:0] rgmii_d;
+
+// the MAC in loopback at its RGMII pins
+eth_mac_1g_rgmii_fifo dut (
+    .gtx_clk(clk), .gtx_clk90(clk90), .gtx_rst(rst), .logic_clk(logic_clk), .logic_rst(rst),
+    .tx_axis_tdata(tx_axis_tdata), .tx_axis_tvalid(tx_axis_tvalid), .tx_axis_tready(tx_axis_tready),
+    .tx_axis_tlast(tx_axis_tlast), .tx_axis_tuser(1'b0),
+    .rx_axis_tdata(rx_axis_tdata), .rx_axis_tvalid(rx_axis_tvalid), .rx_axis_tready(1'b1),
+    .rx_axis_tlast(rx_axis_tlast), .rx_axis_tuser(rx_axis_tuser),
+    .rgmii_rx_clk(rgmii_clk), .rgmii_rxd(rgmii_d), .rgmii_rx_ctl(rgmii_ctl),
+    .rgmii_tx_clk(rgmii_clk), .rgmii_txd(rgmii_d), .rgmii_tx_ctl(rgmii_ctl),
+    .tx_error_underflow(), .tx_fifo_overflow(), .tx_fifo_bad_frame(), .tx_fifo_good_frame(),
+    .rx_error_bad_frame(), .rx_error_bad_fcs(), .rx_fifo_overflow(), .rx_fifo_bad_frame(), .rx_fifo_good_frame(),
+    .speed(),
+    .cfg_ifg(8'd12), .cfg_tx_enable(1'b1), .cfg_rx_enable(1'b1)
+);
+
+integer errors = 0;
+integer i, len;
+reg [7:0] frame [0:127];
+
+// the running frame: 02 00 00 00 00 02  02 00 00 00 00 01  88 B5  48 69
+reg [127:0] running = 128'h02000000000202000000000188B54869;
+
+// what must come back: each frame padded to 60 bytes
+reg [7:0] want [0:1023];
+reg       want_last [0:1023];
+integer   n_want = 0, n_out = 0;
+
+task send;                   // frame[0..len-1] into the MAC, on logic_clk
+    integer k;
+    begin
+        for (k = 0; k < len || k < 60; k = k + 1) begin
+            want[n_want] = (k < len) ? frame[k] : 8'h00;
+            want_last[n_want] = (k == ((len < 60) ? 59 : len - 1));
+            n_want = n_want + 1;
+        end
+        k = 0;
+        while (k < len) begin
+            tx_axis_tdata = frame[k];
+            tx_axis_tvalid = 1'b1;
+            tx_axis_tlast = (k == len - 1);
+            @(posedge logic_clk);
+            if (tx_axis_tready) k = k + 1;
+            @(negedge logic_clk);
+        end
+        tx_axis_tvalid = 1'b0;
+        tx_axis_tlast = 1'b0;
+    end
+endtask
+
+// what comes back, byte by byte against the scoreboard
+always @(posedge logic_clk) begin
+    if (rx_axis_tvalid) begin
+        if (n_out >= n_want || rx_axis_tdata !== want[n_out] || rx_axis_tlast !== want_last[n_out] ||
+            (rx_axis_tlast && rx_axis_tuser)) begin
+            $display("t=%0d ns: byte %0d back is %h (last %b user %b)", $time, n_out, rx_axis_tdata,
+                     rx_axis_tlast, rx_axis_tuser);
+            errors = errors + 1;
+        end
+        n_out = n_out + 1;
+    end
+end
+
+// the PHY's clock, on every cycle: low 1 ns after the rising edge of clk, high 2 ns later
+always @(posedge clk) begin
+    #1;
+    if (!rst && rgmii_clk !== 1'b0) begin
+        $display("t=%0d ns: rgmii_tx_clk is high 1 ns after the rising edge of clk", $time);
+        errors = errors + 1;
+    end
+    #2;
+    if (!rst && rgmii_clk !== 1'b1) begin
+        $display("t=%0d ns: rgmii_tx_clk is low 3 ns after the rising edge of clk", $time);
+        errors = errors + 1;
+    end
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (5) @(negedge logic_clk);
+    rst = 1'b0;
+    repeat (20) @(negedge logic_clk);      // both sides out of reset
+
+    // Story: the running frame, 100 bytes and one byte make the round trip. A swapped nibble
+    // or a wrongly coded control wire, on either side, makes every frame bad, so nothing comes
+    // back; a PHY clock upside down shows in the phase check and corrupts every frame.
+    len = 16;
+    for (i = 0; i < 16; i = i + 1) frame[i] = running >> (120 - 8 * i);
+    send;
+    len = 100;
+    for (i = 0; i < len; i = i + 1) frame[i] = 8'h40 + i;
+    send;
+    len = 1;
+    frame[0] = 8'hA5;
+    send;
+    repeat (300) @(negedge logic_clk);
+
+    if (n_out !== n_want) begin
+        $display("t=%0d ns: %0d bytes came back, expected %0d", $time, n_out, n_want);
+        errors = errors + 1;
+    end
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+[[02-rgmii-rx]] and [[03-rgmii-tx]] in one module, with one addition: `.TARGET(TARGET)` on each DDR instance, so that the KR260 build gets the I/O flip-flops. `eth_mac_1g_rgmii_fifo` then only wires the interface's two clocks and resets into `eth_mac_1g_fifo`.
+
+The model testbench loops the instance back at its pins and checks the round trip with the stream source and sink of stage 4.
+
+- **Every frame** catches the swapped nibbles, the wrongly coded `tx_ctl` and the `rx_er` from the second half: each makes every frame bad on arrival, so the receive FIFO drops it and nothing comes back.
+- **The phase check** catches the clock upside down, which also makes the receive side sample the wrong halves.
+- A `TARGET` that is not passed down cannot be seen in simulation; Synthesize shows it, with fabric flip-flops where the I/O tile's should be.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg clk = 1'b0;
+reg clk90 = 1'b0;
+reg logic_clk = 1'b0;
+reg phy_clk = 1'b0;          // the clock of the PHY model that sends to B
+reg rst = 1'b1;
+always #4 clk = ~clk;
+initial begin
+    #2;
+    forever #4 clk90 = ~clk90;
+end
+always #5 logic_clk = ~logic_clk;
+initial begin
+    #1.3;
+    forever #4 phy_clk = ~phy_clk;
+end
+
+integer errors = 0;
+reg     stuck = 1'b0;
+integer seed_a = 61, seed_t = 62, seed_r = 63;
+
+task automatic fail;
+    input [8*56-1:0] what;
+    begin
+        if (errors < 6) $display("t=%0d ns: %0s", $time, what);
+        errors = errors + 1;
+    end
+endtask
+
+function [31:0] crc_byte;
+    input [31:0] crc;
+    input [7:0] data;
+    integer j;
+    reg [31:0] c;
+    begin
+        c = crc ^ {24'd0, data};
+        for (j = 0; j < 8; j = j + 1) c = c[0] ? (c >> 1) ^ 32'hEDB88320 : (c >> 1);
+        crc_byte = c;
+    end
+endfunction
+
+// ================= A: the defaults, in loopback at the pins
+reg  [7:0] a_tdata = 8'd0;
+reg        a_tvalid = 1'b0, a_tlast = 1'b0, a_tuser = 1'b0;
+wire       a_tready;
+wire [7:0] a_rdata;
+wire       a_rvalid, a_rlast, a_ruser, a_clk, a_ctl;
+wire [3:0] a_d;
+wire [1:0] a_speed;
+eth_mac_1g_rgmii_fifo dut_a (
+    .gtx_clk(clk), .gtx_clk90(clk90), .gtx_rst(rst), .logic_clk(logic_clk), .logic_rst(rst),
+    .tx_axis_tdata(a_tdata), .tx_axis_tvalid(a_tvalid), .tx_axis_tready(a_tready), .tx_axis_tlast(a_tlast),
+    .tx_axis_tuser(a_tuser),
+    .rx_axis_tdata(a_rdata), .rx_axis_tvalid(a_rvalid), .rx_axis_tready(1'b1), .rx_axis_tlast(a_rlast),
+    .rx_axis_tuser(a_ruser),
+    .rgmii_rx_clk(a_clk), .rgmii_rxd(a_d), .rgmii_rx_ctl(a_ctl),
+    .rgmii_tx_clk(a_clk), .rgmii_txd(a_d), .rgmii_tx_ctl(a_ctl),
+    .tx_error_underflow(), .tx_fifo_overflow(), .tx_fifo_bad_frame(), .tx_fifo_good_frame(),
+    .rx_error_bad_frame(), .rx_error_bad_fcs(), .rx_fifo_overflow(), .rx_fifo_bad_frame(), .rx_fifo_good_frame(),
+    .speed(a_speed), .cfg_ifg(8'd12), .cfg_tx_enable(1'b1), .cfg_rx_enable(1'b1)
+);
+
+reg [7:0] a_q [0:65535];
+reg       a_ql [0:65535];
+integer   a_qw = 0, a_qr = 0, a_sent = 0, a_back = 0;
+
+task a_send;                 // len random bytes; a good frame must come back padded to 60
+    input integer len;
+    input bad;
+    integer k, t;
+    reg [7:0] b;
+    begin
+        k = 0;
+        t = 0;
+        while (k < len && !stuck) begin
+            t = t + 1;
+            if (t > 20000) begin
+                fail("A: a byte was never taken");
+                stuck = 1'b1;
+            end
+            b = $random(seed_a);
+            a_tdata = b;
+            a_tvalid = 1'b1;
+            a_tlast = (k == len - 1);
+            a_tuser = bad && (k == len - 1);
+            @(posedge logic_clk);
+            if (a_tready) begin
+                if (!bad) begin
+                    a_q[a_qw % 65536] = b;
+                    a_ql[a_qw % 65536] = (k == len - 1) && (len >= 60);
+                    a_qw = a_qw + 1;
+                end
+                k = k + 1;
+            end
+            @(negedge logic_clk);
+        end
+        a_tvalid = 1'b0;
+        a_tlast = 1'b0;
+        a_tuser = 1'b0;
+        if (!bad) begin
+            for (k = len; k < 60; k = k + 1) begin
+                a_q[a_qw % 65536] = 8'h00;
+                a_ql[a_qw % 65536] = (k == 59);
+                a_qw = a_qw + 1;
+            end
+            a_sent = a_sent + 1;
+        end
+    end
+endtask
+
+always @(posedge logic_clk) begin
+    if (a_rvalid) begin
+        if (a_qr >= a_qw || a_rdata !== a_q[a_qr % 65536] || a_rlast !== a_ql[a_qr % 65536] || (a_rlast && a_ruser))
+            fail("A: a byte came back wrong");
+        a_qr = a_qr + 1;
+        if (a_rlast) a_back = a_back + 1;
+    end
+end
+
+// ================= B: without the 90 degree clock; its wire decoded by a model of the PHY,
+// its receive side fed by another one on a clock of its own
+reg  [7:0] b_tdata = 8'd0;
+reg        b_tvalid = 1'b0, b_tlast = 1'b0;
+wire       b_tready;
+wire [7:0] b_rdata;
+wire       b_rvalid, b_rlast, b_ruser, b_tclk, b_tctl;
+wire [3:0] b_td;
+reg  [3:0] b_rd = 4'd0;
+reg        b_rctl = 1'b0;
+wire       b_rbf, b_rbc, b_rgood;
+eth_mac_1g_rgmii_fifo #(.USE_CLK90("FALSE")) dut_b (
+    .gtx_clk(clk), .gtx_clk90(clk90), .gtx_rst(rst), .logic_clk(logic_clk), .logic_rst(rst),
+    .tx_axis_tdata(b_tdata), .tx_axis_tvalid(b_tvalid), .tx_axis_tready(b_tready), .tx_axis_tlast(b_tlast),
+    .tx_axis_tuser(1'b0),
+    .rx_axis_tdata(b_rdata), .rx_axis_tvalid(b_rvalid), .rx_axis_tready(1'b1), .rx_axis_tlast(b_rlast),
+    .rx_axis_tuser(b_ruser),
+    .rgmii_rx_clk(phy_clk), .rgmii_rxd(b_rd), .rgmii_rx_ctl(b_rctl),
+    .rgmii_tx_clk(b_tclk), .rgmii_txd(b_td), .rgmii_tx_ctl(b_tctl),
+    .tx_error_underflow(), .tx_fifo_overflow(), .tx_fifo_bad_frame(), .tx_fifo_good_frame(),
+    .rx_error_bad_frame(b_rbf), .rx_error_bad_fcs(b_rbc), .rx_fifo_overflow(), .rx_fifo_bad_frame(),
+    .rx_fifo_good_frame(b_rgood),
+    .speed(), .cfg_ifg(8'd12), .cfg_tx_enable(1'b1), .cfg_rx_enable(1'b1)
+);
+
+// B's sending side: frames of known content; the wire is sampled 2 ns after each edge of clk
+integer bt_len [0:255];
+integer bt_sent = 0, bt_wire = 0;
+task b_send_tx;
+    input integer len;
+    integer k, t;
+    begin
+        bt_len[bt_sent % 256] = len;
+        k = 0;
+        t = 0;
+        while (k < len && !stuck) begin
+            t = t + 1;
+            if (t > 20000) begin
+                fail("B: a byte was never taken");
+                stuck = 1'b1;
+            end
+            b_tdata = bt_sent * 9 + k;
+            b_tvalid = 1'b1;
+            b_tlast = (k == len - 1);
+            @(posedge logic_clk);
+            if (b_tready) k = k + 1;
+            @(negedge logic_clk);
+        end
+        b_tvalid = 1'b0;
+        b_tlast = 1'b0;
+        bt_sent = bt_sent + 1;
+    end
+endtask
+
+reg [3:0] lo;
+reg       en_1, en_d = 1'b0;
+reg [7:0] w_got [0:2047];
+integer   w_n = 0;
+task check_wire;             // the frame in w_got against frame number bt_wire
+    integer k, len, total;
+    reg [31:0] c;
+    reg [7:0] want;
+    reg bad;
+    begin
+        len = bt_len[bt_wire % 256];
+        total = (len < 60) ? 60 : len;
+        bad = (w_n != 8 + total + 4);
+        for (k = 0; k < 7; k = k + 1) if (w_got[k] !== 8'h55) bad = 1'b1;
+        if (w_got[7] !== 8'hD5) bad = 1'b1;
+        c = 32'hFFFFFFFF;
+        for (k = 0; k < total; k = k + 1) begin
+            want = (k < len) ? (bt_wire * 9 + k) : 8'h00;
+            if (8 + k < w_n && w_got[8 + k] !== want) bad = 1'b1;
+            c = crc_byte(c, want);
+        end
+        c = ~c;
+        for (k = 0; k < 4; k = k + 1) if (8 + total + k < w_n && w_got[8 + total + k] !== c[8*k +: 8]) bad = 1'b1;
+        if (bad) fail("B: a frame on the wire is wrong");
+        bt_wire = bt_wire + 1;
+    end
+endtask
+always @(posedge clk) begin
+    #1;
+    if (!rst && b_tclk !== 1'b1) fail("B: rgmii_tx_clk is not high 1 ns after the rising edge");
+    #1;
+    lo = b_td;
+    en_1 = b_tctl;
+    #4;                                        // 2 ns after the falling edge
+    if (!rst && b_tclk !== 1'b0) fail("B: rgmii_tx_clk is not low after the falling edge");
+    if (en_1) begin
+        if (b_tctl !== 1'b1) fail("B: TX_ER on the wire");
+        if (w_n < 2048) w_got[w_n] = {b_td, lo};
+        w_n = w_n + 1;
+    end else if (en_d) begin
+        check_wire;
+        w_n = 0;
+    end
+    en_d = en_1;
+end
+
+// B's receiving side: frames from the PHY model, 2 ns before each edge of phy_clk; kind 0
+// good, 1 bad FCS, 2 RX_ER on a data byte. Byte 0 and 1 carry the frame's number.
+integer br_len [0:255];
+integer br_kind [0:255];
+integer br_sent = 0, br_good = 0, br_fcs = 0, br_er = 0;
+integer n_bf = 0, n_bc = 0, n_good = 0;
+reg [7:0] fb [0:1599];
+task b_send_rx;
+    input integer len;
+    input integer kind;
+    integer k;
+    reg [31:0] c;
+    begin
+        br_len[br_sent % 256] = len;
+        br_kind[br_sent % 256] = kind;
+        c = 32'hFFFFFFFF;
+        for (k = 0; k < len; k = k + 1) begin
+            fb[k] = (k == 0) ? br_sent : (br_sent * 5 + k * 3);
+            c = crc_byte(c, fb[k]);
+        end
+        c = ~c;
+        for (k = 0; k < 4; k = k + 1) fb[len + k] = c[8*k +: 8];
+        if (kind == 1) fb[len + 2] = fb[len + 2] ^ 8'h08;
+        @(negedge phy_clk);
+        // 7 preamble bytes, the SFD, the frame and its FCS; each nibble 2 ns before its edge
+        for (k = 0; k < len + 12; k = k + 1) begin
+            #2;
+            b_rd = (k < 8) ? 4'h5 : fb[k - 8][3:0];
+            b_rctl = 1'b1;
+            @(posedge phy_clk);
+            #2;
+            b_rd = (k < 7) ? 4'h5 : (k == 7) ? 4'hD : fb[k - 8][7:4];
+            b_rctl = 1'b1 ^ (kind == 2 && k - 8 == len / 2);
+            @(negedge phy_clk);
+        end
+        // then twelve idle bytes
+        #2;
+        b_rd = 4'h0;
+        b_rctl = 1'b0;
+        repeat (12) @(negedge phy_clk);
+        if (kind == 0) br_good = br_good + 1;
+        if (kind == 1) br_fcs = br_fcs + 1;
+        if (kind == 2) br_er = br_er + 1;
+        br_sent = br_sent + 1;
+    end
+endtask
+
+integer cur = -1, pos = 0, last_out = -1, f;
+always @(posedge logic_clk) begin
+    if (b_rbf) n_bf = n_bf + 1;
+    if (b_rbc) n_bc = n_bc + 1;
+    if (b_rgood) n_good = n_good + 1;
+    if (b_rvalid) begin
+        if (pos == 0) begin
+            cur = -1;
+            for (f = last_out + 1; f <= br_sent && cur < 0; f = f + 1)     // the frame in flight too
+                if (b_rdata == f[7:0] && br_kind[f % 256] == 0) cur = f;
+            if (cur < 0) fail("B: a frame came out that was not sent good");
+        end else if (cur >= 0 && b_rdata !== ((cur * 5 + pos * 3) & 8'hFF)) fail("B: a received byte is wrong");
+        if (b_rlast) begin
+            if (cur >= 0 && (pos != br_len[cur % 256] - 1 || b_ruser)) fail("B: a received frame ends wrong");
+            if (cur >= 0) last_out = cur;
+            pos = 0;
+        end else begin
+            pos = pos + 1;
+        end
+    end
+end
+
+// ================= stimulus
+integer n, k2;
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (5) @(negedge logic_clk);
+    rst = 1'b0;
+    repeat (20) @(negedge logic_clk);
+    if (a_speed !== 2'b10) fail("speed is not 2'b10");
+
+    fork
+        begin
+            a_send(16, 0);
+            a_send(1, 0);
+            a_send(59, 0);
+            a_send(61, 0);
+            a_send(30, 1);
+            a_send(100, 0);
+        end
+        begin
+            b_send_tx(16);
+            b_send_tx(1);
+            b_send_tx(70);
+        end
+        begin
+            b_send_rx(20, 0);
+            b_send_rx(40, 1);
+            b_send_rx(40, 2);
+            b_send_rx(60, 0);
+        end
+    join
+    repeat (300) @(negedge logic_clk);
+    $dumpoff;
+
+    fork
+        for (n = 0; n < 40 && !stuck; n = n + 1) begin
+            a_send(1 + $unsigned($random(seed_a)) % 200, ($unsigned($random(seed_a)) % 8 == 0));
+            repeat ($unsigned($random(seed_a)) % 20) @(negedge logic_clk);
+        end
+        for (n = 0; n < 30 && !stuck; n = n + 1) begin
+            b_send_tx(1 + $unsigned($random(seed_t)) % 150);
+            repeat ($unsigned($random(seed_t)) % 20) @(negedge logic_clk);
+        end
+        for (n = 0; n < 30; n = n + 1) begin
+            k2 = $unsigned($random(seed_r)) % 6;
+            b_send_rx(2 + $unsigned($random(seed_r)) % 150, (k2 < 4) ? 0 : k2 - 3);
+        end
+    join
+    repeat (1500) @(negedge logic_clk);
+
+    if (a_qr != a_qw || a_back != a_sent) fail("A: frames sent did not all come back");
+    if (bt_wire != bt_sent) fail("B: frames sent did not all reach the wire");
+    if (n_good != br_good || n_bf != br_fcs + br_er || n_bc != br_fcs) fail("B: receive status pulses");
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ mutant The receive side swaps the nibbles
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// RGMII to GMII and back, at 1 Gbit/s
+module rgmii_phy_if #(
+    parameter TARGET = "GENERIC",
+    parameter USE_CLK90 = "TRUE"
+) (
+    input  wire       clk,
+    input  wire       clk90,
+    input  wire       rst,
+
+    output wire       mac_gmii_rx_clk,
+    output wire       mac_gmii_rx_rst,
+    output wire [7:0] mac_gmii_rxd,
+    output wire       mac_gmii_rx_dv,
+    output wire       mac_gmii_rx_er,
+    output wire       mac_gmii_tx_clk,
+    output wire       mac_gmii_tx_rst,
+    input  wire [7:0] mac_gmii_txd,
+    input  wire       mac_gmii_tx_en,
+    input  wire       mac_gmii_tx_er,
+
+    input  wire       phy_rgmii_rx_clk,
+    input  wire [3:0] phy_rgmii_rxd,
+    input  wire       phy_rgmii_rx_ctl,
+    output wire       phy_rgmii_tx_clk,
+    output wire [3:0] phy_rgmii_txd,
+    output wire       phy_rgmii_tx_ctl
+);
+
+// receive
+wire rgmii_rx_ctl_1;
+wire rgmii_rx_ctl_2;
+
+assign mac_gmii_rx_clk = phy_rgmii_rx_clk;
+
+iddr #(
+    .TARGET(TARGET),
+    .WIDTH(5)
+)
+data_iddr_inst (
+    .clk(phy_rgmii_rx_clk),
+    .d({phy_rgmii_rxd, phy_rgmii_rx_ctl}),
+    .q1({mac_gmii_rxd[7:4], rgmii_rx_ctl_1}),
+    .q2({mac_gmii_rxd[3:0], rgmii_rx_ctl_2})
+);
+
+assign mac_gmii_rx_dv = rgmii_rx_ctl_1;
+assign mac_gmii_rx_er = rgmii_rx_ctl_1 ^ rgmii_rx_ctl_2;
+
+// transmit
+oddr #(
+    .TARGET(TARGET),
+    .WIDTH(1)
+)
+clk_oddr_inst (
+    .clk(USE_CLK90 == "TRUE" ? clk90 : clk),
+    .d1(1'b1),
+    .d2(1'b0),
+    .q(phy_rgmii_tx_clk)
+);
+
+oddr #(
+    .TARGET(TARGET),
+    .WIDTH(5)
+)
+data_oddr_inst (
+    .clk(clk),
+    .d1({mac_gmii_txd[3:0], mac_gmii_tx_en}),
+    .d2({mac_gmii_txd[7:4], mac_gmii_tx_en ^ mac_gmii_tx_er}),
+    .q({phy_rgmii_txd, phy_rgmii_tx_ctl})
+);
+
+assign mac_gmii_tx_clk = clk;
+
+// each side leaves reset four cycles of its own clock after rst falls
+reg [3:0] tx_rst_reg = 4'hf;
+assign mac_gmii_tx_rst = tx_rst_reg[0];
+
+always @(posedge mac_gmii_tx_clk or posedge rst) begin
+    if (rst) begin
+        tx_rst_reg <= 4'hf;
+    end else begin
+        tx_rst_reg <= {1'b0, tx_rst_reg[3:1]};
+    end
+end
+
+reg [3:0] rx_rst_reg = 4'hf;
+assign mac_gmii_rx_rst = rx_rst_reg[0];
+
+always @(posedge mac_gmii_rx_clk or posedge rst) begin
+    if (rst) begin
+        rx_rst_reg <= 4'hf;
+    end else begin
+        rx_rst_reg <= {1'b0, rx_rst_reg[3:1]};
+    end
+end
+
+endmodule
+
+// the MAC with its FIFOs behind an RGMII interface
+module eth_mac_1g_rgmii_fifo #(
+    parameter TARGET = "GENERIC",
+    parameter USE_CLK90 = "TRUE",
+    parameter ENABLE_PADDING = 1,
+    parameter MIN_FRAME_LENGTH = 64,
+    parameter TX_FIFO_DEPTH = 4096,
+    parameter TX_FRAME_FIFO = 1,
+    parameter TX_DROP_OVERSIZE_FRAME = TX_FRAME_FIFO,
+    parameter TX_DROP_WHEN_FULL = 0,
+    parameter RX_FIFO_DEPTH = 4096,
+    parameter RX_FRAME_FIFO = 1,
+    parameter RX_DROP_OVERSIZE_FRAME = RX_FRAME_FIFO,
+    parameter RX_DROP_WHEN_FULL = RX_DROP_OVERSIZE_FRAME
+) (
+    input  wire       gtx_clk,
+    input  wire       gtx_clk90,
+    input  wire       gtx_rst,
+    input  wire       logic_clk,
+    input  wire       logic_rst,
+
+    input  wire [7:0] tx_axis_tdata,
+    input  wire       tx_axis_tvalid,
+    output wire       tx_axis_tready,
+    input  wire       tx_axis_tlast,
+    input  wire       tx_axis_tuser,
+
+    output wire [7:0] rx_axis_tdata,
+    output wire       rx_axis_tvalid,
+    input  wire       rx_axis_tready,
+    output wire       rx_axis_tlast,
+    output wire       rx_axis_tuser,
+
+    input  wire       rgmii_rx_clk,
+    input  wire [3:0] rgmii_rxd,
+    input  wire       rgmii_rx_ctl,
+    output wire       rgmii_tx_clk,
+    output wire [3:0] rgmii_txd,
+    output wire       rgmii_tx_ctl,
+
+    output wire       tx_error_underflow,
+    output wire       tx_fifo_overflow,
+    output wire       tx_fifo_bad_frame,
+    output wire       tx_fifo_good_frame,
+    output wire       rx_error_bad_frame,
+    output wire       rx_error_bad_fcs,
+    output wire       rx_fifo_overflow,
+    output wire       rx_fifo_bad_frame,
+    output wire       rx_fifo_good_frame,
+    output wire [1:0] speed,
+
+    input  wire [7:0] cfg_ifg,
+    input  wire       cfg_tx_enable,
+    input  wire       cfg_rx_enable
+);
+
+wire       rx_clk, rx_rst, tx_clk, tx_rst;
+wire [7:0] mac_gmii_rxd, mac_gmii_txd;
+wire       mac_gmii_rx_dv, mac_gmii_rx_er, mac_gmii_tx_en, mac_gmii_tx_er;
+
+// this course runs at 1 Gbit/s only
+assign speed = 2'b10;
+
+rgmii_phy_if #(
+    .TARGET(TARGET),
+    .USE_CLK90(USE_CLK90)
+)
+rgmii_phy_if_inst (
+    .clk(gtx_clk),
+    .clk90(gtx_clk90),
+    .rst(gtx_rst),
+    .mac_gmii_rx_clk(rx_clk),
+    .mac_gmii_rx_rst(rx_rst),
+    .mac_gmii_rxd(mac_gmii_rxd),
+    .mac_gmii_rx_dv(mac_gmii_rx_dv),
+    .mac_gmii_rx_er(mac_gmii_rx_er),
+    .mac_gmii_tx_clk(tx_clk),
+    .mac_gmii_tx_rst(tx_rst),
+    .mac_gmii_txd(mac_gmii_txd),
+    .mac_gmii_tx_en(mac_gmii_tx_en),
+    .mac_gmii_tx_er(mac_gmii_tx_er),
+    .phy_rgmii_rx_clk(rgmii_rx_clk),
+    .phy_rgmii_rxd(rgmii_rxd),
+    .phy_rgmii_rx_ctl(rgmii_rx_ctl),
+    .phy_rgmii_tx_clk(rgmii_tx_clk),
+    .phy_rgmii_txd(rgmii_txd),
+    .phy_rgmii_tx_ctl(rgmii_tx_ctl)
+);
+
+eth_mac_1g_fifo #(
+    .ENABLE_PADDING(ENABLE_PADDING),
+    .MIN_FRAME_LENGTH(MIN_FRAME_LENGTH),
+    .TX_FIFO_DEPTH(TX_FIFO_DEPTH),
+    .TX_FRAME_FIFO(TX_FRAME_FIFO),
+    .TX_DROP_OVERSIZE_FRAME(TX_DROP_OVERSIZE_FRAME),
+    .TX_DROP_WHEN_FULL(TX_DROP_WHEN_FULL),
+    .RX_FIFO_DEPTH(RX_FIFO_DEPTH),
+    .RX_FRAME_FIFO(RX_FRAME_FIFO),
+    .RX_DROP_OVERSIZE_FRAME(RX_DROP_OVERSIZE_FRAME),
+    .RX_DROP_WHEN_FULL(RX_DROP_WHEN_FULL)
+)
+eth_mac_1g_fifo_inst (
+    .rx_clk(rx_clk),
+    .rx_rst(rx_rst),
+    .tx_clk(tx_clk),
+    .tx_rst(tx_rst),
+    .logic_clk(logic_clk),
+    .logic_rst(logic_rst),
+    .tx_axis_tdata(tx_axis_tdata),
+    .tx_axis_tvalid(tx_axis_tvalid),
+    .tx_axis_tready(tx_axis_tready),
+    .tx_axis_tlast(tx_axis_tlast),
+    .tx_axis_tuser(tx_axis_tuser),
+    .rx_axis_tdata(rx_axis_tdata),
+    .rx_axis_tvalid(rx_axis_tvalid),
+    .rx_axis_tready(rx_axis_tready),
+    .rx_axis_tlast(rx_axis_tlast),
+    .rx_axis_tuser(rx_axis_tuser),
+    .gmii_rxd(mac_gmii_rxd),
+    .gmii_rx_dv(mac_gmii_rx_dv),
+    .gmii_rx_er(mac_gmii_rx_er),
+    .gmii_txd(mac_gmii_txd),
+    .gmii_tx_en(mac_gmii_tx_en),
+    .gmii_tx_er(mac_gmii_tx_er),
+    .tx_error_underflow(tx_error_underflow),
+    .tx_fifo_overflow(tx_fifo_overflow),
+    .tx_fifo_bad_frame(tx_fifo_bad_frame),
+    .tx_fifo_good_frame(tx_fifo_good_frame),
+    .rx_error_bad_frame(rx_error_bad_frame),
+    .rx_error_bad_fcs(rx_error_bad_fcs),
+    .rx_fifo_overflow(rx_fifo_overflow),
+    .rx_fifo_bad_frame(rx_fifo_bad_frame),
+    .rx_fifo_good_frame(rx_fifo_good_frame),
+    .cfg_ifg(cfg_ifg),
+    .cfg_tx_enable(cfg_tx_enable),
+    .cfg_rx_enable(cfg_rx_enable)
+);
+
+endmodule
+
+`resetall
+
+@@ mutant tx_ctl carries TX_ER in the second half instead of TX_EN ^ TX_ER
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// RGMII to GMII and back, at 1 Gbit/s
+module rgmii_phy_if #(
+    parameter TARGET = "GENERIC",
+    parameter USE_CLK90 = "TRUE"
+) (
+    input  wire       clk,
+    input  wire       clk90,
+    input  wire       rst,
+
+    output wire       mac_gmii_rx_clk,
+    output wire       mac_gmii_rx_rst,
+    output wire [7:0] mac_gmii_rxd,
+    output wire       mac_gmii_rx_dv,
+    output wire       mac_gmii_rx_er,
+    output wire       mac_gmii_tx_clk,
+    output wire       mac_gmii_tx_rst,
+    input  wire [7:0] mac_gmii_txd,
+    input  wire       mac_gmii_tx_en,
+    input  wire       mac_gmii_tx_er,
+
+    input  wire       phy_rgmii_rx_clk,
+    input  wire [3:0] phy_rgmii_rxd,
+    input  wire       phy_rgmii_rx_ctl,
+    output wire       phy_rgmii_tx_clk,
+    output wire [3:0] phy_rgmii_txd,
+    output wire       phy_rgmii_tx_ctl
+);
+
+// receive
+wire rgmii_rx_ctl_1;
+wire rgmii_rx_ctl_2;
+
+assign mac_gmii_rx_clk = phy_rgmii_rx_clk;
+
+iddr #(
+    .TARGET(TARGET),
+    .WIDTH(5)
+)
+data_iddr_inst (
+    .clk(phy_rgmii_rx_clk),
+    .d({phy_rgmii_rxd, phy_rgmii_rx_ctl}),
+    .q1({mac_gmii_rxd[3:0], rgmii_rx_ctl_1}),
+    .q2({mac_gmii_rxd[7:4], rgmii_rx_ctl_2})
+);
+
+assign mac_gmii_rx_dv = rgmii_rx_ctl_1;
+assign mac_gmii_rx_er = rgmii_rx_ctl_1 ^ rgmii_rx_ctl_2;
+
+// transmit
+oddr #(
+    .TARGET(TARGET),
+    .WIDTH(1)
+)
+clk_oddr_inst (
+    .clk(USE_CLK90 == "TRUE" ? clk90 : clk),
+    .d1(1'b1),
+    .d2(1'b0),
+    .q(phy_rgmii_tx_clk)
+);
+
+oddr #(
+    .TARGET(TARGET),
+    .WIDTH(5)
+)
+data_oddr_inst (
+    .clk(clk),
+    .d1({mac_gmii_txd[3:0], mac_gmii_tx_en}),
+    .d2({mac_gmii_txd[7:4], mac_gmii_tx_er}),
+    .q({phy_rgmii_txd, phy_rgmii_tx_ctl})
+);
+
+assign mac_gmii_tx_clk = clk;
+
+// each side leaves reset four cycles of its own clock after rst falls
+reg [3:0] tx_rst_reg = 4'hf;
+assign mac_gmii_tx_rst = tx_rst_reg[0];
+
+always @(posedge mac_gmii_tx_clk or posedge rst) begin
+    if (rst) begin
+        tx_rst_reg <= 4'hf;
+    end else begin
+        tx_rst_reg <= {1'b0, tx_rst_reg[3:1]};
+    end
+end
+
+reg [3:0] rx_rst_reg = 4'hf;
+assign mac_gmii_rx_rst = rx_rst_reg[0];
+
+always @(posedge mac_gmii_rx_clk or posedge rst) begin
+    if (rst) begin
+        rx_rst_reg <= 4'hf;
+    end else begin
+        rx_rst_reg <= {1'b0, rx_rst_reg[3:1]};
+    end
+end
+
+endmodule
+
+// the MAC with its FIFOs behind an RGMII interface
+module eth_mac_1g_rgmii_fifo #(
+    parameter TARGET = "GENERIC",
+    parameter USE_CLK90 = "TRUE",
+    parameter ENABLE_PADDING = 1,
+    parameter MIN_FRAME_LENGTH = 64,
+    parameter TX_FIFO_DEPTH = 4096,
+    parameter TX_FRAME_FIFO = 1,
+    parameter TX_DROP_OVERSIZE_FRAME = TX_FRAME_FIFO,
+    parameter TX_DROP_WHEN_FULL = 0,
+    parameter RX_FIFO_DEPTH = 4096,
+    parameter RX_FRAME_FIFO = 1,
+    parameter RX_DROP_OVERSIZE_FRAME = RX_FRAME_FIFO,
+    parameter RX_DROP_WHEN_FULL = RX_DROP_OVERSIZE_FRAME
+) (
+    input  wire       gtx_clk,
+    input  wire       gtx_clk90,
+    input  wire       gtx_rst,
+    input  wire       logic_clk,
+    input  wire       logic_rst,
+
+    input  wire [7:0] tx_axis_tdata,
+    input  wire       tx_axis_tvalid,
+    output wire       tx_axis_tready,
+    input  wire       tx_axis_tlast,
+    input  wire       tx_axis_tuser,
+
+    output wire [7:0] rx_axis_tdata,
+    output wire       rx_axis_tvalid,
+    input  wire       rx_axis_tready,
+    output wire       rx_axis_tlast,
+    output wire       rx_axis_tuser,
+
+    input  wire       rgmii_rx_clk,
+    input  wire [3:0] rgmii_rxd,
+    input  wire       rgmii_rx_ctl,
+    output wire       rgmii_tx_clk,
+    output wire [3:0] rgmii_txd,
+    output wire       rgmii_tx_ctl,
+
+    output wire       tx_error_underflow,
+    output wire       tx_fifo_overflow,
+    output wire       tx_fifo_bad_frame,
+    output wire       tx_fifo_good_frame,
+    output wire       rx_error_bad_frame,
+    output wire       rx_error_bad_fcs,
+    output wire       rx_fifo_overflow,
+    output wire       rx_fifo_bad_frame,
+    output wire       rx_fifo_good_frame,
+    output wire [1:0] speed,
+
+    input  wire [7:0] cfg_ifg,
+    input  wire       cfg_tx_enable,
+    input  wire       cfg_rx_enable
+);
+
+wire       rx_clk, rx_rst, tx_clk, tx_rst;
+wire [7:0] mac_gmii_rxd, mac_gmii_txd;
+wire       mac_gmii_rx_dv, mac_gmii_rx_er, mac_gmii_tx_en, mac_gmii_tx_er;
+
+// this course runs at 1 Gbit/s only
+assign speed = 2'b10;
+
+rgmii_phy_if #(
+    .TARGET(TARGET),
+    .USE_CLK90(USE_CLK90)
+)
+rgmii_phy_if_inst (
+    .clk(gtx_clk),
+    .clk90(gtx_clk90),
+    .rst(gtx_rst),
+    .mac_gmii_rx_clk(rx_clk),
+    .mac_gmii_rx_rst(rx_rst),
+    .mac_gmii_rxd(mac_gmii_rxd),
+    .mac_gmii_rx_dv(mac_gmii_rx_dv),
+    .mac_gmii_rx_er(mac_gmii_rx_er),
+    .mac_gmii_tx_clk(tx_clk),
+    .mac_gmii_tx_rst(tx_rst),
+    .mac_gmii_txd(mac_gmii_txd),
+    .mac_gmii_tx_en(mac_gmii_tx_en),
+    .mac_gmii_tx_er(mac_gmii_tx_er),
+    .phy_rgmii_rx_clk(rgmii_rx_clk),
+    .phy_rgmii_rxd(rgmii_rxd),
+    .phy_rgmii_rx_ctl(rgmii_rx_ctl),
+    .phy_rgmii_tx_clk(rgmii_tx_clk),
+    .phy_rgmii_txd(rgmii_txd),
+    .phy_rgmii_tx_ctl(rgmii_tx_ctl)
+);
+
+eth_mac_1g_fifo #(
+    .ENABLE_PADDING(ENABLE_PADDING),
+    .MIN_FRAME_LENGTH(MIN_FRAME_LENGTH),
+    .TX_FIFO_DEPTH(TX_FIFO_DEPTH),
+    .TX_FRAME_FIFO(TX_FRAME_FIFO),
+    .TX_DROP_OVERSIZE_FRAME(TX_DROP_OVERSIZE_FRAME),
+    .TX_DROP_WHEN_FULL(TX_DROP_WHEN_FULL),
+    .RX_FIFO_DEPTH(RX_FIFO_DEPTH),
+    .RX_FRAME_FIFO(RX_FRAME_FIFO),
+    .RX_DROP_OVERSIZE_FRAME(RX_DROP_OVERSIZE_FRAME),
+    .RX_DROP_WHEN_FULL(RX_DROP_WHEN_FULL)
+)
+eth_mac_1g_fifo_inst (
+    .rx_clk(rx_clk),
+    .rx_rst(rx_rst),
+    .tx_clk(tx_clk),
+    .tx_rst(tx_rst),
+    .logic_clk(logic_clk),
+    .logic_rst(logic_rst),
+    .tx_axis_tdata(tx_axis_tdata),
+    .tx_axis_tvalid(tx_axis_tvalid),
+    .tx_axis_tready(tx_axis_tready),
+    .tx_axis_tlast(tx_axis_tlast),
+    .tx_axis_tuser(tx_axis_tuser),
+    .rx_axis_tdata(rx_axis_tdata),
+    .rx_axis_tvalid(rx_axis_tvalid),
+    .rx_axis_tready(rx_axis_tready),
+    .rx_axis_tlast(rx_axis_tlast),
+    .rx_axis_tuser(rx_axis_tuser),
+    .gmii_rxd(mac_gmii_rxd),
+    .gmii_rx_dv(mac_gmii_rx_dv),
+    .gmii_rx_er(mac_gmii_rx_er),
+    .gmii_txd(mac_gmii_txd),
+    .gmii_tx_en(mac_gmii_tx_en),
+    .gmii_tx_er(mac_gmii_tx_er),
+    .tx_error_underflow(tx_error_underflow),
+    .tx_fifo_overflow(tx_fifo_overflow),
+    .tx_fifo_bad_frame(tx_fifo_bad_frame),
+    .tx_fifo_good_frame(tx_fifo_good_frame),
+    .rx_error_bad_frame(rx_error_bad_frame),
+    .rx_error_bad_fcs(rx_error_bad_fcs),
+    .rx_fifo_overflow(rx_fifo_overflow),
+    .rx_fifo_bad_frame(rx_fifo_bad_frame),
+    .rx_fifo_good_frame(rx_fifo_good_frame),
+    .cfg_ifg(cfg_ifg),
+    .cfg_tx_enable(cfg_tx_enable),
+    .cfg_rx_enable(cfg_rx_enable)
+);
+
+endmodule
+
+`resetall
+
+@@ mutant rx_er is the second half of rx_ctl
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// RGMII to GMII and back, at 1 Gbit/s
+module rgmii_phy_if #(
+    parameter TARGET = "GENERIC",
+    parameter USE_CLK90 = "TRUE"
+) (
+    input  wire       clk,
+    input  wire       clk90,
+    input  wire       rst,
+
+    output wire       mac_gmii_rx_clk,
+    output wire       mac_gmii_rx_rst,
+    output wire [7:0] mac_gmii_rxd,
+    output wire       mac_gmii_rx_dv,
+    output wire       mac_gmii_rx_er,
+    output wire       mac_gmii_tx_clk,
+    output wire       mac_gmii_tx_rst,
+    input  wire [7:0] mac_gmii_txd,
+    input  wire       mac_gmii_tx_en,
+    input  wire       mac_gmii_tx_er,
+
+    input  wire       phy_rgmii_rx_clk,
+    input  wire [3:0] phy_rgmii_rxd,
+    input  wire       phy_rgmii_rx_ctl,
+    output wire       phy_rgmii_tx_clk,
+    output wire [3:0] phy_rgmii_txd,
+    output wire       phy_rgmii_tx_ctl
+);
+
+// receive
+wire rgmii_rx_ctl_1;
+wire rgmii_rx_ctl_2;
+
+assign mac_gmii_rx_clk = phy_rgmii_rx_clk;
+
+iddr #(
+    .TARGET(TARGET),
+    .WIDTH(5)
+)
+data_iddr_inst (
+    .clk(phy_rgmii_rx_clk),
+    .d({phy_rgmii_rxd, phy_rgmii_rx_ctl}),
+    .q1({mac_gmii_rxd[3:0], rgmii_rx_ctl_1}),
+    .q2({mac_gmii_rxd[7:4], rgmii_rx_ctl_2})
+);
+
+assign mac_gmii_rx_dv = rgmii_rx_ctl_1;
+assign mac_gmii_rx_er = rgmii_rx_ctl_2;
+
+// transmit
+oddr #(
+    .TARGET(TARGET),
+    .WIDTH(1)
+)
+clk_oddr_inst (
+    .clk(USE_CLK90 == "TRUE" ? clk90 : clk),
+    .d1(1'b1),
+    .d2(1'b0),
+    .q(phy_rgmii_tx_clk)
+);
+
+oddr #(
+    .TARGET(TARGET),
+    .WIDTH(5)
+)
+data_oddr_inst (
+    .clk(clk),
+    .d1({mac_gmii_txd[3:0], mac_gmii_tx_en}),
+    .d2({mac_gmii_txd[7:4], mac_gmii_tx_en ^ mac_gmii_tx_er}),
+    .q({phy_rgmii_txd, phy_rgmii_tx_ctl})
+);
+
+assign mac_gmii_tx_clk = clk;
+
+// each side leaves reset four cycles of its own clock after rst falls
+reg [3:0] tx_rst_reg = 4'hf;
+assign mac_gmii_tx_rst = tx_rst_reg[0];
+
+always @(posedge mac_gmii_tx_clk or posedge rst) begin
+    if (rst) begin
+        tx_rst_reg <= 4'hf;
+    end else begin
+        tx_rst_reg <= {1'b0, tx_rst_reg[3:1]};
+    end
+end
+
+reg [3:0] rx_rst_reg = 4'hf;
+assign mac_gmii_rx_rst = rx_rst_reg[0];
+
+always @(posedge mac_gmii_rx_clk or posedge rst) begin
+    if (rst) begin
+        rx_rst_reg <= 4'hf;
+    end else begin
+        rx_rst_reg <= {1'b0, rx_rst_reg[3:1]};
+    end
+end
+
+endmodule
+
+// the MAC with its FIFOs behind an RGMII interface
+module eth_mac_1g_rgmii_fifo #(
+    parameter TARGET = "GENERIC",
+    parameter USE_CLK90 = "TRUE",
+    parameter ENABLE_PADDING = 1,
+    parameter MIN_FRAME_LENGTH = 64,
+    parameter TX_FIFO_DEPTH = 4096,
+    parameter TX_FRAME_FIFO = 1,
+    parameter TX_DROP_OVERSIZE_FRAME = TX_FRAME_FIFO,
+    parameter TX_DROP_WHEN_FULL = 0,
+    parameter RX_FIFO_DEPTH = 4096,
+    parameter RX_FRAME_FIFO = 1,
+    parameter RX_DROP_OVERSIZE_FRAME = RX_FRAME_FIFO,
+    parameter RX_DROP_WHEN_FULL = RX_DROP_OVERSIZE_FRAME
+) (
+    input  wire       gtx_clk,
+    input  wire       gtx_clk90,
+    input  wire       gtx_rst,
+    input  wire       logic_clk,
+    input  wire       logic_rst,
+
+    input  wire [7:0] tx_axis_tdata,
+    input  wire       tx_axis_tvalid,
+    output wire       tx_axis_tready,
+    input  wire       tx_axis_tlast,
+    input  wire       tx_axis_tuser,
+
+    output wire [7:0] rx_axis_tdata,
+    output wire       rx_axis_tvalid,
+    input  wire       rx_axis_tready,
+    output wire       rx_axis_tlast,
+    output wire       rx_axis_tuser,
+
+    input  wire       rgmii_rx_clk,
+    input  wire [3:0] rgmii_rxd,
+    input  wire       rgmii_rx_ctl,
+    output wire       rgmii_tx_clk,
+    output wire [3:0] rgmii_txd,
+    output wire       rgmii_tx_ctl,
+
+    output wire       tx_error_underflow,
+    output wire       tx_fifo_overflow,
+    output wire       tx_fifo_bad_frame,
+    output wire       tx_fifo_good_frame,
+    output wire       rx_error_bad_frame,
+    output wire       rx_error_bad_fcs,
+    output wire       rx_fifo_overflow,
+    output wire       rx_fifo_bad_frame,
+    output wire       rx_fifo_good_frame,
+    output wire [1:0] speed,
+
+    input  wire [7:0] cfg_ifg,
+    input  wire       cfg_tx_enable,
+    input  wire       cfg_rx_enable
+);
+
+wire       rx_clk, rx_rst, tx_clk, tx_rst;
+wire [7:0] mac_gmii_rxd, mac_gmii_txd;
+wire       mac_gmii_rx_dv, mac_gmii_rx_er, mac_gmii_tx_en, mac_gmii_tx_er;
+
+// this course runs at 1 Gbit/s only
+assign speed = 2'b10;
+
+rgmii_phy_if #(
+    .TARGET(TARGET),
+    .USE_CLK90(USE_CLK90)
+)
+rgmii_phy_if_inst (
+    .clk(gtx_clk),
+    .clk90(gtx_clk90),
+    .rst(gtx_rst),
+    .mac_gmii_rx_clk(rx_clk),
+    .mac_gmii_rx_rst(rx_rst),
+    .mac_gmii_rxd(mac_gmii_rxd),
+    .mac_gmii_rx_dv(mac_gmii_rx_dv),
+    .mac_gmii_rx_er(mac_gmii_rx_er),
+    .mac_gmii_tx_clk(tx_clk),
+    .mac_gmii_tx_rst(tx_rst),
+    .mac_gmii_txd(mac_gmii_txd),
+    .mac_gmii_tx_en(mac_gmii_tx_en),
+    .mac_gmii_tx_er(mac_gmii_tx_er),
+    .phy_rgmii_rx_clk(rgmii_rx_clk),
+    .phy_rgmii_rxd(rgmii_rxd),
+    .phy_rgmii_rx_ctl(rgmii_rx_ctl),
+    .phy_rgmii_tx_clk(rgmii_tx_clk),
+    .phy_rgmii_txd(rgmii_txd),
+    .phy_rgmii_tx_ctl(rgmii_tx_ctl)
+);
+
+eth_mac_1g_fifo #(
+    .ENABLE_PADDING(ENABLE_PADDING),
+    .MIN_FRAME_LENGTH(MIN_FRAME_LENGTH),
+    .TX_FIFO_DEPTH(TX_FIFO_DEPTH),
+    .TX_FRAME_FIFO(TX_FRAME_FIFO),
+    .TX_DROP_OVERSIZE_FRAME(TX_DROP_OVERSIZE_FRAME),
+    .TX_DROP_WHEN_FULL(TX_DROP_WHEN_FULL),
+    .RX_FIFO_DEPTH(RX_FIFO_DEPTH),
+    .RX_FRAME_FIFO(RX_FRAME_FIFO),
+    .RX_DROP_OVERSIZE_FRAME(RX_DROP_OVERSIZE_FRAME),
+    .RX_DROP_WHEN_FULL(RX_DROP_WHEN_FULL)
+)
+eth_mac_1g_fifo_inst (
+    .rx_clk(rx_clk),
+    .rx_rst(rx_rst),
+    .tx_clk(tx_clk),
+    .tx_rst(tx_rst),
+    .logic_clk(logic_clk),
+    .logic_rst(logic_rst),
+    .tx_axis_tdata(tx_axis_tdata),
+    .tx_axis_tvalid(tx_axis_tvalid),
+    .tx_axis_tready(tx_axis_tready),
+    .tx_axis_tlast(tx_axis_tlast),
+    .tx_axis_tuser(tx_axis_tuser),
+    .rx_axis_tdata(rx_axis_tdata),
+    .rx_axis_tvalid(rx_axis_tvalid),
+    .rx_axis_tready(rx_axis_tready),
+    .rx_axis_tlast(rx_axis_tlast),
+    .rx_axis_tuser(rx_axis_tuser),
+    .gmii_rxd(mac_gmii_rxd),
+    .gmii_rx_dv(mac_gmii_rx_dv),
+    .gmii_rx_er(mac_gmii_rx_er),
+    .gmii_txd(mac_gmii_txd),
+    .gmii_tx_en(mac_gmii_tx_en),
+    .gmii_tx_er(mac_gmii_tx_er),
+    .tx_error_underflow(tx_error_underflow),
+    .tx_fifo_overflow(tx_fifo_overflow),
+    .tx_fifo_bad_frame(tx_fifo_bad_frame),
+    .tx_fifo_good_frame(tx_fifo_good_frame),
+    .rx_error_bad_frame(rx_error_bad_frame),
+    .rx_error_bad_fcs(rx_error_bad_fcs),
+    .rx_fifo_overflow(rx_fifo_overflow),
+    .rx_fifo_bad_frame(rx_fifo_bad_frame),
+    .rx_fifo_good_frame(rx_fifo_good_frame),
+    .cfg_ifg(cfg_ifg),
+    .cfg_tx_enable(cfg_tx_enable),
+    .cfg_rx_enable(cfg_rx_enable)
+);
+
+endmodule
+
+`resetall
+
+@@ mutant The PHY's clock is sent upside down
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// RGMII to GMII and back, at 1 Gbit/s
+module rgmii_phy_if #(
+    parameter TARGET = "GENERIC",
+    parameter USE_CLK90 = "TRUE"
+) (
+    input  wire       clk,
+    input  wire       clk90,
+    input  wire       rst,
+
+    output wire       mac_gmii_rx_clk,
+    output wire       mac_gmii_rx_rst,
+    output wire [7:0] mac_gmii_rxd,
+    output wire       mac_gmii_rx_dv,
+    output wire       mac_gmii_rx_er,
+    output wire       mac_gmii_tx_clk,
+    output wire       mac_gmii_tx_rst,
+    input  wire [7:0] mac_gmii_txd,
+    input  wire       mac_gmii_tx_en,
+    input  wire       mac_gmii_tx_er,
+
+    input  wire       phy_rgmii_rx_clk,
+    input  wire [3:0] phy_rgmii_rxd,
+    input  wire       phy_rgmii_rx_ctl,
+    output wire       phy_rgmii_tx_clk,
+    output wire [3:0] phy_rgmii_txd,
+    output wire       phy_rgmii_tx_ctl
+);
+
+// receive
+wire rgmii_rx_ctl_1;
+wire rgmii_rx_ctl_2;
+
+assign mac_gmii_rx_clk = phy_rgmii_rx_clk;
+
+iddr #(
+    .TARGET(TARGET),
+    .WIDTH(5)
+)
+data_iddr_inst (
+    .clk(phy_rgmii_rx_clk),
+    .d({phy_rgmii_rxd, phy_rgmii_rx_ctl}),
+    .q1({mac_gmii_rxd[3:0], rgmii_rx_ctl_1}),
+    .q2({mac_gmii_rxd[7:4], rgmii_rx_ctl_2})
+);
+
+assign mac_gmii_rx_dv = rgmii_rx_ctl_1;
+assign mac_gmii_rx_er = rgmii_rx_ctl_1 ^ rgmii_rx_ctl_2;
+
+// transmit
+oddr #(
+    .TARGET(TARGET),
+    .WIDTH(1)
+)
+clk_oddr_inst (
+    .clk(USE_CLK90 == "TRUE" ? clk90 : clk),
+    .d1(1'b0),
+    .d2(1'b1),
+    .q(phy_rgmii_tx_clk)
+);
+
+oddr #(
+    .TARGET(TARGET),
+    .WIDTH(5)
+)
+data_oddr_inst (
+    .clk(clk),
+    .d1({mac_gmii_txd[3:0], mac_gmii_tx_en}),
+    .d2({mac_gmii_txd[7:4], mac_gmii_tx_en ^ mac_gmii_tx_er}),
+    .q({phy_rgmii_txd, phy_rgmii_tx_ctl})
+);
+
+assign mac_gmii_tx_clk = clk;
+
+// each side leaves reset four cycles of its own clock after rst falls
+reg [3:0] tx_rst_reg = 4'hf;
+assign mac_gmii_tx_rst = tx_rst_reg[0];
+
+always @(posedge mac_gmii_tx_clk or posedge rst) begin
+    if (rst) begin
+        tx_rst_reg <= 4'hf;
+    end else begin
+        tx_rst_reg <= {1'b0, tx_rst_reg[3:1]};
+    end
+end
+
+reg [3:0] rx_rst_reg = 4'hf;
+assign mac_gmii_rx_rst = rx_rst_reg[0];
+
+always @(posedge mac_gmii_rx_clk or posedge rst) begin
+    if (rst) begin
+        rx_rst_reg <= 4'hf;
+    end else begin
+        rx_rst_reg <= {1'b0, rx_rst_reg[3:1]};
+    end
+end
+
+endmodule
+
+// the MAC with its FIFOs behind an RGMII interface
+module eth_mac_1g_rgmii_fifo #(
+    parameter TARGET = "GENERIC",
+    parameter USE_CLK90 = "TRUE",
+    parameter ENABLE_PADDING = 1,
+    parameter MIN_FRAME_LENGTH = 64,
+    parameter TX_FIFO_DEPTH = 4096,
+    parameter TX_FRAME_FIFO = 1,
+    parameter TX_DROP_OVERSIZE_FRAME = TX_FRAME_FIFO,
+    parameter TX_DROP_WHEN_FULL = 0,
+    parameter RX_FIFO_DEPTH = 4096,
+    parameter RX_FRAME_FIFO = 1,
+    parameter RX_DROP_OVERSIZE_FRAME = RX_FRAME_FIFO,
+    parameter RX_DROP_WHEN_FULL = RX_DROP_OVERSIZE_FRAME
+) (
+    input  wire       gtx_clk,
+    input  wire       gtx_clk90,
+    input  wire       gtx_rst,
+    input  wire       logic_clk,
+    input  wire       logic_rst,
+
+    input  wire [7:0] tx_axis_tdata,
+    input  wire       tx_axis_tvalid,
+    output wire       tx_axis_tready,
+    input  wire       tx_axis_tlast,
+    input  wire       tx_axis_tuser,
+
+    output wire [7:0] rx_axis_tdata,
+    output wire       rx_axis_tvalid,
+    input  wire       rx_axis_tready,
+    output wire       rx_axis_tlast,
+    output wire       rx_axis_tuser,
+
+    input  wire       rgmii_rx_clk,
+    input  wire [3:0] rgmii_rxd,
+    input  wire       rgmii_rx_ctl,
+    output wire       rgmii_tx_clk,
+    output wire [3:0] rgmii_txd,
+    output wire       rgmii_tx_ctl,
+
+    output wire       tx_error_underflow,
+    output wire       tx_fifo_overflow,
+    output wire       tx_fifo_bad_frame,
+    output wire       tx_fifo_good_frame,
+    output wire       rx_error_bad_frame,
+    output wire       rx_error_bad_fcs,
+    output wire       rx_fifo_overflow,
+    output wire       rx_fifo_bad_frame,
+    output wire       rx_fifo_good_frame,
+    output wire [1:0] speed,
+
+    input  wire [7:0] cfg_ifg,
+    input  wire       cfg_tx_enable,
+    input  wire       cfg_rx_enable
+);
+
+wire       rx_clk, rx_rst, tx_clk, tx_rst;
+wire [7:0] mac_gmii_rxd, mac_gmii_txd;
+wire       mac_gmii_rx_dv, mac_gmii_rx_er, mac_gmii_tx_en, mac_gmii_tx_er;
+
+// this course runs at 1 Gbit/s only
+assign speed = 2'b10;
+
+rgmii_phy_if #(
+    .TARGET(TARGET),
+    .USE_CLK90(USE_CLK90)
+)
+rgmii_phy_if_inst (
+    .clk(gtx_clk),
+    .clk90(gtx_clk90),
+    .rst(gtx_rst),
+    .mac_gmii_rx_clk(rx_clk),
+    .mac_gmii_rx_rst(rx_rst),
+    .mac_gmii_rxd(mac_gmii_rxd),
+    .mac_gmii_rx_dv(mac_gmii_rx_dv),
+    .mac_gmii_rx_er(mac_gmii_rx_er),
+    .mac_gmii_tx_clk(tx_clk),
+    .mac_gmii_tx_rst(tx_rst),
+    .mac_gmii_txd(mac_gmii_txd),
+    .mac_gmii_tx_en(mac_gmii_tx_en),
+    .mac_gmii_tx_er(mac_gmii_tx_er),
+    .phy_rgmii_rx_clk(rgmii_rx_clk),
+    .phy_rgmii_rxd(rgmii_rxd),
+    .phy_rgmii_rx_ctl(rgmii_rx_ctl),
+    .phy_rgmii_tx_clk(rgmii_tx_clk),
+    .phy_rgmii_txd(rgmii_txd),
+    .phy_rgmii_tx_ctl(rgmii_tx_ctl)
+);
+
+eth_mac_1g_fifo #(
+    .ENABLE_PADDING(ENABLE_PADDING),
+    .MIN_FRAME_LENGTH(MIN_FRAME_LENGTH),
+    .TX_FIFO_DEPTH(TX_FIFO_DEPTH),
+    .TX_FRAME_FIFO(TX_FRAME_FIFO),
+    .TX_DROP_OVERSIZE_FRAME(TX_DROP_OVERSIZE_FRAME),
+    .TX_DROP_WHEN_FULL(TX_DROP_WHEN_FULL),
+    .RX_FIFO_DEPTH(RX_FIFO_DEPTH),
+    .RX_FRAME_FIFO(RX_FRAME_FIFO),
+    .RX_DROP_OVERSIZE_FRAME(RX_DROP_OVERSIZE_FRAME),
+    .RX_DROP_WHEN_FULL(RX_DROP_WHEN_FULL)
+)
+eth_mac_1g_fifo_inst (
+    .rx_clk(rx_clk),
+    .rx_rst(rx_rst),
+    .tx_clk(tx_clk),
+    .tx_rst(tx_rst),
+    .logic_clk(logic_clk),
+    .logic_rst(logic_rst),
+    .tx_axis_tdata(tx_axis_tdata),
+    .tx_axis_tvalid(tx_axis_tvalid),
+    .tx_axis_tready(tx_axis_tready),
+    .tx_axis_tlast(tx_axis_tlast),
+    .tx_axis_tuser(tx_axis_tuser),
+    .rx_axis_tdata(rx_axis_tdata),
+    .rx_axis_tvalid(rx_axis_tvalid),
+    .rx_axis_tready(rx_axis_tready),
+    .rx_axis_tlast(rx_axis_tlast),
+    .rx_axis_tuser(rx_axis_tuser),
+    .gmii_rxd(mac_gmii_rxd),
+    .gmii_rx_dv(mac_gmii_rx_dv),
+    .gmii_rx_er(mac_gmii_rx_er),
+    .gmii_txd(mac_gmii_txd),
+    .gmii_tx_en(mac_gmii_tx_en),
+    .gmii_tx_er(mac_gmii_tx_er),
+    .tx_error_underflow(tx_error_underflow),
+    .tx_fifo_overflow(tx_fifo_overflow),
+    .tx_fifo_bad_frame(tx_fifo_bad_frame),
+    .tx_fifo_good_frame(tx_fifo_good_frame),
+    .rx_error_bad_frame(rx_error_bad_frame),
+    .rx_error_bad_fcs(rx_error_bad_fcs),
+    .rx_fifo_overflow(rx_fifo_overflow),
+    .rx_fifo_bad_frame(rx_fifo_bad_frame),
+    .rx_fifo_good_frame(rx_fifo_good_frame),
+    .cfg_ifg(cfg_ifg),
+    .cfg_tx_enable(cfg_tx_enable),
+    .cfg_rx_enable(cfg_rx_enable)
+);
+
+endmodule
+
+`resetall
+
+@@ hint
+Copy the insides of your `rgmii_rx_if` and `rgmii_tx_if`, without their reset registers and clock `assign`s, which the starter has, and add `.TARGET(TARGET)` to each DDR instance.
+
+@@ hint
+`iddr #(.TARGET(TARGET), .WIDTH(5)) data_iddr_inst (...)`, `oddr #(.TARGET(TARGET), .WIDTH(1)) clk_oddr_inst (...)` and `oddr #(.TARGET(TARGET), .WIDTH(5)) data_oddr_inst (...)`, with the connections of [[02-rgmii-rx]] and [[03-rgmii-tx]].
+
+For the testbench: wire `rgmii_tx_clk`, `rgmii_txd` and `rgmii_tx_ctl` to the receive pins, give `gtx_clk90` a 2 ns lag, and wait for both resets before the first frame.
+
+@@ hint
+```verilog
+oddr #(
+    .TARGET(TARGET),
+    .WIDTH(1)
+)
+clk_oddr_inst (
+    .clk(USE_CLK90 == "TRUE" ? clk90 : clk),
+    .d1(1'b1),
+    .d2(1'b0),
+    .q(phy_rgmii_tx_clk)
+);
+```

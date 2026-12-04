@@ -1,0 +1,2008 @@
+@@ meta
+title: Putting the header back
+top: eth_axis_tx
+clock: clk
+time_limit: 3ms
+source: rtl/eth_axis_tx.v at DATA_WIDTH 8, without tkeep: the fields copied at the header handshake, 14 bytes from the copy, then the payload; tests/interop/stack/eth_same_stream.py compares the two on every cycle.
+
+@@ lesson
+## The other way round
+
+Everything the board sends goes out through the MAC as one stream of bytes, the destination address first. But the modules that make those frames, the ARP block answering a request or the UDP layer sending a reply, work in the shape of the last problem: a header as fields, and a payload stream. **`eth_axis_tx`** joins the two back into a frame: 14 header bytes from the fields, then the payload, unchanged.
+
+It is the mirror image of `eth_axis_rx`, with the same `ptr_reg` counting the header bytes. The interesting parts are about time: when the fields may change, and when the payload may start.
+
+## Take the header, keep a copy
+
+The header handshake happens once per frame, before any byte goes out. On that edge the module copies the three fields into registers of its own:
+
+```verilog
+if (store_eth_hdr) begin
+    eth_dest_mac_reg <= s_eth_dest_mac;
+    eth_src_mac_reg <= s_eth_src_mac;
+    eth_type_reg <= s_eth_type;
+end
+```
+
+Why copy them? Because the handshake tells the source that its header was taken, and a source with a second frame puts the second header up at once. From then on the inputs belong to the next frame, while this one still has 14 bytes to send. A module that read `s_eth_dest_mac` while sending would put the next frame's address into this one. A testbench whose source waits politely until each frame is out never sees that bug. Yours will not wait.
+
+## Fourteen bytes from the copy
+
+While `send_eth_header_reg` is set, each cycle with room in the output registers sends the header byte that `ptr_reg` points at:
+
+```verilog
+if (m_axis_tready_int_reg) begin
+    if (send_eth_header_reg) begin
+        ptr_next = ptr_reg + 4'd1;
+        m_axis_tvalid_int = 1'b1;
+        case (ptr_reg)
+            4'd0:  m_axis_tdata_int = eth_dest_mac_reg[47:40];
+            ...
+            4'd13: m_axis_tdata_int = eth_type_reg[7:0];
+            default: ;
+        endcase
+```
+
+`m_axis_tready_int_reg` is the output registers' "I have room", the same signal that held `eth_axis_rx` back. A module that sent header bytes without asking would lose them the moment the MAC stopped taking bytes.
+
+## Opening the payload at the right moment
+
+The payload input stays closed during the header: `s_eth_payload_axis_tready` is low. It should open early enough that the first payload byte follows byte 13 without an idle cycle, so that a frame whose payload is ready goes out at full speed. So the cycle that sends byte 13 also opens the input:
+
+```verilog
+if (ptr_reg == 4'd13) begin
+    if (!send_eth_payload_reg) begin
+        s_eth_payload_axis_tready_next = m_axis_tready_int_early;
+        send_eth_payload_next = 1'b1;
+    end
+    send_eth_header_next = 1'b0;
+end
+```
+
+Here is the reply to the running packet, at the end of its header. Every ready is high, and the payload source has had `45` waiting since the start:
+
+```wave
+clk        ppppppp
+ptr_reg    ====...  11 12 13 14
+pay_ready  0..1...
+pay_data   =...=.=  45 00 1F
+m_tdata    =.====.  00 08 00 45 00
+```
+
+`ptr_reg` names the byte being chosen, and the output register adds one cycle: byte 12, `08`, is chosen while `ptr_reg` is 12 and is on `m_axis_tdata` a cycle later. `pay_ready` is high from the cycle after byte 13 is chosen. `45` is taken in that cycle, while byte 13 is on the output, and follows it with no gap.
+
+## One frame at a time
+
+While the payload flows, each byte taken goes to the output with its `tlast` and `tuser`. The byte with `tlast` closes the input again and ends the frame:
+
+```verilog
+if (s_eth_payload_axis_tready && s_eth_payload_axis_tvalid) begin
+    m_axis_tvalid_int = 1'b1;
+    if (s_eth_payload_axis_tlast) begin
+        s_eth_payload_axis_tready_next = 1'b0;
+        ptr_next = 4'd0;
+        send_eth_payload_next = 1'b0;
+    end
+end
+```
+
+A new header is taken only when neither flag will be set in the next cycle, `s_eth_hdr_ready_next = !(send_eth_header_next || send_eth_payload_next)`, so the copy is never overwritten during a frame. If the end of the payload were missed, the next frame's payload would run on into this one, and its header would never be taken.
+
+`tuser` matters even here: a frame whose source gave up halfway marks its last byte bad. The transmit FIFO of stage 4 then drops the whole frame, so nothing broken reaches the cable; without the FIFO, the transmitter of stage 3 would send it with `tx_er` on its FCS.
+
+> **In the real code:** `rtl/eth_axis_tx.v` also serves 64-bit datapaths. There the header fills one 8-byte word and six bytes of the next, so the first two payload bytes share a word with the last header bytes, and the payload is shifted through save registers (`OFFSET`, `save_eth_payload_axis_tdata_reg`). At 8 bits that path is never used, and what is left is this module.
+
+## Testing it
+
+The header and the payload come from two sources that do not wait for each other, as in the real stack. Run them side by side, each with its own task:
+
+```verilog
+fork
+    send_header(48'h0A0B0C0D0E0F, 48'h101112131415, 16'h0806);
+    send_payload(3, 8'hC0, 1'b0);
+join
+```
+
+`send_header` holds `s_eth_hdr_valid` until `s_eth_hdr_ready`, then drops it; `send_payload` sends bytes `first`, `first+1`, ..., each held until `s_eth_payload_axis_tready`. For two frames in a row, put the two `send_header` calls in one branch: the second header then waits at the input while the first frame goes out, which is exactly where a module without its own copy fails.
+
+A module that never takes a byte would leave your testbench waiting forever, with no verdict at all. A second `initial` block ends the run after a fixed time:
+
+```verilog
+initial begin
+    #100000;
+    $display("t=%0d ns: the module stopped taking or sending bytes", $time);
+    $display("TEST FAILED: timed out");
+    $finish;
+end
+```
+
+**The plan for your testbench.** Record every output byte and the index of each `tlast`. First, one frame with a three-byte payload: 17 bytes, the destination first, then the source, the type high byte first, the payload, and `tlast` on byte 16. Then a frame whose last payload byte has `tuser`: it must come out with `tuser`. Then two frames with the second header waiting: the first frame keeps its own header, and the second comes out as its own frame. Keep the time-out block.
+
+## Summary
+
+- `eth_axis_tx` sends the 14 header bytes from a copy taken at the header handshake, then the payload.
+- The copy matters because the source may put up its next header at once.
+- The payload input opens with the last header byte, so the payload follows without a gap.
+- `tlast` ends the frame; only then is the next header taken.
+
+:::quiz
+The MAC holds `m_axis_tready` low for ten cycles in the middle of the header. What happens to `ptr_reg` and to the header bytes during those cycles?
+:::answer
+Nothing is lost: once the output registers are full, `m_axis_tready_int_reg` goes low, `ptr_reg` stops, and no new byte is chosen. The bytes already chosen wait in the output and temp registers, and sending resumes where it stopped.
+:::
+
+@@ task
+Finish `eth_axis_tx`. The starter has the ports, the registers, the header handshake, `s_eth_hdr_ready`, the clocked block with the copy of the fields, and the output registers. Write the payload pass-through and the header bytes.
+
+## The design
+
+Module `eth_axis_tx`:
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk`, `rst` | input | 1, 1 | clock and synchronous reset |
+| `s_eth_hdr_valid`, `s_eth_hdr_ready` | input, output | 1, 1 | the header handshake |
+| `s_eth_dest_mac`, `s_eth_src_mac`, `s_eth_type` | input | 48, 48, 16 | the header fields |
+| `s_eth_payload_axis_tdata`, `_tvalid`, `_tready`, `_tlast`, `_tuser` | in, in, out, in, in | 8, 1, 1, 1, 1 | the payload |
+| `m_axis_tdata`, `m_axis_tvalid`, `m_axis_tready`, `m_axis_tlast`, `m_axis_tuser` | out, out, in, out, out | 8, 1, 1, 1, 1 | the frame for the MAC |
+| `busy` | output | 1 | a frame is being sent |
+
+1. While `send_eth_payload_reg` is set: `s_eth_payload_axis_tready_next = m_axis_tready_int_early`, and the `_int` data, `tlast` and `tuser` are the payload's. A payload byte taken sets `m_axis_tvalid_int`; if it has `tlast`, it also clears `s_eth_payload_axis_tready_next`, `ptr_next` and `send_eth_payload_next`.
+2. While `m_axis_tready_int_reg` and `send_eth_header_reg` are set: `ptr_next = ptr_reg + 1`, `m_axis_tvalid_int = 1`, and `m_axis_tdata_int` is header byte `ptr_reg` from the copy (0 to 5 destination, 6 to 11 source, 12 and 13 type, most significant byte first).
+3. With byte 13: if `send_eth_payload_reg` is clear, set `s_eth_payload_axis_tready_next = m_axis_tready_int_early` and `send_eth_payload_next`; in any case clear `send_eth_header_next`.
+4. Write rule 1 before rule 2 in the block, as the real file does.
+
+Why this module: every frame the board sends, ARP replies and UDP datagrams alike, leaves through it.
+
+## The testbench
+
+Module `tb`. A header source and a payload source that run side by side, a record of every output byte, and a time-out. The planted bugs are:
+
+- a module that sends only 13 header bytes before the payload
+- a module that reads the header fields from its inputs while it sends them
+- a module that does not end the frame at the payload's `tlast`
+- a module that drops `tuser`
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module eth_axis_tx (
+    input  wire        clk,
+    input  wire        rst,
+
+    // the header as fields, the payload as a stream
+    input  wire        s_eth_hdr_valid,
+    output wire        s_eth_hdr_ready,
+    input  wire [47:0] s_eth_dest_mac,
+    input  wire [47:0] s_eth_src_mac,
+    input  wire [15:0] s_eth_type,
+    input  wire [7:0]  s_eth_payload_axis_tdata,
+    input  wire        s_eth_payload_axis_tvalid,
+    output wire        s_eth_payload_axis_tready,
+    input  wire        s_eth_payload_axis_tlast,
+    input  wire        s_eth_payload_axis_tuser,
+
+    // the frame for the MAC
+    output wire [7:0]  m_axis_tdata,
+    output wire        m_axis_tvalid,
+    input  wire        m_axis_tready,
+    output wire        m_axis_tlast,
+    output wire        m_axis_tuser,
+
+    output wire        busy
+);
+
+reg store_eth_hdr;
+
+reg send_eth_header_reg = 1'b0, send_eth_header_next;
+reg send_eth_payload_reg = 1'b0, send_eth_payload_next;
+reg [3:0] ptr_reg = 4'd0, ptr_next;
+
+reg [47:0] eth_dest_mac_reg = 48'd0;
+reg [47:0] eth_src_mac_reg = 48'd0;
+reg [15:0] eth_type_reg = 16'd0;
+
+reg s_eth_hdr_ready_reg = 1'b0, s_eth_hdr_ready_next;
+reg s_eth_payload_axis_tready_reg = 1'b0, s_eth_payload_axis_tready_next;
+
+reg busy_reg = 1'b0;
+
+// the frame on its way to the output registers
+reg [7:0] m_axis_tdata_int;
+reg       m_axis_tvalid_int;
+reg       m_axis_tready_int_reg = 1'b0;
+reg       m_axis_tlast_int;
+reg       m_axis_tuser_int;
+wire      m_axis_tready_int_early;
+
+assign s_eth_hdr_ready = s_eth_hdr_ready_reg;
+assign s_eth_payload_axis_tready = s_eth_payload_axis_tready_reg;
+
+assign busy = busy_reg;
+
+always @* begin
+    send_eth_header_next = send_eth_header_reg;
+    send_eth_payload_next = send_eth_payload_reg;
+    ptr_next = ptr_reg;
+
+    s_eth_hdr_ready_next = 1'b0;
+    s_eth_payload_axis_tready_next = 1'b0;
+
+    store_eth_hdr = 1'b0;
+
+    m_axis_tdata_int = 8'd0;
+    m_axis_tvalid_int = 1'b0;
+    m_axis_tlast_int = 1'b0;
+    m_axis_tuser_int = 1'b0;
+
+    if (s_eth_hdr_ready && s_eth_hdr_valid) begin
+        // a new header: keep its fields, and start sending them
+        store_eth_hdr = 1'b1;
+        ptr_next = 4'd0;
+        send_eth_header_next = 1'b1;
+        send_eth_payload_next = 1'b0;
+    end
+
+    // Your code here: while send_eth_payload_reg, pass the payload through and end the frame at
+    // its tlast; while send_eth_header_reg and m_axis_tready_int_reg, put out header byte ptr_reg
+    // and, with byte 13, open the payload input.
+
+    // a new header is taken only when nothing is being sent
+    s_eth_hdr_ready_next = !(send_eth_header_next || send_eth_payload_next);
+end
+
+always @(posedge clk) begin
+    send_eth_header_reg <= send_eth_header_next;
+    send_eth_payload_reg <= send_eth_payload_next;
+    ptr_reg <= ptr_next;
+
+    s_eth_hdr_ready_reg <= s_eth_hdr_ready_next;
+    s_eth_payload_axis_tready_reg <= s_eth_payload_axis_tready_next;
+
+    busy_reg <= send_eth_header_next || send_eth_payload_next;
+
+    if (store_eth_hdr) begin
+        eth_dest_mac_reg <= s_eth_dest_mac;
+        eth_src_mac_reg <= s_eth_src_mac;
+        eth_type_reg <= s_eth_type;
+    end
+
+    if (rst) begin
+        send_eth_header_reg <= 1'b0;
+        send_eth_payload_reg <= 1'b0;
+        ptr_reg <= 4'd0;
+        s_eth_hdr_ready_reg <= 1'b0;
+        s_eth_payload_axis_tready_reg <= 1'b0;
+        busy_reg <= 1'b0;
+    end
+end
+
+// output datapath: the skid buffer of stage 1
+reg [7:0] m_axis_tdata_reg = 8'd0;
+reg       m_axis_tvalid_reg = 1'b0, m_axis_tvalid_next;
+reg       m_axis_tlast_reg = 1'b0;
+reg       m_axis_tuser_reg = 1'b0;
+
+reg [7:0] temp_m_axis_tdata_reg = 8'd0;
+reg       temp_m_axis_tvalid_reg = 1'b0, temp_m_axis_tvalid_next;
+reg       temp_m_axis_tlast_reg = 1'b0;
+reg       temp_m_axis_tuser_reg = 1'b0;
+
+reg store_axis_int_to_output;
+reg store_axis_int_to_temp;
+reg store_axis_temp_to_output;
+
+assign m_axis_tdata = m_axis_tdata_reg;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tlast = m_axis_tlast_reg;
+assign m_axis_tuser = m_axis_tuser_reg;
+
+// ready next cycle if the output is being taken, or if both registers are empty
+assign m_axis_tready_int_early = m_axis_tready || (!temp_m_axis_tvalid_reg && !m_axis_tvalid_reg);
+
+always @* begin
+    m_axis_tvalid_next = m_axis_tvalid_reg;
+    temp_m_axis_tvalid_next = temp_m_axis_tvalid_reg;
+
+    store_axis_int_to_output = 1'b0;
+    store_axis_int_to_temp = 1'b0;
+    store_axis_temp_to_output = 1'b0;
+
+    if (m_axis_tready_int_reg) begin
+        if (m_axis_tready || !m_axis_tvalid_reg) begin
+            m_axis_tvalid_next = m_axis_tvalid_int;
+            store_axis_int_to_output = 1'b1;
+        end else begin
+            temp_m_axis_tvalid_next = m_axis_tvalid_int;
+            store_axis_int_to_temp = 1'b1;
+        end
+    end else if (m_axis_tready) begin
+        m_axis_tvalid_next = temp_m_axis_tvalid_reg;
+        temp_m_axis_tvalid_next = 1'b0;
+        store_axis_temp_to_output = 1'b1;
+    end
+end
+
+always @(posedge clk) begin
+    m_axis_tvalid_reg <= m_axis_tvalid_next;
+    m_axis_tready_int_reg <= m_axis_tready_int_early;
+    temp_m_axis_tvalid_reg <= temp_m_axis_tvalid_next;
+
+    if (store_axis_int_to_output) begin
+        m_axis_tdata_reg <= m_axis_tdata_int;
+        m_axis_tlast_reg <= m_axis_tlast_int;
+        m_axis_tuser_reg <= m_axis_tuser_int;
+    end else if (store_axis_temp_to_output) begin
+        m_axis_tdata_reg <= temp_m_axis_tdata_reg;
+        m_axis_tlast_reg <= temp_m_axis_tlast_reg;
+        m_axis_tuser_reg <= temp_m_axis_tuser_reg;
+    end
+
+    if (store_axis_int_to_temp) begin
+        temp_m_axis_tdata_reg <= m_axis_tdata_int;
+        temp_m_axis_tlast_reg <= m_axis_tlast_int;
+        temp_m_axis_tuser_reg <= m_axis_tuser_int;
+    end
+
+    if (rst) begin
+        m_axis_tvalid_reg <= 1'b0;
+        m_axis_tready_int_reg <= 1'b0;
+        temp_m_axis_tvalid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module eth_axis_tx (
+    input  wire        clk,
+    input  wire        rst,
+
+    // the header as fields, the payload as a stream
+    input  wire        s_eth_hdr_valid,
+    output wire        s_eth_hdr_ready,
+    input  wire [47:0] s_eth_dest_mac,
+    input  wire [47:0] s_eth_src_mac,
+    input  wire [15:0] s_eth_type,
+    input  wire [7:0]  s_eth_payload_axis_tdata,
+    input  wire        s_eth_payload_axis_tvalid,
+    output wire        s_eth_payload_axis_tready,
+    input  wire        s_eth_payload_axis_tlast,
+    input  wire        s_eth_payload_axis_tuser,
+
+    // the frame for the MAC
+    output wire [7:0]  m_axis_tdata,
+    output wire        m_axis_tvalid,
+    input  wire        m_axis_tready,
+    output wire        m_axis_tlast,
+    output wire        m_axis_tuser,
+
+    output wire        busy
+);
+
+reg store_eth_hdr;
+
+reg send_eth_header_reg = 1'b0, send_eth_header_next;
+reg send_eth_payload_reg = 1'b0, send_eth_payload_next;
+reg [3:0] ptr_reg = 4'd0, ptr_next;
+
+reg [47:0] eth_dest_mac_reg = 48'd0;
+reg [47:0] eth_src_mac_reg = 48'd0;
+reg [15:0] eth_type_reg = 16'd0;
+
+reg s_eth_hdr_ready_reg = 1'b0, s_eth_hdr_ready_next;
+reg s_eth_payload_axis_tready_reg = 1'b0, s_eth_payload_axis_tready_next;
+
+reg busy_reg = 1'b0;
+
+// the frame on its way to the output registers
+reg [7:0] m_axis_tdata_int;
+reg       m_axis_tvalid_int;
+reg       m_axis_tready_int_reg = 1'b0;
+reg       m_axis_tlast_int;
+reg       m_axis_tuser_int;
+wire      m_axis_tready_int_early;
+
+assign s_eth_hdr_ready = s_eth_hdr_ready_reg;
+assign s_eth_payload_axis_tready = s_eth_payload_axis_tready_reg;
+
+assign busy = busy_reg;
+
+always @* begin
+    send_eth_header_next = send_eth_header_reg;
+    send_eth_payload_next = send_eth_payload_reg;
+    ptr_next = ptr_reg;
+
+    s_eth_hdr_ready_next = 1'b0;
+    s_eth_payload_axis_tready_next = 1'b0;
+
+    store_eth_hdr = 1'b0;
+
+    m_axis_tdata_int = 8'd0;
+    m_axis_tvalid_int = 1'b0;
+    m_axis_tlast_int = 1'b0;
+    m_axis_tuser_int = 1'b0;
+
+    if (s_eth_hdr_ready && s_eth_hdr_valid) begin
+        // a new header: keep its fields, and start sending them
+        store_eth_hdr = 1'b1;
+        ptr_next = 4'd0;
+        send_eth_header_next = 1'b1;
+        send_eth_payload_next = 1'b0;
+    end
+
+    if (send_eth_payload_reg) begin
+        // the payload passes straight through
+        s_eth_payload_axis_tready_next = m_axis_tready_int_early;
+
+        m_axis_tdata_int = s_eth_payload_axis_tdata;
+        m_axis_tlast_int = s_eth_payload_axis_tlast;
+        m_axis_tuser_int = s_eth_payload_axis_tuser;
+
+        if (s_eth_payload_axis_tready && s_eth_payload_axis_tvalid) begin
+            m_axis_tvalid_int = 1'b1;
+            if (s_eth_payload_axis_tlast) begin
+                s_eth_payload_axis_tready_next = 1'b0;
+                ptr_next = 4'd0;
+                send_eth_payload_next = 1'b0;
+            end
+        end
+    end
+
+    if (m_axis_tready_int_reg) begin
+        if (send_eth_header_reg) begin
+            // one header byte per cycle, most significant byte of each field first
+            ptr_next = ptr_reg + 4'd1;
+            m_axis_tvalid_int = 1'b1;
+            case (ptr_reg)
+                4'd0:  m_axis_tdata_int = eth_dest_mac_reg[47:40];
+                4'd1:  m_axis_tdata_int = eth_dest_mac_reg[39:32];
+                4'd2:  m_axis_tdata_int = eth_dest_mac_reg[31:24];
+                4'd3:  m_axis_tdata_int = eth_dest_mac_reg[23:16];
+                4'd4:  m_axis_tdata_int = eth_dest_mac_reg[15:8];
+                4'd5:  m_axis_tdata_int = eth_dest_mac_reg[7:0];
+                4'd6:  m_axis_tdata_int = eth_src_mac_reg[47:40];
+                4'd7:  m_axis_tdata_int = eth_src_mac_reg[39:32];
+                4'd8:  m_axis_tdata_int = eth_src_mac_reg[31:24];
+                4'd9:  m_axis_tdata_int = eth_src_mac_reg[23:16];
+                4'd10: m_axis_tdata_int = eth_src_mac_reg[15:8];
+                4'd11: m_axis_tdata_int = eth_src_mac_reg[7:0];
+                4'd12: m_axis_tdata_int = eth_type_reg[15:8];
+                4'd13: m_axis_tdata_int = eth_type_reg[7:0];
+                default: ;
+            endcase
+            if (ptr_reg == 4'd13) begin
+                // the last header byte: open the payload input
+                if (!send_eth_payload_reg) begin
+                    s_eth_payload_axis_tready_next = m_axis_tready_int_early;
+                    send_eth_payload_next = 1'b1;
+                end
+                send_eth_header_next = 1'b0;
+            end
+        end
+    end
+
+    // a new header is taken only when nothing is being sent
+    s_eth_hdr_ready_next = !(send_eth_header_next || send_eth_payload_next);
+end
+
+always @(posedge clk) begin
+    send_eth_header_reg <= send_eth_header_next;
+    send_eth_payload_reg <= send_eth_payload_next;
+    ptr_reg <= ptr_next;
+
+    s_eth_hdr_ready_reg <= s_eth_hdr_ready_next;
+    s_eth_payload_axis_tready_reg <= s_eth_payload_axis_tready_next;
+
+    busy_reg <= send_eth_header_next || send_eth_payload_next;
+
+    if (store_eth_hdr) begin
+        eth_dest_mac_reg <= s_eth_dest_mac;
+        eth_src_mac_reg <= s_eth_src_mac;
+        eth_type_reg <= s_eth_type;
+    end
+
+    if (rst) begin
+        send_eth_header_reg <= 1'b0;
+        send_eth_payload_reg <= 1'b0;
+        ptr_reg <= 4'd0;
+        s_eth_hdr_ready_reg <= 1'b0;
+        s_eth_payload_axis_tready_reg <= 1'b0;
+        busy_reg <= 1'b0;
+    end
+end
+
+// output datapath: the skid buffer of stage 1
+reg [7:0] m_axis_tdata_reg = 8'd0;
+reg       m_axis_tvalid_reg = 1'b0, m_axis_tvalid_next;
+reg       m_axis_tlast_reg = 1'b0;
+reg       m_axis_tuser_reg = 1'b0;
+
+reg [7:0] temp_m_axis_tdata_reg = 8'd0;
+reg       temp_m_axis_tvalid_reg = 1'b0, temp_m_axis_tvalid_next;
+reg       temp_m_axis_tlast_reg = 1'b0;
+reg       temp_m_axis_tuser_reg = 1'b0;
+
+reg store_axis_int_to_output;
+reg store_axis_int_to_temp;
+reg store_axis_temp_to_output;
+
+assign m_axis_tdata = m_axis_tdata_reg;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tlast = m_axis_tlast_reg;
+assign m_axis_tuser = m_axis_tuser_reg;
+
+// ready next cycle if the output is being taken, or if both registers are empty
+assign m_axis_tready_int_early = m_axis_tready || (!temp_m_axis_tvalid_reg && !m_axis_tvalid_reg);
+
+always @* begin
+    m_axis_tvalid_next = m_axis_tvalid_reg;
+    temp_m_axis_tvalid_next = temp_m_axis_tvalid_reg;
+
+    store_axis_int_to_output = 1'b0;
+    store_axis_int_to_temp = 1'b0;
+    store_axis_temp_to_output = 1'b0;
+
+    if (m_axis_tready_int_reg) begin
+        if (m_axis_tready || !m_axis_tvalid_reg) begin
+            m_axis_tvalid_next = m_axis_tvalid_int;
+            store_axis_int_to_output = 1'b1;
+        end else begin
+            temp_m_axis_tvalid_next = m_axis_tvalid_int;
+            store_axis_int_to_temp = 1'b1;
+        end
+    end else if (m_axis_tready) begin
+        m_axis_tvalid_next = temp_m_axis_tvalid_reg;
+        temp_m_axis_tvalid_next = 1'b0;
+        store_axis_temp_to_output = 1'b1;
+    end
+end
+
+always @(posedge clk) begin
+    m_axis_tvalid_reg <= m_axis_tvalid_next;
+    m_axis_tready_int_reg <= m_axis_tready_int_early;
+    temp_m_axis_tvalid_reg <= temp_m_axis_tvalid_next;
+
+    if (store_axis_int_to_output) begin
+        m_axis_tdata_reg <= m_axis_tdata_int;
+        m_axis_tlast_reg <= m_axis_tlast_int;
+        m_axis_tuser_reg <= m_axis_tuser_int;
+    end else if (store_axis_temp_to_output) begin
+        m_axis_tdata_reg <= temp_m_axis_tdata_reg;
+        m_axis_tlast_reg <= temp_m_axis_tlast_reg;
+        m_axis_tuser_reg <= temp_m_axis_tuser_reg;
+    end
+
+    if (store_axis_int_to_temp) begin
+        temp_m_axis_tdata_reg <= m_axis_tdata_int;
+        temp_m_axis_tlast_reg <= m_axis_tlast_int;
+        temp_m_axis_tuser_reg <= m_axis_tuser_int;
+    end
+
+    if (rst) begin
+        m_axis_tvalid_reg <= 1'b0;
+        m_axis_tready_int_reg <= 1'b0;
+        temp_m_axis_tvalid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+reg         s_eth_hdr_valid = 1'b0;
+wire        s_eth_hdr_ready;
+reg  [47:0] s_eth_dest_mac = 48'd0;
+reg  [47:0] s_eth_src_mac = 48'd0;
+reg  [15:0] s_eth_type = 16'd0;
+reg  [7:0]  s_eth_payload_axis_tdata = 8'd0;
+reg         s_eth_payload_axis_tvalid = 1'b0;
+wire        s_eth_payload_axis_tready;
+reg         s_eth_payload_axis_tlast = 1'b0;
+reg         s_eth_payload_axis_tuser = 1'b0;
+wire [7:0]  m_axis_tdata;
+wire        m_axis_tvalid;
+wire        m_axis_tlast;
+wire        m_axis_tuser;
+wire        busy;
+
+eth_axis_tx dut (
+    .clk(clk), .rst(rst),
+    .s_eth_hdr_valid(s_eth_hdr_valid), .s_eth_hdr_ready(s_eth_hdr_ready),
+    .s_eth_dest_mac(s_eth_dest_mac), .s_eth_src_mac(s_eth_src_mac), .s_eth_type(s_eth_type),
+    .s_eth_payload_axis_tdata(s_eth_payload_axis_tdata), .s_eth_payload_axis_tvalid(s_eth_payload_axis_tvalid),
+    .s_eth_payload_axis_tready(s_eth_payload_axis_tready), .s_eth_payload_axis_tlast(s_eth_payload_axis_tlast),
+    .s_eth_payload_axis_tuser(s_eth_payload_axis_tuser),
+    .m_axis_tdata(m_axis_tdata), .m_axis_tvalid(m_axis_tvalid), .m_axis_tready(1'b1),
+    .m_axis_tlast(m_axis_tlast), .m_axis_tuser(m_axis_tuser),
+    .busy(busy)
+);
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer k;
+
+// everything that comes out, and where each frame ended
+reg [7:0] out [0:255];
+integer   n_out = 0;
+integer   ends [0:7];
+integer   n_ends = 0;
+reg       user_at_end = 1'b0;
+
+always @(posedge clk) begin
+    if (m_axis_tvalid) begin
+        out[n_out] = m_axis_tdata;
+        if (m_axis_tlast) begin
+            ends[n_ends] = n_out;
+            n_ends = n_ends + 1;
+            user_at_end = m_axis_tuser;
+        end
+        n_out = n_out + 1;
+    end
+end
+
+// one header, held until it is taken
+task send_header;
+    input [47:0] dest;
+    input [47:0] src;
+    input [15:0] etype;
+    begin
+        @(negedge clk);
+        s_eth_hdr_valid = 1'b1;
+        s_eth_dest_mac = dest;
+        s_eth_src_mac = src;
+        s_eth_type = etype;
+        @(posedge clk);
+        while (!s_eth_hdr_ready) @(posedge clk);
+        @(negedge clk);
+        s_eth_hdr_valid = 1'b0;
+    end
+endtask
+
+// `len` payload bytes first, first+1, ..., the last one with tuser = bad
+task send_payload;
+    input integer len;
+    input [7:0] first;
+    input bad;
+    begin
+        for (k = 0; k < len; k = k + 1) begin
+            @(negedge clk);
+            s_eth_payload_axis_tvalid = 1'b1;
+            s_eth_payload_axis_tdata = first + k;
+            s_eth_payload_axis_tlast = (k == len - 1);
+            s_eth_payload_axis_tuser = bad && (k == len - 1);
+            @(posedge clk);
+            while (!s_eth_payload_axis_tready) @(posedge clk);
+        end
+        @(negedge clk);
+        s_eth_payload_axis_tvalid = 1'b0;
+        s_eth_payload_axis_tlast = 1'b0;
+        s_eth_payload_axis_tuser = 1'b0;
+    end
+endtask
+
+task fail_if;
+    input bad;
+    input [8*60-1:0] what;
+    begin
+        if (bad) begin
+            errors = errors + 1;
+            $display("t=%0d ns: %0s", $time, what);
+        end
+    end
+endtask
+
+// a module that stops taking bytes must not hang the testbench
+initial begin
+    #100000;
+    $display("t=%0d ns: the module stopped taking or sending bytes", $time);
+    $display("TEST FAILED: timed out");
+    $finish;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (4) @(posedge clk);
+    @(negedge clk) rst = 1'b0;
+
+    // 1. one frame: 14 header bytes in order, then three payload bytes, tlast on the last
+    fork
+        send_header(48'h0A0B0C0D0E0F, 48'h101112131415, 16'h0806);
+        send_payload(3, 8'hC0, 1'b0);
+    join
+    repeat (5) @(posedge clk);
+    fail_if(n_out != 17, "17 bytes for 14 header bytes and 3 of payload");
+    fail_if(out[0] !== 8'h0A || out[5] !== 8'h0F, "the destination goes first");
+    fail_if(out[6] !== 8'h10 || out[11] !== 8'h15, "then the source");
+    fail_if(out[12] !== 8'h08 || out[13] !== 8'h06, "then the type, high byte first");
+    fail_if(out[14] !== 8'hC0 || out[16] !== 8'hC2, "then the payload");
+    fail_if(n_ends != 1 || ends[0] != 16, "tlast on the last payload byte");
+
+    // 2. a payload marked bad keeps its tuser
+    fork
+        send_header(48'h0A0B0C0D0E0F, 48'h101112131415, 16'h0800);
+        send_payload(2, 8'hD0, 1'b1);
+    join
+    repeat (5) @(posedge clk);
+    fail_if(!user_at_end, "tuser on the last byte of a bad frame");
+
+    // 3. two frames, the second header waiting at the input while the first frame goes out:
+    //    the first frame keeps its own header, and the frames stay apart
+    n_out = 0;
+    n_ends = 0;
+    fork
+        begin
+            send_header(48'h111111111111, 48'h222222222222, 16'h0800);
+            send_header(48'h333333333333, 48'h444444444444, 16'h0806);
+        end
+        begin
+            send_payload(4, 8'h50, 1'b0);
+            send_payload(4, 8'h60, 1'b0);
+        end
+    join
+    repeat (10) @(posedge clk);
+    fail_if(out[0] !== 8'h11 || out[6] !== 8'h22, "the first frame has its own header");
+    fail_if(n_ends != 2 || ends[0] != 17, "two frames, the first one 18 bytes long");
+    fail_if(out[18] !== 8'h33 || out[32] !== 8'h60, "the second frame has its header, then its payload");
+
+    if (errors == 0) $display("TEST PASSED");
+    else $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The header bytes come from the copy, chosen by `ptr_reg`, and only when the output registers have room. The payload input opens in the cycle that chooses byte 13, so the first payload byte is taken while byte 13 sits in the output register. Nothing in the module looks at the header inputs except on the handshake edge.
+
+The model testbench is aimed at the bugs one by one.
+
+- **The first frame** checks all 17 bytes by position: the module that sends 13 header bytes puts the payload one place early, and the frame is one byte short.
+- **The bad frame** checks `tuser` on the last byte.
+- **Two frames with the second header waiting** catch the module that reads its inputs: the first frame goes out with the second frame's addresses. The module that misses the end of the payload never takes the second header, and the time-out ends the run.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+reg         s_eth_hdr_valid = 1'b0;
+wire        s_eth_hdr_ready;
+reg  [47:0] s_eth_dest_mac = 48'd0;
+reg  [47:0] s_eth_src_mac = 48'd0;
+reg  [15:0] s_eth_type = 16'd0;
+reg  [7:0]  s_eth_payload_axis_tdata = 8'd0;
+reg         s_eth_payload_axis_tvalid = 1'b0;
+wire        s_eth_payload_axis_tready;
+reg         s_eth_payload_axis_tlast = 1'b0;
+reg         s_eth_payload_axis_tuser = 1'b0;
+wire [7:0]  m_axis_tdata;
+wire        m_axis_tvalid;
+reg         m_axis_tready = 1'b1;
+wire        m_axis_tlast;
+wire        m_axis_tuser;
+wire        busy;
+
+eth_axis_tx dut (
+    .clk(clk), .rst(rst),
+    .s_eth_hdr_valid(s_eth_hdr_valid), .s_eth_hdr_ready(s_eth_hdr_ready),
+    .s_eth_dest_mac(s_eth_dest_mac), .s_eth_src_mac(s_eth_src_mac), .s_eth_type(s_eth_type),
+    .s_eth_payload_axis_tdata(s_eth_payload_axis_tdata), .s_eth_payload_axis_tvalid(s_eth_payload_axis_tvalid),
+    .s_eth_payload_axis_tready(s_eth_payload_axis_tready), .s_eth_payload_axis_tlast(s_eth_payload_axis_tlast),
+    .s_eth_payload_axis_tuser(s_eth_payload_axis_tuser),
+    .m_axis_tdata(m_axis_tdata), .m_axis_tvalid(m_axis_tvalid), .m_axis_tready(m_axis_tready),
+    .m_axis_tlast(m_axis_tlast), .m_axis_tuser(m_axis_tuser),
+    .busy(busy)
+);
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer seed = 602;
+integer i, k, f, n;
+reg     gaps = 1'b0;
+reg     random_ready = 1'b0;
+
+// the frames to send: header fields, payload length and bytes, bad flag
+reg [111:0] f_hdr [0:511];
+integer     f_len [0:511];
+integer     f_at [0:511];
+reg         f_bad [0:511];
+reg [7:0]   pay [0:65535];
+integer     n_frames = 0, n_pay = 0;
+
+// what must come out, byte by byte: {tuser, tlast, tdata}
+reg [9:0]   exp [0:131071];
+integer     exp_wr = 0, exp_rd = 0, frames_out = 0;
+
+task add_frame;
+    input [111:0] hdr;
+    input integer len;
+    input bad;
+    begin
+        f_hdr[n_frames] = hdr;
+        f_len[n_frames] = len;
+        f_at[n_frames] = n_pay;
+        f_bad[n_frames] = bad;
+        for (k = 0; k < 14; k = k + 1) begin
+            exp[exp_wr] = {2'b00, hdr[111 - 8 * k -: 8]};
+            exp_wr = exp_wr + 1;
+        end
+        for (k = 0; k < len; k = k + 1) begin
+            exp[exp_wr] = {bad && k == len - 1, k == len - 1, pay[n_pay + k]};
+            exp_wr = exp_wr + 1;
+        end
+        n_pay = n_pay + len;
+        n_frames = n_frames + 1;
+    end
+endtask
+
+task random_frame;
+    integer len;
+    begin
+        n = $unsigned($random(seed)) % 8;
+        len = (n == 0) ? 1 : (n == 1) ? 2 : 3 + $unsigned($random(seed)) % 120;
+        for (k = 0; k < len; k = k + 1) pay[n_pay + k] = $random(seed);
+        add_frame({$random(seed), $random(seed), $random(seed), $random(seed)}, len, ($unsigned($random(seed)) % 8) == 0);
+    end
+endtask
+
+// the header source: frame after frame, the next header up as soon as the last is taken
+task send_headers;
+    input integer first;
+    input integer last;
+    integer h;
+    begin
+        for (h = first; h < last; h = h + 1) begin
+            while (gaps && ($unsigned($random(seed)) % 3 == 0)) @(negedge clk);
+            @(negedge clk);
+            s_eth_hdr_valid = 1'b1;
+            {s_eth_dest_mac, s_eth_src_mac, s_eth_type} = f_hdr[h];
+            @(posedge clk);
+            while (!s_eth_hdr_ready) @(posedge clk);
+        end
+        @(negedge clk);
+        s_eth_hdr_valid = 1'b0;
+        {s_eth_dest_mac, s_eth_src_mac, s_eth_type} = 112'd0;
+    end
+endtask
+
+// the payload source: each frame's bytes, a byte held until it is taken
+task send_payloads;
+    input integer first;
+    input integer last;
+    integer p, b;
+    begin
+        for (p = first; p < last; p = p + 1) begin
+            for (b = 0; b < f_len[p]; b = b + 1) begin
+                while (gaps && ($unsigned($random(seed)) % 4 == 0)) begin
+                    @(negedge clk);
+                    s_eth_payload_axis_tvalid = 1'b0;
+                end
+                @(negedge clk);
+                s_eth_payload_axis_tvalid = 1'b1;
+                s_eth_payload_axis_tdata = pay[f_at[p] + b];
+                s_eth_payload_axis_tlast = (b == f_len[p] - 1);
+                s_eth_payload_axis_tuser = f_bad[p] && (b == f_len[p] - 1);
+                @(posedge clk);
+                while (!s_eth_payload_axis_tready) @(posedge clk);
+            end
+        end
+        @(negedge clk);
+        s_eth_payload_axis_tvalid = 1'b0;
+        s_eth_payload_axis_tlast = 1'b0;
+        s_eth_payload_axis_tuser = 1'b0;
+    end
+endtask
+
+task run;
+    input integer first;
+    input integer last;
+    begin
+        fork
+            send_headers(first, last);
+            send_payloads(first, last);
+        join
+        repeat (300) @(posedge clk);
+    end
+endtask
+
+// the output, checked byte by byte
+always @(posedge clk) begin
+    if (!rst && m_axis_tvalid && m_axis_tready) begin
+        if (exp_rd >= exp_wr) begin
+            errors = errors + 1;
+            if (errors <= 6) $display("t=%0d ns: a byte came out that no frame explains: %h", $time, m_axis_tdata);
+        end else begin
+            if ({m_axis_tuser, m_axis_tlast, m_axis_tdata} !== exp[exp_rd]) begin
+                errors = errors + 1;
+                if (errors <= 6)
+                    $display("t=%0d ns: output byte %0d is %h (tlast %b, tuser %b), expected %h (tlast %b, tuser %b)",
+                             $time, exp_rd, m_axis_tdata, m_axis_tlast, m_axis_tuser,
+                             exp[exp_rd][7:0], exp[exp_rd][8], exp[exp_rd][9]);
+            end
+            exp_rd = exp_rd + 1;
+            if (m_axis_tlast) frames_out = frames_out + 1;
+        end
+    end
+end
+
+always @(negedge clk) begin
+    if (random_ready) m_axis_tready = ($unsigned($random(seed)) % 3) != 0;
+    else m_axis_tready = 1'b1;
+end
+
+// a module that stops taking bytes must not hang the testbench
+initial begin
+    #2000000;
+    $display("t=%0d ns: the module stopped taking or sending bytes", $time);
+    $display("TEST FAILED: timed out");
+    $finish;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (4) @(posedge clk);
+    @(negedge clk) rst = 1'b0;
+
+    // the reply to the running packet: header 02:00:00:00:00:01 <- 02:00:00:00:00:00, 0800,
+    // then the 31 bytes of IPv4 and UDP
+    pay[0] = 8'h45; pay[1] = 8'h00; pay[2] = 8'h00; pay[3] = 8'h1F; pay[4] = 8'h00; pay[5] = 8'h00;
+    pay[6] = 8'h40; pay[7] = 8'h00; pay[8] = 8'h40; pay[9] = 8'h11; pay[10] = 8'hB6; pay[11] = 8'h99;
+    pay[12] = 8'hC0; pay[13] = 8'hA8; pay[14] = 8'h01; pay[15] = 8'h80; pay[16] = 8'hC0; pay[17] = 8'hA8;
+    pay[18] = 8'h01; pay[19] = 8'h64; pay[20] = 8'h04; pay[21] = 8'hD2; pay[22] = 8'h04; pay[23] = 8'hD2;
+    pay[24] = 8'h00; pay[25] = 8'h0B; pay[26] = 8'h90; pay[27] = 8'h99; pay[28] = 8'h68; pay[29] = 8'h65;
+    pay[30] = 8'h79;
+    add_frame(112'h020000000001_020000000000_0800, 31, 1'b0);
+    run(0, 1);
+
+    // a frame marked bad, a payload of one byte, then three frames back to back with the next
+    // header waiting at the input while each frame goes out
+    for (k = 0; k < 10; k = k + 1) pay[n_pay + k] = 8'hA0 + k;
+    add_frame(112'h111111111111_222222222222_88B5, 10, 1'b1);
+    pay[n_pay] = 8'h5A;
+    add_frame(112'h333333333333_444444444444_0806, 1, 1'b0);
+    for (f = 0; f < 3; f = f + 1) begin
+        for (k = 0; k < 20; k = k + 1) pay[n_pay + k] = 8'h10 * f + k;
+        add_frame({8'h60 + f, 40'h0, 8'h70 + f, 40'h0, 16'h0800 + f}, 20, 1'b0);
+    end
+    run(1, n_frames);
+    if (frames_out != n_frames) begin
+        errors = errors + 1;
+        $display("t=%0d ns: %0d frames came out, expected %0d", $time, frames_out, n_frames);
+    end
+
+    // random frames, gaps on both inputs, a random ready on the output
+    $dumpoff;
+    gaps = 1'b1;
+    random_ready = 1'b1;
+    f = n_frames;
+    for (i = 0; i < 300; i = i + 1) random_frame;
+    run(f, n_frames);
+    random_ready = 1'b0;
+    repeat (100) @(posedge clk);
+
+    if (exp_rd != exp_wr) begin
+        errors = errors + 1;
+        $display("%0d of %0d bytes came out", exp_rd, exp_wr);
+    end
+    if (errors == 0) $display("TEST PASSED");
+    else $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ mutant Only 13 header bytes go out before the payload
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module eth_axis_tx (
+    input  wire        clk,
+    input  wire        rst,
+
+    // the header as fields, the payload as a stream
+    input  wire        s_eth_hdr_valid,
+    output wire        s_eth_hdr_ready,
+    input  wire [47:0] s_eth_dest_mac,
+    input  wire [47:0] s_eth_src_mac,
+    input  wire [15:0] s_eth_type,
+    input  wire [7:0]  s_eth_payload_axis_tdata,
+    input  wire        s_eth_payload_axis_tvalid,
+    output wire        s_eth_payload_axis_tready,
+    input  wire        s_eth_payload_axis_tlast,
+    input  wire        s_eth_payload_axis_tuser,
+
+    // the frame for the MAC
+    output wire [7:0]  m_axis_tdata,
+    output wire        m_axis_tvalid,
+    input  wire        m_axis_tready,
+    output wire        m_axis_tlast,
+    output wire        m_axis_tuser,
+
+    output wire        busy
+);
+
+reg store_eth_hdr;
+
+reg send_eth_header_reg = 1'b0, send_eth_header_next;
+reg send_eth_payload_reg = 1'b0, send_eth_payload_next;
+reg [3:0] ptr_reg = 4'd0, ptr_next;
+
+reg [47:0] eth_dest_mac_reg = 48'd0;
+reg [47:0] eth_src_mac_reg = 48'd0;
+reg [15:0] eth_type_reg = 16'd0;
+
+reg s_eth_hdr_ready_reg = 1'b0, s_eth_hdr_ready_next;
+reg s_eth_payload_axis_tready_reg = 1'b0, s_eth_payload_axis_tready_next;
+
+reg busy_reg = 1'b0;
+
+// the frame on its way to the output registers
+reg [7:0] m_axis_tdata_int;
+reg       m_axis_tvalid_int;
+reg       m_axis_tready_int_reg = 1'b0;
+reg       m_axis_tlast_int;
+reg       m_axis_tuser_int;
+wire      m_axis_tready_int_early;
+
+assign s_eth_hdr_ready = s_eth_hdr_ready_reg;
+assign s_eth_payload_axis_tready = s_eth_payload_axis_tready_reg;
+
+assign busy = busy_reg;
+
+always @* begin
+    send_eth_header_next = send_eth_header_reg;
+    send_eth_payload_next = send_eth_payload_reg;
+    ptr_next = ptr_reg;
+
+    s_eth_hdr_ready_next = 1'b0;
+    s_eth_payload_axis_tready_next = 1'b0;
+
+    store_eth_hdr = 1'b0;
+
+    m_axis_tdata_int = 8'd0;
+    m_axis_tvalid_int = 1'b0;
+    m_axis_tlast_int = 1'b0;
+    m_axis_tuser_int = 1'b0;
+
+    if (s_eth_hdr_ready && s_eth_hdr_valid) begin
+        // a new header: keep its fields, and start sending them
+        store_eth_hdr = 1'b1;
+        ptr_next = 4'd0;
+        send_eth_header_next = 1'b1;
+        send_eth_payload_next = 1'b0;
+    end
+
+    if (send_eth_payload_reg) begin
+        // the payload passes straight through
+        s_eth_payload_axis_tready_next = m_axis_tready_int_early;
+
+        m_axis_tdata_int = s_eth_payload_axis_tdata;
+        m_axis_tlast_int = s_eth_payload_axis_tlast;
+        m_axis_tuser_int = s_eth_payload_axis_tuser;
+
+        if (s_eth_payload_axis_tready && s_eth_payload_axis_tvalid) begin
+            m_axis_tvalid_int = 1'b1;
+            if (s_eth_payload_axis_tlast) begin
+                s_eth_payload_axis_tready_next = 1'b0;
+                ptr_next = 4'd0;
+                send_eth_payload_next = 1'b0;
+            end
+        end
+    end
+
+    if (m_axis_tready_int_reg) begin
+        if (send_eth_header_reg) begin
+            // one header byte per cycle, most significant byte of each field first
+            ptr_next = ptr_reg + 4'd1;
+            m_axis_tvalid_int = 1'b1;
+            case (ptr_reg)
+                4'd0:  m_axis_tdata_int = eth_dest_mac_reg[47:40];
+                4'd1:  m_axis_tdata_int = eth_dest_mac_reg[39:32];
+                4'd2:  m_axis_tdata_int = eth_dest_mac_reg[31:24];
+                4'd3:  m_axis_tdata_int = eth_dest_mac_reg[23:16];
+                4'd4:  m_axis_tdata_int = eth_dest_mac_reg[15:8];
+                4'd5:  m_axis_tdata_int = eth_dest_mac_reg[7:0];
+                4'd6:  m_axis_tdata_int = eth_src_mac_reg[47:40];
+                4'd7:  m_axis_tdata_int = eth_src_mac_reg[39:32];
+                4'd8:  m_axis_tdata_int = eth_src_mac_reg[31:24];
+                4'd9:  m_axis_tdata_int = eth_src_mac_reg[23:16];
+                4'd10: m_axis_tdata_int = eth_src_mac_reg[15:8];
+                4'd11: m_axis_tdata_int = eth_src_mac_reg[7:0];
+                4'd12: m_axis_tdata_int = eth_type_reg[15:8];
+                4'd13: m_axis_tdata_int = eth_type_reg[7:0];
+                default: ;
+            endcase
+            if (ptr_reg == 4'd12) begin
+                // the last header byte: open the payload input
+                if (!send_eth_payload_reg) begin
+                    s_eth_payload_axis_tready_next = m_axis_tready_int_early;
+                    send_eth_payload_next = 1'b1;
+                end
+                send_eth_header_next = 1'b0;
+            end
+        end
+    end
+
+    // a new header is taken only when nothing is being sent
+    s_eth_hdr_ready_next = !(send_eth_header_next || send_eth_payload_next);
+end
+
+always @(posedge clk) begin
+    send_eth_header_reg <= send_eth_header_next;
+    send_eth_payload_reg <= send_eth_payload_next;
+    ptr_reg <= ptr_next;
+
+    s_eth_hdr_ready_reg <= s_eth_hdr_ready_next;
+    s_eth_payload_axis_tready_reg <= s_eth_payload_axis_tready_next;
+
+    busy_reg <= send_eth_header_next || send_eth_payload_next;
+
+    if (store_eth_hdr) begin
+        eth_dest_mac_reg <= s_eth_dest_mac;
+        eth_src_mac_reg <= s_eth_src_mac;
+        eth_type_reg <= s_eth_type;
+    end
+
+    if (rst) begin
+        send_eth_header_reg <= 1'b0;
+        send_eth_payload_reg <= 1'b0;
+        ptr_reg <= 4'd0;
+        s_eth_hdr_ready_reg <= 1'b0;
+        s_eth_payload_axis_tready_reg <= 1'b0;
+        busy_reg <= 1'b0;
+    end
+end
+
+// output datapath: the skid buffer of stage 1
+reg [7:0] m_axis_tdata_reg = 8'd0;
+reg       m_axis_tvalid_reg = 1'b0, m_axis_tvalid_next;
+reg       m_axis_tlast_reg = 1'b0;
+reg       m_axis_tuser_reg = 1'b0;
+
+reg [7:0] temp_m_axis_tdata_reg = 8'd0;
+reg       temp_m_axis_tvalid_reg = 1'b0, temp_m_axis_tvalid_next;
+reg       temp_m_axis_tlast_reg = 1'b0;
+reg       temp_m_axis_tuser_reg = 1'b0;
+
+reg store_axis_int_to_output;
+reg store_axis_int_to_temp;
+reg store_axis_temp_to_output;
+
+assign m_axis_tdata = m_axis_tdata_reg;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tlast = m_axis_tlast_reg;
+assign m_axis_tuser = m_axis_tuser_reg;
+
+// ready next cycle if the output is being taken, or if both registers are empty
+assign m_axis_tready_int_early = m_axis_tready || (!temp_m_axis_tvalid_reg && !m_axis_tvalid_reg);
+
+always @* begin
+    m_axis_tvalid_next = m_axis_tvalid_reg;
+    temp_m_axis_tvalid_next = temp_m_axis_tvalid_reg;
+
+    store_axis_int_to_output = 1'b0;
+    store_axis_int_to_temp = 1'b0;
+    store_axis_temp_to_output = 1'b0;
+
+    if (m_axis_tready_int_reg) begin
+        if (m_axis_tready || !m_axis_tvalid_reg) begin
+            m_axis_tvalid_next = m_axis_tvalid_int;
+            store_axis_int_to_output = 1'b1;
+        end else begin
+            temp_m_axis_tvalid_next = m_axis_tvalid_int;
+            store_axis_int_to_temp = 1'b1;
+        end
+    end else if (m_axis_tready) begin
+        m_axis_tvalid_next = temp_m_axis_tvalid_reg;
+        temp_m_axis_tvalid_next = 1'b0;
+        store_axis_temp_to_output = 1'b1;
+    end
+end
+
+always @(posedge clk) begin
+    m_axis_tvalid_reg <= m_axis_tvalid_next;
+    m_axis_tready_int_reg <= m_axis_tready_int_early;
+    temp_m_axis_tvalid_reg <= temp_m_axis_tvalid_next;
+
+    if (store_axis_int_to_output) begin
+        m_axis_tdata_reg <= m_axis_tdata_int;
+        m_axis_tlast_reg <= m_axis_tlast_int;
+        m_axis_tuser_reg <= m_axis_tuser_int;
+    end else if (store_axis_temp_to_output) begin
+        m_axis_tdata_reg <= temp_m_axis_tdata_reg;
+        m_axis_tlast_reg <= temp_m_axis_tlast_reg;
+        m_axis_tuser_reg <= temp_m_axis_tuser_reg;
+    end
+
+    if (store_axis_int_to_temp) begin
+        temp_m_axis_tdata_reg <= m_axis_tdata_int;
+        temp_m_axis_tlast_reg <= m_axis_tlast_int;
+        temp_m_axis_tuser_reg <= m_axis_tuser_int;
+    end
+
+    if (rst) begin
+        m_axis_tvalid_reg <= 1'b0;
+        m_axis_tready_int_reg <= 1'b0;
+        temp_m_axis_tvalid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The header fields are read from the inputs while they are sent, not from the copy
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module eth_axis_tx (
+    input  wire        clk,
+    input  wire        rst,
+
+    // the header as fields, the payload as a stream
+    input  wire        s_eth_hdr_valid,
+    output wire        s_eth_hdr_ready,
+    input  wire [47:0] s_eth_dest_mac,
+    input  wire [47:0] s_eth_src_mac,
+    input  wire [15:0] s_eth_type,
+    input  wire [7:0]  s_eth_payload_axis_tdata,
+    input  wire        s_eth_payload_axis_tvalid,
+    output wire        s_eth_payload_axis_tready,
+    input  wire        s_eth_payload_axis_tlast,
+    input  wire        s_eth_payload_axis_tuser,
+
+    // the frame for the MAC
+    output wire [7:0]  m_axis_tdata,
+    output wire        m_axis_tvalid,
+    input  wire        m_axis_tready,
+    output wire        m_axis_tlast,
+    output wire        m_axis_tuser,
+
+    output wire        busy
+);
+
+reg store_eth_hdr;
+
+reg send_eth_header_reg = 1'b0, send_eth_header_next;
+reg send_eth_payload_reg = 1'b0, send_eth_payload_next;
+reg [3:0] ptr_reg = 4'd0, ptr_next;
+
+reg [47:0] eth_dest_mac_reg = 48'd0;
+reg [47:0] eth_src_mac_reg = 48'd0;
+reg [15:0] eth_type_reg = 16'd0;
+
+reg s_eth_hdr_ready_reg = 1'b0, s_eth_hdr_ready_next;
+reg s_eth_payload_axis_tready_reg = 1'b0, s_eth_payload_axis_tready_next;
+
+reg busy_reg = 1'b0;
+
+// the frame on its way to the output registers
+reg [7:0] m_axis_tdata_int;
+reg       m_axis_tvalid_int;
+reg       m_axis_tready_int_reg = 1'b0;
+reg       m_axis_tlast_int;
+reg       m_axis_tuser_int;
+wire      m_axis_tready_int_early;
+
+assign s_eth_hdr_ready = s_eth_hdr_ready_reg;
+assign s_eth_payload_axis_tready = s_eth_payload_axis_tready_reg;
+
+assign busy = busy_reg;
+
+always @* begin
+    send_eth_header_next = send_eth_header_reg;
+    send_eth_payload_next = send_eth_payload_reg;
+    ptr_next = ptr_reg;
+
+    s_eth_hdr_ready_next = 1'b0;
+    s_eth_payload_axis_tready_next = 1'b0;
+
+    store_eth_hdr = 1'b0;
+
+    m_axis_tdata_int = 8'd0;
+    m_axis_tvalid_int = 1'b0;
+    m_axis_tlast_int = 1'b0;
+    m_axis_tuser_int = 1'b0;
+
+    if (s_eth_hdr_ready && s_eth_hdr_valid) begin
+        // a new header: keep its fields, and start sending them
+        store_eth_hdr = 1'b1;
+        ptr_next = 4'd0;
+        send_eth_header_next = 1'b1;
+        send_eth_payload_next = 1'b0;
+    end
+
+    if (send_eth_payload_reg) begin
+        // the payload passes straight through
+        s_eth_payload_axis_tready_next = m_axis_tready_int_early;
+
+        m_axis_tdata_int = s_eth_payload_axis_tdata;
+        m_axis_tlast_int = s_eth_payload_axis_tlast;
+        m_axis_tuser_int = s_eth_payload_axis_tuser;
+
+        if (s_eth_payload_axis_tready && s_eth_payload_axis_tvalid) begin
+            m_axis_tvalid_int = 1'b1;
+            if (s_eth_payload_axis_tlast) begin
+                s_eth_payload_axis_tready_next = 1'b0;
+                ptr_next = 4'd0;
+                send_eth_payload_next = 1'b0;
+            end
+        end
+    end
+
+    if (m_axis_tready_int_reg) begin
+        if (send_eth_header_reg) begin
+            // one header byte per cycle, most significant byte of each field first
+            ptr_next = ptr_reg + 4'd1;
+            m_axis_tvalid_int = 1'b1;
+            case (ptr_reg)
+                4'd0:  m_axis_tdata_int = eth_dest_mac_reg[47:40];
+                4'd1:  m_axis_tdata_int = eth_dest_mac_reg[39:32];
+                4'd2:  m_axis_tdata_int = eth_dest_mac_reg[31:24];
+                4'd3:  m_axis_tdata_int = eth_dest_mac_reg[23:16];
+                4'd4:  m_axis_tdata_int = eth_dest_mac_reg[15:8];
+                4'd5:  m_axis_tdata_int = eth_dest_mac_reg[7:0];
+                4'd6:  m_axis_tdata_int = eth_src_mac_reg[47:40];
+                4'd7:  m_axis_tdata_int = eth_src_mac_reg[39:32];
+                4'd8:  m_axis_tdata_int = eth_src_mac_reg[31:24];
+                4'd9:  m_axis_tdata_int = eth_src_mac_reg[23:16];
+                4'd10: m_axis_tdata_int = eth_src_mac_reg[15:8];
+                4'd11: m_axis_tdata_int = eth_src_mac_reg[7:0];
+                4'd12: m_axis_tdata_int = eth_type_reg[15:8];
+                4'd13: m_axis_tdata_int = eth_type_reg[7:0];
+                default: ;
+            endcase
+            if (ptr_reg == 4'd13) begin
+                // the last header byte: open the payload input
+                if (!send_eth_payload_reg) begin
+                    s_eth_payload_axis_tready_next = m_axis_tready_int_early;
+                    send_eth_payload_next = 1'b1;
+                end
+                send_eth_header_next = 1'b0;
+            end
+        end
+    end
+
+    // a new header is taken only when nothing is being sent
+    s_eth_hdr_ready_next = !(send_eth_header_next || send_eth_payload_next);
+end
+
+always @(posedge clk) begin
+    send_eth_header_reg <= send_eth_header_next;
+    send_eth_payload_reg <= send_eth_payload_next;
+    ptr_reg <= ptr_next;
+
+    s_eth_hdr_ready_reg <= s_eth_hdr_ready_next;
+    s_eth_payload_axis_tready_reg <= s_eth_payload_axis_tready_next;
+
+    busy_reg <= send_eth_header_next || send_eth_payload_next;
+
+    if (store_eth_hdr || s_eth_hdr_valid) begin
+        eth_dest_mac_reg <= s_eth_dest_mac;
+        eth_src_mac_reg <= s_eth_src_mac;
+        eth_type_reg <= s_eth_type;
+    end
+
+    if (rst) begin
+        send_eth_header_reg <= 1'b0;
+        send_eth_payload_reg <= 1'b0;
+        ptr_reg <= 4'd0;
+        s_eth_hdr_ready_reg <= 1'b0;
+        s_eth_payload_axis_tready_reg <= 1'b0;
+        busy_reg <= 1'b0;
+    end
+end
+
+// output datapath: the skid buffer of stage 1
+reg [7:0] m_axis_tdata_reg = 8'd0;
+reg       m_axis_tvalid_reg = 1'b0, m_axis_tvalid_next;
+reg       m_axis_tlast_reg = 1'b0;
+reg       m_axis_tuser_reg = 1'b0;
+
+reg [7:0] temp_m_axis_tdata_reg = 8'd0;
+reg       temp_m_axis_tvalid_reg = 1'b0, temp_m_axis_tvalid_next;
+reg       temp_m_axis_tlast_reg = 1'b0;
+reg       temp_m_axis_tuser_reg = 1'b0;
+
+reg store_axis_int_to_output;
+reg store_axis_int_to_temp;
+reg store_axis_temp_to_output;
+
+assign m_axis_tdata = m_axis_tdata_reg;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tlast = m_axis_tlast_reg;
+assign m_axis_tuser = m_axis_tuser_reg;
+
+// ready next cycle if the output is being taken, or if both registers are empty
+assign m_axis_tready_int_early = m_axis_tready || (!temp_m_axis_tvalid_reg && !m_axis_tvalid_reg);
+
+always @* begin
+    m_axis_tvalid_next = m_axis_tvalid_reg;
+    temp_m_axis_tvalid_next = temp_m_axis_tvalid_reg;
+
+    store_axis_int_to_output = 1'b0;
+    store_axis_int_to_temp = 1'b0;
+    store_axis_temp_to_output = 1'b0;
+
+    if (m_axis_tready_int_reg) begin
+        if (m_axis_tready || !m_axis_tvalid_reg) begin
+            m_axis_tvalid_next = m_axis_tvalid_int;
+            store_axis_int_to_output = 1'b1;
+        end else begin
+            temp_m_axis_tvalid_next = m_axis_tvalid_int;
+            store_axis_int_to_temp = 1'b1;
+        end
+    end else if (m_axis_tready) begin
+        m_axis_tvalid_next = temp_m_axis_tvalid_reg;
+        temp_m_axis_tvalid_next = 1'b0;
+        store_axis_temp_to_output = 1'b1;
+    end
+end
+
+always @(posedge clk) begin
+    m_axis_tvalid_reg <= m_axis_tvalid_next;
+    m_axis_tready_int_reg <= m_axis_tready_int_early;
+    temp_m_axis_tvalid_reg <= temp_m_axis_tvalid_next;
+
+    if (store_axis_int_to_output) begin
+        m_axis_tdata_reg <= m_axis_tdata_int;
+        m_axis_tlast_reg <= m_axis_tlast_int;
+        m_axis_tuser_reg <= m_axis_tuser_int;
+    end else if (store_axis_temp_to_output) begin
+        m_axis_tdata_reg <= temp_m_axis_tdata_reg;
+        m_axis_tlast_reg <= temp_m_axis_tlast_reg;
+        m_axis_tuser_reg <= temp_m_axis_tuser_reg;
+    end
+
+    if (store_axis_int_to_temp) begin
+        temp_m_axis_tdata_reg <= m_axis_tdata_int;
+        temp_m_axis_tlast_reg <= m_axis_tlast_int;
+        temp_m_axis_tuser_reg <= m_axis_tuser_int;
+    end
+
+    if (rst) begin
+        m_axis_tvalid_reg <= 1'b0;
+        m_axis_tready_int_reg <= 1'b0;
+        temp_m_axis_tvalid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The payload's tlast does not end the frame
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module eth_axis_tx (
+    input  wire        clk,
+    input  wire        rst,
+
+    // the header as fields, the payload as a stream
+    input  wire        s_eth_hdr_valid,
+    output wire        s_eth_hdr_ready,
+    input  wire [47:0] s_eth_dest_mac,
+    input  wire [47:0] s_eth_src_mac,
+    input  wire [15:0] s_eth_type,
+    input  wire [7:0]  s_eth_payload_axis_tdata,
+    input  wire        s_eth_payload_axis_tvalid,
+    output wire        s_eth_payload_axis_tready,
+    input  wire        s_eth_payload_axis_tlast,
+    input  wire        s_eth_payload_axis_tuser,
+
+    // the frame for the MAC
+    output wire [7:0]  m_axis_tdata,
+    output wire        m_axis_tvalid,
+    input  wire        m_axis_tready,
+    output wire        m_axis_tlast,
+    output wire        m_axis_tuser,
+
+    output wire        busy
+);
+
+reg store_eth_hdr;
+
+reg send_eth_header_reg = 1'b0, send_eth_header_next;
+reg send_eth_payload_reg = 1'b0, send_eth_payload_next;
+reg [3:0] ptr_reg = 4'd0, ptr_next;
+
+reg [47:0] eth_dest_mac_reg = 48'd0;
+reg [47:0] eth_src_mac_reg = 48'd0;
+reg [15:0] eth_type_reg = 16'd0;
+
+reg s_eth_hdr_ready_reg = 1'b0, s_eth_hdr_ready_next;
+reg s_eth_payload_axis_tready_reg = 1'b0, s_eth_payload_axis_tready_next;
+
+reg busy_reg = 1'b0;
+
+// the frame on its way to the output registers
+reg [7:0] m_axis_tdata_int;
+reg       m_axis_tvalid_int;
+reg       m_axis_tready_int_reg = 1'b0;
+reg       m_axis_tlast_int;
+reg       m_axis_tuser_int;
+wire      m_axis_tready_int_early;
+
+assign s_eth_hdr_ready = s_eth_hdr_ready_reg;
+assign s_eth_payload_axis_tready = s_eth_payload_axis_tready_reg;
+
+assign busy = busy_reg;
+
+always @* begin
+    send_eth_header_next = send_eth_header_reg;
+    send_eth_payload_next = send_eth_payload_reg;
+    ptr_next = ptr_reg;
+
+    s_eth_hdr_ready_next = 1'b0;
+    s_eth_payload_axis_tready_next = 1'b0;
+
+    store_eth_hdr = 1'b0;
+
+    m_axis_tdata_int = 8'd0;
+    m_axis_tvalid_int = 1'b0;
+    m_axis_tlast_int = 1'b0;
+    m_axis_tuser_int = 1'b0;
+
+    if (s_eth_hdr_ready && s_eth_hdr_valid) begin
+        // a new header: keep its fields, and start sending them
+        store_eth_hdr = 1'b1;
+        ptr_next = 4'd0;
+        send_eth_header_next = 1'b1;
+        send_eth_payload_next = 1'b0;
+    end
+
+    if (send_eth_payload_reg) begin
+        // the payload passes straight through
+        s_eth_payload_axis_tready_next = m_axis_tready_int_early;
+
+        m_axis_tdata_int = s_eth_payload_axis_tdata;
+        m_axis_tlast_int = s_eth_payload_axis_tlast;
+        m_axis_tuser_int = s_eth_payload_axis_tuser;
+
+        if (s_eth_payload_axis_tready && s_eth_payload_axis_tvalid) begin
+            m_axis_tvalid_int = 1'b1;
+            if (s_eth_payload_axis_tlast) begin
+                s_eth_payload_axis_tready_next = 1'b0;
+                ptr_next = 4'd0;
+            end
+        end
+    end
+
+    if (m_axis_tready_int_reg) begin
+        if (send_eth_header_reg) begin
+            // one header byte per cycle, most significant byte of each field first
+            ptr_next = ptr_reg + 4'd1;
+            m_axis_tvalid_int = 1'b1;
+            case (ptr_reg)
+                4'd0:  m_axis_tdata_int = eth_dest_mac_reg[47:40];
+                4'd1:  m_axis_tdata_int = eth_dest_mac_reg[39:32];
+                4'd2:  m_axis_tdata_int = eth_dest_mac_reg[31:24];
+                4'd3:  m_axis_tdata_int = eth_dest_mac_reg[23:16];
+                4'd4:  m_axis_tdata_int = eth_dest_mac_reg[15:8];
+                4'd5:  m_axis_tdata_int = eth_dest_mac_reg[7:0];
+                4'd6:  m_axis_tdata_int = eth_src_mac_reg[47:40];
+                4'd7:  m_axis_tdata_int = eth_src_mac_reg[39:32];
+                4'd8:  m_axis_tdata_int = eth_src_mac_reg[31:24];
+                4'd9:  m_axis_tdata_int = eth_src_mac_reg[23:16];
+                4'd10: m_axis_tdata_int = eth_src_mac_reg[15:8];
+                4'd11: m_axis_tdata_int = eth_src_mac_reg[7:0];
+                4'd12: m_axis_tdata_int = eth_type_reg[15:8];
+                4'd13: m_axis_tdata_int = eth_type_reg[7:0];
+                default: ;
+            endcase
+            if (ptr_reg == 4'd13) begin
+                // the last header byte: open the payload input
+                if (!send_eth_payload_reg) begin
+                    s_eth_payload_axis_tready_next = m_axis_tready_int_early;
+                    send_eth_payload_next = 1'b1;
+                end
+                send_eth_header_next = 1'b0;
+            end
+        end
+    end
+
+    // a new header is taken only when nothing is being sent
+    s_eth_hdr_ready_next = !(send_eth_header_next || send_eth_payload_next);
+end
+
+always @(posedge clk) begin
+    send_eth_header_reg <= send_eth_header_next;
+    send_eth_payload_reg <= send_eth_payload_next;
+    ptr_reg <= ptr_next;
+
+    s_eth_hdr_ready_reg <= s_eth_hdr_ready_next;
+    s_eth_payload_axis_tready_reg <= s_eth_payload_axis_tready_next;
+
+    busy_reg <= send_eth_header_next || send_eth_payload_next;
+
+    if (store_eth_hdr) begin
+        eth_dest_mac_reg <= s_eth_dest_mac;
+        eth_src_mac_reg <= s_eth_src_mac;
+        eth_type_reg <= s_eth_type;
+    end
+
+    if (rst) begin
+        send_eth_header_reg <= 1'b0;
+        send_eth_payload_reg <= 1'b0;
+        ptr_reg <= 4'd0;
+        s_eth_hdr_ready_reg <= 1'b0;
+        s_eth_payload_axis_tready_reg <= 1'b0;
+        busy_reg <= 1'b0;
+    end
+end
+
+// output datapath: the skid buffer of stage 1
+reg [7:0] m_axis_tdata_reg = 8'd0;
+reg       m_axis_tvalid_reg = 1'b0, m_axis_tvalid_next;
+reg       m_axis_tlast_reg = 1'b0;
+reg       m_axis_tuser_reg = 1'b0;
+
+reg [7:0] temp_m_axis_tdata_reg = 8'd0;
+reg       temp_m_axis_tvalid_reg = 1'b0, temp_m_axis_tvalid_next;
+reg       temp_m_axis_tlast_reg = 1'b0;
+reg       temp_m_axis_tuser_reg = 1'b0;
+
+reg store_axis_int_to_output;
+reg store_axis_int_to_temp;
+reg store_axis_temp_to_output;
+
+assign m_axis_tdata = m_axis_tdata_reg;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tlast = m_axis_tlast_reg;
+assign m_axis_tuser = m_axis_tuser_reg;
+
+// ready next cycle if the output is being taken, or if both registers are empty
+assign m_axis_tready_int_early = m_axis_tready || (!temp_m_axis_tvalid_reg && !m_axis_tvalid_reg);
+
+always @* begin
+    m_axis_tvalid_next = m_axis_tvalid_reg;
+    temp_m_axis_tvalid_next = temp_m_axis_tvalid_reg;
+
+    store_axis_int_to_output = 1'b0;
+    store_axis_int_to_temp = 1'b0;
+    store_axis_temp_to_output = 1'b0;
+
+    if (m_axis_tready_int_reg) begin
+        if (m_axis_tready || !m_axis_tvalid_reg) begin
+            m_axis_tvalid_next = m_axis_tvalid_int;
+            store_axis_int_to_output = 1'b1;
+        end else begin
+            temp_m_axis_tvalid_next = m_axis_tvalid_int;
+            store_axis_int_to_temp = 1'b1;
+        end
+    end else if (m_axis_tready) begin
+        m_axis_tvalid_next = temp_m_axis_tvalid_reg;
+        temp_m_axis_tvalid_next = 1'b0;
+        store_axis_temp_to_output = 1'b1;
+    end
+end
+
+always @(posedge clk) begin
+    m_axis_tvalid_reg <= m_axis_tvalid_next;
+    m_axis_tready_int_reg <= m_axis_tready_int_early;
+    temp_m_axis_tvalid_reg <= temp_m_axis_tvalid_next;
+
+    if (store_axis_int_to_output) begin
+        m_axis_tdata_reg <= m_axis_tdata_int;
+        m_axis_tlast_reg <= m_axis_tlast_int;
+        m_axis_tuser_reg <= m_axis_tuser_int;
+    end else if (store_axis_temp_to_output) begin
+        m_axis_tdata_reg <= temp_m_axis_tdata_reg;
+        m_axis_tlast_reg <= temp_m_axis_tlast_reg;
+        m_axis_tuser_reg <= temp_m_axis_tuser_reg;
+    end
+
+    if (store_axis_int_to_temp) begin
+        temp_m_axis_tdata_reg <= m_axis_tdata_int;
+        temp_m_axis_tlast_reg <= m_axis_tlast_int;
+        temp_m_axis_tuser_reg <= m_axis_tuser_int;
+    end
+
+    if (rst) begin
+        m_axis_tvalid_reg <= 1'b0;
+        m_axis_tready_int_reg <= 1'b0;
+        temp_m_axis_tvalid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant tuser is dropped
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module eth_axis_tx (
+    input  wire        clk,
+    input  wire        rst,
+
+    // the header as fields, the payload as a stream
+    input  wire        s_eth_hdr_valid,
+    output wire        s_eth_hdr_ready,
+    input  wire [47:0] s_eth_dest_mac,
+    input  wire [47:0] s_eth_src_mac,
+    input  wire [15:0] s_eth_type,
+    input  wire [7:0]  s_eth_payload_axis_tdata,
+    input  wire        s_eth_payload_axis_tvalid,
+    output wire        s_eth_payload_axis_tready,
+    input  wire        s_eth_payload_axis_tlast,
+    input  wire        s_eth_payload_axis_tuser,
+
+    // the frame for the MAC
+    output wire [7:0]  m_axis_tdata,
+    output wire        m_axis_tvalid,
+    input  wire        m_axis_tready,
+    output wire        m_axis_tlast,
+    output wire        m_axis_tuser,
+
+    output wire        busy
+);
+
+reg store_eth_hdr;
+
+reg send_eth_header_reg = 1'b0, send_eth_header_next;
+reg send_eth_payload_reg = 1'b0, send_eth_payload_next;
+reg [3:0] ptr_reg = 4'd0, ptr_next;
+
+reg [47:0] eth_dest_mac_reg = 48'd0;
+reg [47:0] eth_src_mac_reg = 48'd0;
+reg [15:0] eth_type_reg = 16'd0;
+
+reg s_eth_hdr_ready_reg = 1'b0, s_eth_hdr_ready_next;
+reg s_eth_payload_axis_tready_reg = 1'b0, s_eth_payload_axis_tready_next;
+
+reg busy_reg = 1'b0;
+
+// the frame on its way to the output registers
+reg [7:0] m_axis_tdata_int;
+reg       m_axis_tvalid_int;
+reg       m_axis_tready_int_reg = 1'b0;
+reg       m_axis_tlast_int;
+reg       m_axis_tuser_int;
+wire      m_axis_tready_int_early;
+
+assign s_eth_hdr_ready = s_eth_hdr_ready_reg;
+assign s_eth_payload_axis_tready = s_eth_payload_axis_tready_reg;
+
+assign busy = busy_reg;
+
+always @* begin
+    send_eth_header_next = send_eth_header_reg;
+    send_eth_payload_next = send_eth_payload_reg;
+    ptr_next = ptr_reg;
+
+    s_eth_hdr_ready_next = 1'b0;
+    s_eth_payload_axis_tready_next = 1'b0;
+
+    store_eth_hdr = 1'b0;
+
+    m_axis_tdata_int = 8'd0;
+    m_axis_tvalid_int = 1'b0;
+    m_axis_tlast_int = 1'b0;
+    m_axis_tuser_int = 1'b0;
+
+    if (s_eth_hdr_ready && s_eth_hdr_valid) begin
+        // a new header: keep its fields, and start sending them
+        store_eth_hdr = 1'b1;
+        ptr_next = 4'd0;
+        send_eth_header_next = 1'b1;
+        send_eth_payload_next = 1'b0;
+    end
+
+    if (send_eth_payload_reg) begin
+        // the payload passes straight through
+        s_eth_payload_axis_tready_next = m_axis_tready_int_early;
+
+        m_axis_tdata_int = s_eth_payload_axis_tdata;
+        m_axis_tlast_int = s_eth_payload_axis_tlast;
+        m_axis_tuser_int = 1'b0;
+
+        if (s_eth_payload_axis_tready && s_eth_payload_axis_tvalid) begin
+            m_axis_tvalid_int = 1'b1;
+            if (s_eth_payload_axis_tlast) begin
+                s_eth_payload_axis_tready_next = 1'b0;
+                ptr_next = 4'd0;
+                send_eth_payload_next = 1'b0;
+            end
+        end
+    end
+
+    if (m_axis_tready_int_reg) begin
+        if (send_eth_header_reg) begin
+            // one header byte per cycle, most significant byte of each field first
+            ptr_next = ptr_reg + 4'd1;
+            m_axis_tvalid_int = 1'b1;
+            case (ptr_reg)
+                4'd0:  m_axis_tdata_int = eth_dest_mac_reg[47:40];
+                4'd1:  m_axis_tdata_int = eth_dest_mac_reg[39:32];
+                4'd2:  m_axis_tdata_int = eth_dest_mac_reg[31:24];
+                4'd3:  m_axis_tdata_int = eth_dest_mac_reg[23:16];
+                4'd4:  m_axis_tdata_int = eth_dest_mac_reg[15:8];
+                4'd5:  m_axis_tdata_int = eth_dest_mac_reg[7:0];
+                4'd6:  m_axis_tdata_int = eth_src_mac_reg[47:40];
+                4'd7:  m_axis_tdata_int = eth_src_mac_reg[39:32];
+                4'd8:  m_axis_tdata_int = eth_src_mac_reg[31:24];
+                4'd9:  m_axis_tdata_int = eth_src_mac_reg[23:16];
+                4'd10: m_axis_tdata_int = eth_src_mac_reg[15:8];
+                4'd11: m_axis_tdata_int = eth_src_mac_reg[7:0];
+                4'd12: m_axis_tdata_int = eth_type_reg[15:8];
+                4'd13: m_axis_tdata_int = eth_type_reg[7:0];
+                default: ;
+            endcase
+            if (ptr_reg == 4'd13) begin
+                // the last header byte: open the payload input
+                if (!send_eth_payload_reg) begin
+                    s_eth_payload_axis_tready_next = m_axis_tready_int_early;
+                    send_eth_payload_next = 1'b1;
+                end
+                send_eth_header_next = 1'b0;
+            end
+        end
+    end
+
+    // a new header is taken only when nothing is being sent
+    s_eth_hdr_ready_next = !(send_eth_header_next || send_eth_payload_next);
+end
+
+always @(posedge clk) begin
+    send_eth_header_reg <= send_eth_header_next;
+    send_eth_payload_reg <= send_eth_payload_next;
+    ptr_reg <= ptr_next;
+
+    s_eth_hdr_ready_reg <= s_eth_hdr_ready_next;
+    s_eth_payload_axis_tready_reg <= s_eth_payload_axis_tready_next;
+
+    busy_reg <= send_eth_header_next || send_eth_payload_next;
+
+    if (store_eth_hdr) begin
+        eth_dest_mac_reg <= s_eth_dest_mac;
+        eth_src_mac_reg <= s_eth_src_mac;
+        eth_type_reg <= s_eth_type;
+    end
+
+    if (rst) begin
+        send_eth_header_reg <= 1'b0;
+        send_eth_payload_reg <= 1'b0;
+        ptr_reg <= 4'd0;
+        s_eth_hdr_ready_reg <= 1'b0;
+        s_eth_payload_axis_tready_reg <= 1'b0;
+        busy_reg <= 1'b0;
+    end
+end
+
+// output datapath: the skid buffer of stage 1
+reg [7:0] m_axis_tdata_reg = 8'd0;
+reg       m_axis_tvalid_reg = 1'b0, m_axis_tvalid_next;
+reg       m_axis_tlast_reg = 1'b0;
+reg       m_axis_tuser_reg = 1'b0;
+
+reg [7:0] temp_m_axis_tdata_reg = 8'd0;
+reg       temp_m_axis_tvalid_reg = 1'b0, temp_m_axis_tvalid_next;
+reg       temp_m_axis_tlast_reg = 1'b0;
+reg       temp_m_axis_tuser_reg = 1'b0;
+
+reg store_axis_int_to_output;
+reg store_axis_int_to_temp;
+reg store_axis_temp_to_output;
+
+assign m_axis_tdata = m_axis_tdata_reg;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tlast = m_axis_tlast_reg;
+assign m_axis_tuser = m_axis_tuser_reg;
+
+// ready next cycle if the output is being taken, or if both registers are empty
+assign m_axis_tready_int_early = m_axis_tready || (!temp_m_axis_tvalid_reg && !m_axis_tvalid_reg);
+
+always @* begin
+    m_axis_tvalid_next = m_axis_tvalid_reg;
+    temp_m_axis_tvalid_next = temp_m_axis_tvalid_reg;
+
+    store_axis_int_to_output = 1'b0;
+    store_axis_int_to_temp = 1'b0;
+    store_axis_temp_to_output = 1'b0;
+
+    if (m_axis_tready_int_reg) begin
+        if (m_axis_tready || !m_axis_tvalid_reg) begin
+            m_axis_tvalid_next = m_axis_tvalid_int;
+            store_axis_int_to_output = 1'b1;
+        end else begin
+            temp_m_axis_tvalid_next = m_axis_tvalid_int;
+            store_axis_int_to_temp = 1'b1;
+        end
+    end else if (m_axis_tready) begin
+        m_axis_tvalid_next = temp_m_axis_tvalid_reg;
+        temp_m_axis_tvalid_next = 1'b0;
+        store_axis_temp_to_output = 1'b1;
+    end
+end
+
+always @(posedge clk) begin
+    m_axis_tvalid_reg <= m_axis_tvalid_next;
+    m_axis_tready_int_reg <= m_axis_tready_int_early;
+    temp_m_axis_tvalid_reg <= temp_m_axis_tvalid_next;
+
+    if (store_axis_int_to_output) begin
+        m_axis_tdata_reg <= m_axis_tdata_int;
+        m_axis_tlast_reg <= m_axis_tlast_int;
+        m_axis_tuser_reg <= m_axis_tuser_int;
+    end else if (store_axis_temp_to_output) begin
+        m_axis_tdata_reg <= temp_m_axis_tdata_reg;
+        m_axis_tlast_reg <= temp_m_axis_tlast_reg;
+        m_axis_tuser_reg <= temp_m_axis_tuser_reg;
+    end
+
+    if (store_axis_int_to_temp) begin
+        temp_m_axis_tdata_reg <= m_axis_tdata_int;
+        temp_m_axis_tlast_reg <= m_axis_tlast_int;
+        temp_m_axis_tuser_reg <= m_axis_tuser_int;
+    end
+
+    if (rst) begin
+        m_axis_tvalid_reg <= 1'b0;
+        m_axis_tready_int_reg <= 1'b0;
+        temp_m_axis_tvalid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+Two blocks, in this order: `if (send_eth_payload_reg)` for the payload, and `if (m_axis_tready_int_reg)` with `if (send_eth_header_reg)` inside it for the header bytes.
+
+@@ hint
+The header block is the mirror of `eth_axis_rx`'s case: `m_axis_tdata_int = eth_dest_mac_reg[47:40]` for byte 0, and so on, from the `_reg` copies. Byte 13 opens the payload with `s_eth_payload_axis_tready_next = m_axis_tready_int_early`.
+
+For the testbench: put both `send_header` calls in one branch of the `fork` and both payloads in the other, so the second header waits at the input during the first frame.
+
+@@ hint
+```verilog
+if (send_eth_payload_reg) begin
+    s_eth_payload_axis_tready_next = m_axis_tready_int_early;
+    m_axis_tdata_int = s_eth_payload_axis_tdata;
+    m_axis_tlast_int = s_eth_payload_axis_tlast;
+    m_axis_tuser_int = s_eth_payload_axis_tuser;
+    if (s_eth_payload_axis_tready && s_eth_payload_axis_tvalid) begin
+        m_axis_tvalid_int = 1'b1;
+        if (s_eth_payload_axis_tlast) begin
+            s_eth_payload_axis_tready_next = 1'b0;
+            ptr_next = 4'd0;
+            send_eth_payload_next = 1'b0;
+        end
+    end
+end
+```

@@ -1,0 +1,1304 @@
+@@ meta
+title: eth_mac_1g: transmit and receive together
+top: eth_mac_1g
+clock: rx_clk tx_clk
+uses: 09-lfsr-full 05-axis-gmii-rx 07-axis-gmii-tx
+time_limit: 2ms
+source: rtl/eth_mac_1g.v instantiates axis_gmii_rx as axis_gmii_rx_inst on rx_clk and axis_gmii_tx as axis_gmii_tx_inst on tx_clk, with mac_ctrl_tx and mac_ctrl_rx in between when flow control is on.
+
+@@ lesson
+## Two halves, two clocks
+
+You have a transmitter and a receiver. A MAC is the two of them side by side, and verilog-ethernet's `eth_mac_1g` is little more than that: two instances, one of `axis_gmii_rx` and one of `axis_gmii_tx`, and the wiring between them and the outside. What makes it worth a problem is a fact about the wiring: the two halves do not run on the same clock.
+
+The transmitter runs on **`tx_clk`**, the FPGA's own 125 MHz clock: it decides when bytes go out, and the PHY takes them on that clock. The receiver cannot choose. Its bytes come from the link partner, and the PHY recovers the partner's clock from the signal on the cable and hands it over as **`rx_clk`**, with the bytes. Both clocks are 125 MHz, nominally. Ethernet allows each side's clock to be off by up to 100 ppm, so the two can differ by 200 ppm, which is one cycle in every five thousand. Two clocks that are almost the same are still two clocks.
+
+## The two instances
+
+The module's ports are the two halves' ports with prefixes: `tx_axis_*` and `rx_axis_*` for the streams, `gmii_*` for the wire, and a status output for each half's pulses. The receiver is wired to its own clock and reset:
+
+```verilog
+axis_gmii_rx axis_gmii_rx_inst (
+    .clk(rx_clk),
+    .rst(rx_rst),
+    .gmii_rxd(gmii_rxd),
+    .gmii_rx_dv(gmii_rx_dv),
+    .gmii_rx_er(gmii_rx_er),
+    .m_axis_tdata(rx_axis_tdata),
+    ...
+    .cfg_rx_enable(cfg_rx_enable),
+    .start_packet(rx_start_packet),
+    .error_bad_frame(rx_error_bad_frame),
+    .error_bad_fcs(rx_error_bad_fcs)
+);
+```
+
+The transmitter gets the MAC's two parameters passed down, so that whoever instantiates `eth_mac_1g` can set them:
+
+```verilog
+axis_gmii_tx #(
+    .ENABLE_PADDING(ENABLE_PADDING),
+    .MIN_FRAME_LENGTH(MIN_FRAME_LENGTH)
+)
+axis_gmii_tx_inst (
+    .clk(tx_clk),
+    .rst(tx_rst),
+    .s_axis_tdata(tx_axis_tdata),
+    ...
+    .start_packet(tx_start_packet),
+    .error_underflow(tx_error_underflow)
+);
+```
+
+A parameter that is not passed down does not cause an error. The instance quietly takes its default, and a MAC built with `MIN_FRAME_LENGTH = 32` pads to 60 bytes anyway. Only a test with a value other than the default can tell.
+
+## Nothing crosses
+
+Look at what is not in the module: no signal goes from one half to the other. The receiver's outputs are all in the `rx_clk` domain, the transmitter's in the `tx_clk` domain, and each status pulse is one cycle of its own half's clock. That is deliberate. Everything that has to cross from one clock to another is left to the next problem, which wraps the MAC in FIFOs.
+
+There is one exception, and it is a convention rather than a crossing. `cfg_ifg`, `cfg_tx_enable` and `cfg_rx_enable` usually come from control registers on yet another clock, and they reach the halves without synchronizers. That is safe only because they are **quasi-static**: software sets them while the link is quiet and leaves them alone. A register that changes rarely and never in the middle of traffic can be read across domains; one that changes all the time cannot.
+
+> **Key insight:** In a design with several clocks, write down for every signal which clock it belongs to. A module whose outputs all belong to the clock of the half that drives them, like this one, can be checked one half at a time.
+
+> **In the real code:** `rtl/eth_mac_1g.v` has the same two instances, with the same names. Between the stream ports and the transmitter it can insert `mac_ctrl_tx` and `mac_ctrl_rx`, which send and obey pause frames (flow control, `PFC_ENABLE` and `PAUSE_ENABLE`); when both are off, as here, the streams are wired straight through. It also passes down PTP, MII and `clk_enable`.
+
+## Where it stops working
+
+Whatever uses this MAC must take each received byte in the cycle it comes out, on `rx_clk`, and must feed the transmitter on `tx_clk`. The rest of an FPGA design rarely runs on either. And a bad frame has gone out of `rx_axis_*` byte by byte before its `tuser` says so. Both problems go away with FIFOs, which [[08-eth-mac-1g-fifo]] adds.
+
+## Testing a MAC
+
+The first test of any MAC is **loopback**: connect its transmitter's wire to its own receiver, send frames in on `tx_axis_*`, and check that they come back out of `rx_axis_*`. In a testbench that is a matter of wiring the instance to itself, with one clock for both halves, as a PHY in loopback mode would:
+
+```verilog
+eth_mac_1g #(.MIN_FRAME_LENGTH(32)) dut_loop (
+    .rx_clk(clk), .rx_rst(rst), .tx_clk(clk), .tx_rst(rst),
+    .gmii_rxd(loop_txd), .gmii_rx_dv(loop_tx_en), .gmii_rx_er(loop_tx_er),
+    .gmii_txd(loop_txd), .gmii_tx_en(loop_tx_en), .gmii_tx_er(loop_tx_er),
+    ...
+```
+
+A frame comes back with the padding the transmitter added and `tuser` low, because the FCS your transmitter computes is the one your receiver checks. Loopback proves that the halves fit together. It cannot prove that each half runs on its own clock, because here the two clocks are the same one. For that, a second instance gets two clocks with different periods. The receiver is driven on `rx_clk` by the `send` task of the receiver's testbench, and the transmitter is watched on `tx_clk` by the monitor of the transmitter's testbench:
+
+```verilog
+always #4 clk = ~clk;          // tx_clk: 8 ns
+always #5 rx_clk = ~rx_clk;    // rx_clk: 10 ns, so a mix-up cannot go unseen
+```
+
+A real `rx_clk` is never 25 percent off, but a test is allowed to exaggerate: a receiver wired to the wrong clock reads bytes at the wrong rate and fails at once. On the second instance's sending wire, count the bytes of each frame; with `MIN_FRAME_LENGTH` at 32, a frame of 16 bytes is 8 + 28 + 4 bytes long:
+
+```verilog
+send_tx2;                            // 16 bytes into the second MAC
+repeat (100) @(negedge clk);
+if (wire_frames !== 1 || wire_len !== 40) begin
+    $display("t=%0d ns: %0d frames, the last %0d bytes long", $time, wire_frames, wire_len);
+    errors = errors + 1;
+end
+```
+
+**The plan for your testbench.** Two instances, both with `MIN_FRAME_LENGTH` at 32. The first in loopback on one clock: the running frame and a frame of 100 bytes come back padded to 28 bytes where needed, with `tuser` low; then, with `cfg_rx_enable` low and `cfg_tx_enable` high, a frame goes out on the wire and does not come back. The second on two clocks: a frame of 16 bytes on its wire is the preamble, 28 bytes and the FCS; on its receiving side, a good frame comes out with no flag, and a frame with `rx_er` comes out with `error_bad_frame` and without `error_bad_fcs`. Reuse your receiver's and transmitter's testbenches for the pieces.
+
+## Summary
+
+- `eth_mac_1g` is an `axis_gmii_rx` on `rx_clk` and an `axis_gmii_tx` on `tx_clk`, with the parameters passed down to the transmitter.
+- `rx_clk` comes from the PHY, recovered from the link partner; the two clocks may differ by up to 200 ppm.
+- No signal crosses between the halves; the configuration inputs are quasi-static.
+- Loopback tests the halves together; a second instance with two different clocks tests each on its own.
+
+:::quiz
+A MAC passes its loopback test, but its receiver was wired to `tx_clk`. Why did loopback not notice, and when would the mistake show on a board?
+:::answer
+In loopback both halves run on the same clock, so it does not matter which one the receiver uses. On a board `rx_clk` comes from the link partner and differs slightly from `tx_clk`; the receiver would sample the bytes on the wrong clock and, as the two drift apart, lose or repeat bytes in some frames.
+:::
+
+@@ task
+Build verilog-ethernet's `eth_mac_1g`: your receiver and your transmitter in one module, each on its own clock. Both are compiled with your design (`uses:`), with `lfsr`.
+
+## The design
+
+Module `eth_mac_1g`:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `ENABLE_PADDING` | 1 | passed to the transmitter |
+| `MIN_FRAME_LENGTH` | 64 | passed to the transmitter |
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `rx_clk`, `rx_rst` | input | 1, 1 | the receiver's clock (from the PHY) and reset |
+| `tx_clk`, `tx_rst` | input | 1, 1 | the transmitter's clock and reset |
+| `tx_axis_tdata`, `tx_axis_tvalid`, `tx_axis_tlast`, `tx_axis_tuser` | input | 8, 1, 1, 1 | frames to send |
+| `tx_axis_tready` | output | 1 | the transmitter takes the byte |
+| `rx_axis_tdata`, `rx_axis_tvalid`, `rx_axis_tlast`, `rx_axis_tuser` | output | 8, 1, 1, 1 | frames received |
+| `gmii_rxd`, `gmii_rx_dv`, `gmii_rx_er` | input | 8, 1, 1 | the receiving wire |
+| `gmii_txd`, `gmii_tx_en`, `gmii_tx_er` | output | 8, 1, 1 | the sending wire |
+| `tx_start_packet`, `tx_error_underflow` | output | 1, 1 | the transmitter's status pulses |
+| `rx_start_packet`, `rx_error_bad_frame`, `rx_error_bad_fcs` | output | 1, 1, 1 | the receiver's status pulses |
+| `cfg_ifg`, `cfg_tx_enable`, `cfg_rx_enable` | input | 8, 1, 1 | configuration |
+
+1. An `axis_gmii_rx` named `axis_gmii_rx_inst` runs on `rx_clk` and `rx_rst`, with the receiving wire, the `rx_axis_*` stream, `cfg_rx_enable` and the three `rx_` status outputs.
+2. An `axis_gmii_tx` named `axis_gmii_tx_inst` runs on `tx_clk` and `tx_rst`, with both parameters passed down, the `tx_axis_*` stream, the sending wire, `cfg_ifg`, `cfg_tx_enable` and the two `tx_` status outputs.
+3. Nothing else: no logic, and no signal from one half to the other.
+
+The learner's part is wiring; the weight of this problem is on the testbench.
+
+Why this module: it is the MAC. The next problem wraps it in FIFOs, and every later stage sends and receives through it.
+
+## The testbench
+
+Module `tb`. Test one instance in loopback and one with two clocks of different periods, both with a `MIN_FRAME_LENGTH` other than the default. The planted bugs are:
+
+- a MAC whose receiver runs on `tx_clk`
+- a MAC with `cfg_rx_enable` and `cfg_tx_enable` swapped
+- a MAC that does not pass `MIN_FRAME_LENGTH` down to the transmitter
+- a MAC with `rx_error_bad_frame` and `rx_error_bad_fcs` swapped
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module eth_mac_1g #(
+    parameter ENABLE_PADDING = 1,
+    parameter MIN_FRAME_LENGTH = 64
+) (
+    input  wire       rx_clk,
+    input  wire       rx_rst,
+    input  wire       tx_clk,
+    input  wire       tx_rst,
+
+    input  wire [7:0] tx_axis_tdata,
+    input  wire       tx_axis_tvalid,
+    output wire       tx_axis_tready,
+    input  wire       tx_axis_tlast,
+    input  wire       tx_axis_tuser,
+
+    output wire [7:0] rx_axis_tdata,
+    output wire       rx_axis_tvalid,
+    output wire       rx_axis_tlast,
+    output wire       rx_axis_tuser,
+
+    input  wire [7:0] gmii_rxd,
+    input  wire       gmii_rx_dv,
+    input  wire       gmii_rx_er,
+    output wire [7:0] gmii_txd,
+    output wire       gmii_tx_en,
+    output wire       gmii_tx_er,
+
+    output wire       tx_start_packet,
+    output wire       tx_error_underflow,
+    output wire       rx_start_packet,
+    output wire       rx_error_bad_frame,
+    output wire       rx_error_bad_fcs,
+
+    input  wire [7:0] cfg_ifg,
+    input  wire       cfg_tx_enable,
+    input  wire       cfg_rx_enable
+);
+
+// Your code here: an axis_gmii_rx named axis_gmii_rx_inst and an axis_gmii_tx named
+// axis_gmii_tx_inst, each on its own clock and reset.
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module eth_mac_1g #(
+    parameter ENABLE_PADDING = 1,
+    parameter MIN_FRAME_LENGTH = 64
+) (
+    input  wire       rx_clk,
+    input  wire       rx_rst,
+    input  wire       tx_clk,
+    input  wire       tx_rst,
+
+    input  wire [7:0] tx_axis_tdata,
+    input  wire       tx_axis_tvalid,
+    output wire       tx_axis_tready,
+    input  wire       tx_axis_tlast,
+    input  wire       tx_axis_tuser,
+
+    output wire [7:0] rx_axis_tdata,
+    output wire       rx_axis_tvalid,
+    output wire       rx_axis_tlast,
+    output wire       rx_axis_tuser,
+
+    input  wire [7:0] gmii_rxd,
+    input  wire       gmii_rx_dv,
+    input  wire       gmii_rx_er,
+    output wire [7:0] gmii_txd,
+    output wire       gmii_tx_en,
+    output wire       gmii_tx_er,
+
+    output wire       tx_start_packet,
+    output wire       tx_error_underflow,
+    output wire       rx_start_packet,
+    output wire       rx_error_bad_frame,
+    output wire       rx_error_bad_fcs,
+
+    input  wire [7:0] cfg_ifg,
+    input  wire       cfg_tx_enable,
+    input  wire       cfg_rx_enable
+);
+
+axis_gmii_rx axis_gmii_rx_inst (
+    .clk(rx_clk),
+    .rst(rx_rst),
+    .gmii_rxd(gmii_rxd),
+    .gmii_rx_dv(gmii_rx_dv),
+    .gmii_rx_er(gmii_rx_er),
+    .m_axis_tdata(rx_axis_tdata),
+    .m_axis_tvalid(rx_axis_tvalid),
+    .m_axis_tlast(rx_axis_tlast),
+    .m_axis_tuser(rx_axis_tuser),
+    .cfg_rx_enable(cfg_rx_enable),
+    .start_packet(rx_start_packet),
+    .error_bad_frame(rx_error_bad_frame),
+    .error_bad_fcs(rx_error_bad_fcs)
+);
+
+axis_gmii_tx #(
+    .ENABLE_PADDING(ENABLE_PADDING),
+    .MIN_FRAME_LENGTH(MIN_FRAME_LENGTH)
+)
+axis_gmii_tx_inst (
+    .clk(tx_clk),
+    .rst(tx_rst),
+    .s_axis_tdata(tx_axis_tdata),
+    .s_axis_tvalid(tx_axis_tvalid),
+    .s_axis_tready(tx_axis_tready),
+    .s_axis_tlast(tx_axis_tlast),
+    .s_axis_tuser(tx_axis_tuser),
+    .gmii_txd(gmii_txd),
+    .gmii_tx_en(gmii_tx_en),
+    .gmii_tx_er(gmii_tx_er),
+    .cfg_ifg(cfg_ifg),
+    .cfg_tx_enable(cfg_tx_enable),
+    .start_packet(tx_start_packet),
+    .error_underflow(tx_error_underflow)
+);
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg clk = 1'b0;              // tx_clk of both MACs, and rx_clk of the one in loopback
+reg rx_clk = 1'b0;           // rx_clk of the second MAC
+reg rst = 1'b1;
+always #4 clk = ~clk;
+always #5 rx_clk = ~rx_clk;  // 10 ns: a receiver on the wrong clock cannot pass
+
+// MAC 1: in loopback, its wire into its own receiver, one clock
+reg  [7:0] l_tdata = 8'd0;
+reg        l_tvalid = 1'b0;
+reg        l_tlast = 1'b0;
+wire       l_tready;
+wire [7:0] l_rdata;
+wire       l_rvalid, l_rlast, l_ruser;
+wire [7:0] loop_txd;
+wire       loop_tx_en, loop_tx_er;
+reg        l_rx_enable = 1'b1;
+
+eth_mac_1g #(.MIN_FRAME_LENGTH(32)) dut_loop (
+    .rx_clk(clk), .rx_rst(rst), .tx_clk(clk), .tx_rst(rst),
+    .tx_axis_tdata(l_tdata), .tx_axis_tvalid(l_tvalid), .tx_axis_tready(l_tready),
+    .tx_axis_tlast(l_tlast), .tx_axis_tuser(1'b0),
+    .rx_axis_tdata(l_rdata), .rx_axis_tvalid(l_rvalid), .rx_axis_tlast(l_rlast), .rx_axis_tuser(l_ruser),
+    .gmii_rxd(loop_txd), .gmii_rx_dv(loop_tx_en), .gmii_rx_er(loop_tx_er),
+    .gmii_txd(loop_txd), .gmii_tx_en(loop_tx_en), .gmii_tx_er(loop_tx_er),
+    .tx_start_packet(), .tx_error_underflow(), .rx_start_packet(),
+    .rx_error_bad_frame(), .rx_error_bad_fcs(),
+    .cfg_ifg(8'd12), .cfg_tx_enable(1'b1), .cfg_rx_enable(l_rx_enable)
+);
+
+// MAC 2: two clocks; its transmitter watched on clk, its receiver driven on rx_clk
+reg  [7:0] t_tdata = 8'd0;
+reg        t_tvalid = 1'b0;
+reg        t_tlast = 1'b0;
+wire       t_tready;
+wire [7:0] txd2;
+wire       tx_en2, tx_er2;
+reg  [7:0] rxd2 = 8'd0;
+reg        rx_dv2 = 1'b0;
+reg        rx_er2 = 1'b0;
+wire [7:0] r_tdata;
+wire       r_tvalid, r_tlast, r_tuser, bad_frame2, bad_fcs2;
+
+eth_mac_1g #(.MIN_FRAME_LENGTH(32)) dut (
+    .rx_clk(rx_clk), .rx_rst(rst), .tx_clk(clk), .tx_rst(rst),
+    .tx_axis_tdata(t_tdata), .tx_axis_tvalid(t_tvalid), .tx_axis_tready(t_tready),
+    .tx_axis_tlast(t_tlast), .tx_axis_tuser(1'b0),
+    .rx_axis_tdata(r_tdata), .rx_axis_tvalid(r_tvalid), .rx_axis_tlast(r_tlast), .rx_axis_tuser(r_tuser),
+    .gmii_rxd(rxd2), .gmii_rx_dv(rx_dv2), .gmii_rx_er(rx_er2),
+    .gmii_txd(txd2), .gmii_tx_en(tx_en2), .gmii_tx_er(tx_er2),
+    .tx_start_packet(), .tx_error_underflow(), .rx_start_packet(),
+    .rx_error_bad_frame(bad_frame2), .rx_error_bad_fcs(bad_fcs2),
+    .cfg_ifg(8'd12), .cfg_tx_enable(1'b1), .cfg_rx_enable(1'b1)
+);
+
+integer errors = 0;
+integer i;
+integer len;
+reg [7:0] frame [0:127];
+
+// the running frame: 02 00 00 00 00 02  02 00 00 00 00 01  88 B5  48 69
+reg [127:0] running = 128'h02000000000202000000000188B54869;
+
+function [31:0] crc_byte;
+    input [31:0] crc;
+    input [7:0]  b;
+    integer j;
+    begin
+        crc_byte = crc ^ b;
+        for (j = 0; j < 8; j = j + 1)
+            crc_byte = crc_byte[0] ? (crc_byte >> 1) ^ 32'hEDB88320 : crc_byte >> 1;
+    end
+endfunction
+
+// ---- MAC 1: what must come back, frame by frame, padded to 28 bytes
+reg [7:0] back [0:4095];
+integer   b_start [0:63];
+integer   b_len [0:63];
+integer   n_back = 0, w_back = 0, got_back = 0, n_byte = 0;
+integer   loop_frames = 0;       // frames seen on MAC 1's wire
+reg       loop_en_last = 1'b0;
+
+task send_loop;              // frame[0..len-1] into MAC 1's transmitter; expect it back if receiving
+    integer k;
+    begin
+        if (l_rx_enable) begin
+            b_start[n_back] = w_back;
+            b_len[n_back] = (len < 28) ? 28 : len;
+            for (k = 0; k < b_len[n_back]; k = k + 1) back[w_back + k] = (k < len) ? frame[k] : 8'h00;
+            w_back = w_back + b_len[n_back];
+            n_back = n_back + 1;
+        end
+        k = 0;
+        while (k < len) begin
+            l_tdata = frame[k];
+            l_tvalid = 1'b1;
+            l_tlast = (k == len - 1);
+            @(posedge clk);
+            if (l_tready) k = k + 1;
+            @(negedge clk);
+        end
+        l_tvalid = 1'b0;
+        l_tlast = 1'b0;
+    end
+endtask
+
+always @(posedge clk) begin
+    if (loop_tx_en && !loop_en_last) loop_frames = loop_frames + 1;
+    loop_en_last = loop_tx_en;
+    if (l_rvalid) begin
+        if (got_back >= n_back || l_rdata !== back[b_start[got_back] + n_byte] ||
+            l_rlast !== (n_byte == b_len[got_back] - 1) || (l_rlast && l_ruser)) begin
+            $display("t=%0d ns: loopback frame %0d byte %0d: %h last %b user %b", $time, got_back, n_byte,
+                     l_rdata, l_rlast, l_ruser);
+            errors = errors + 1;
+        end
+        n_byte = n_byte + 1;
+        if (l_rlast) begin
+            got_back = got_back + 1;
+            n_byte = 0;
+        end
+    end
+end
+
+// ---- MAC 2, transmitter: count the bytes of each frame on its wire
+integer   n_wire = 0, wire_frames = 0, wire_len = 0;
+reg       en2_last = 1'b0;
+always @(posedge clk) begin
+    if (tx_en2) n_wire = n_wire + 1;
+    else if (en2_last) begin
+        wire_len = n_wire;
+        wire_frames = wire_frames + 1;
+        n_wire = 0;
+    end
+    en2_last = tx_en2;
+end
+
+task send_tx2;               // frame[0..len-1] into MAC 2's transmitter
+    integer k;
+    begin
+        k = 0;
+        while (k < len) begin
+            t_tdata = frame[k];
+            t_tvalid = 1'b1;
+            t_tlast = (k == len - 1);
+            @(posedge clk);
+            if (t_tready) k = k + 1;
+            @(negedge clk);
+        end
+        t_tvalid = 1'b0;
+        t_tlast = 1'b0;
+    end
+endtask
+
+// ---- MAC 2, receiver: GMII frames on rx_clk, and what must come out
+reg [7:0] exp2 [0:127];
+integer   exp2_len = 0, got2 = 0, frames2 = 0;
+reg       exp2_bad = 1'b0, exp2_fcs = 1'b0;
+
+task send_rx2;               // frame[0..len-1] and its FCS on MAC 2's wire; rx_er on byte er_at
+    input integer er_at;
+    integer k;
+    reg [31:0] crc;
+    begin
+        crc = 32'hFFFFFFFF;
+        for (k = 0; k < len; k = k + 1) crc = crc_byte(crc, frame[k]);
+        crc = ~crc;
+        exp2_len = (er_at >= 0) ? er_at + 1 : len;
+        for (k = 0; k < exp2_len; k = k + 1) exp2[k] = frame[k];
+        exp2_bad = (er_at >= 0);
+        exp2_fcs = 1'b0;
+        rx_dv2 = 1'b1;
+        for (k = 0; k < 8; k = k + 1) begin
+            rxd2 = (k < 7) ? 8'h55 : 8'hD5;
+            @(negedge rx_clk);
+        end
+        for (k = 0; k < len + 4; k = k + 1) begin
+            rxd2 = (k < len) ? frame[k] : crc >> (8 * (k - len));
+            rx_er2 = (k == er_at);
+            @(negedge rx_clk);
+        end
+        rx_dv2 = 1'b0;
+        rx_er2 = 1'b0;
+        repeat (12) @(negedge rx_clk);
+    end
+endtask
+
+always @(posedge rx_clk) begin
+    if (r_tvalid) begin
+        if (got2 >= exp2_len || r_tdata !== exp2[got2] || r_tlast !== (got2 == exp2_len - 1)) begin
+            $display("t=%0d ns: MAC 2 received byte %0d: %h last %b", $time, got2, r_tdata, r_tlast);
+            errors = errors + 1;
+        end
+        got2 = got2 + 1;
+        if (r_tlast) begin
+            if (r_tuser !== exp2_bad || bad_frame2 !== exp2_bad || bad_fcs2 !== exp2_fcs) begin
+                $display("t=%0d ns: MAC 2 frame ends with tuser %b, bad_frame %b, bad_fcs %b; expected %b %b %b",
+                         $time, r_tuser, bad_frame2, bad_fcs2, exp2_bad, exp2_bad, exp2_fcs);
+                errors = errors + 1;
+            end
+            frames2 = frames2 + 1;
+            got2 = 0;
+        end
+    end
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (3) @(negedge clk);
+    rst = 1'b0;
+    repeat (3) @(negedge clk);
+
+    // Story 1: MAC 1 in loopback: the running frame comes back padded to 28 bytes, a frame of
+    // 100 bytes comes back as it was; tuser low on both.
+    len = 16;
+    for (i = 0; i < 16; i = i + 1) frame[i] = running >> (120 - 8 * i);
+    send_loop;
+    len = 100;
+    for (i = 0; i < len; i = i + 1) frame[i] = 8'h40 + i;
+    send_loop;
+    repeat (200) @(negedge clk);
+
+    // Story 2: MAC 1 with reception off and transmission on: the frame goes out on the wire
+    // and does not come back. Enables wired to the wrong halves get this backwards.
+    l_rx_enable = 1'b0;
+    len = 16;
+    for (i = 0; i < 16; i = i + 1) frame[i] = running >> (120 - 8 * i);
+    send_loop;
+    repeat (100) @(negedge clk);
+    l_rx_enable = 1'b1;
+    if (loop_frames !== 3 || got_back !== 2) begin
+        $display("t=%0d ns: MAC 1 sent %0d frames on its wire and received %0d; expected 3 and 2", $time,
+                 loop_frames, got_back);
+        errors = errors + 1;
+    end
+
+    // Story 3: MAC 2's transmitter: 16 bytes on the wire as 8 + 28 + 4. A MAC that does not
+    // pass MIN_FRAME_LENGTH down pads to 60 instead.
+    send_tx2;
+    repeat (100) @(negedge clk);
+    if (wire_frames !== 1 || wire_len !== 40) begin
+        $display("t=%0d ns: MAC 2 put %0d frames on its wire, the last %0d bytes long; expected 1 of 40", $time,
+                 wire_frames, wire_len);
+        errors = errors + 1;
+    end
+
+    // Story 4: MAC 2's receiver, on its own 10 ns clock: a good frame, then rx_er on byte 5.
+    // A receiver on tx_clk reads garbage; swapped error outputs show on the second frame.
+    @(negedge rx_clk);
+    send_rx2(-1);
+    send_rx2(5);
+    if (frames2 !== 2) begin
+        $display("t=%0d ns: MAC 2 received %0d frames, expected 2", $time, frames2);
+        errors = errors + 1;
+    end
+
+    if (got_back !== n_back) begin
+        $display("t=%0d ns: MAC 1 got back %0d of %0d frames", $time, got_back, n_back);
+        errors = errors + 1;
+    end
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+Two instances and no logic: every port of the MAC belongs to one half, and the parameters are passed to the transmitter, which is the only half that has any. The only design decision is which clock and reset each half gets.
+
+The model testbench has two instances. The first is in loopback, its wire connected to its own receiver, on one clock. The second runs its transmitter on `clk` (8 ns) and its receiver on `rx_clk` (10 ns), with the transmitter's monitor and the receiver's `send` from earlier problems.
+
+- **Loopback with reception off** catches the swapped enables: the transmitter is switched off instead, and the frame never reaches the wire.
+- **Padding to 28 bytes**, both in loopback and on the second instance's wire, catches the parameter that is not passed down: the transmitter pads to 60.
+- **The second instance's receiver on its own clock** catches the receiver on `tx_clk`: it samples a wire that changes every 10 ns on an 8 ns clock. A loopback test cannot see this, since both clocks are one.
+- **A frame with `rx_er`** catches the swapped error outputs: `error_bad_fcs` pulses instead of `error_bad_frame`. A bad FCS cannot tell them apart, because it raises both.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg clk = 1'b0;              // tx_clk of both, rx_clk of the MAC in loopback
+reg rx_clk = 1'b0;           // rx_clk of the second MAC
+reg rst = 1'b1;
+always #4 clk = ~clk;
+always #5 rx_clk = ~rx_clk;
+
+integer errors = 0;
+reg     stuck = 1'b0;     // a byte was never taken: every sender stops
+integer seed_a = 5, seed_t = 6, seed_r = 7;   // one per process, so the order they run in does not matter
+integer a_len, t_len, r_len, r_kind;
+
+// the reflected CRC-32 of one more byte, bit by bit
+function [31:0] crc_byte;
+    input [31:0] crc;
+    input [7:0] data;
+    integer j;
+    reg [31:0] c;
+    begin
+        c = crc ^ {24'd0, data};
+        for (j = 0; j < 8; j = j + 1) c = c[0] ? (c >> 1) ^ 32'hEDB88320 : (c >> 1);
+        crc_byte = c;
+    end
+endfunction
+
+task automatic fail;
+    input [8*40-1:0] what;
+    begin
+        if (errors < 6) $display("t=%0d ns: %0s", $time, what);
+        errors = errors + 1;
+    end
+endtask
+
+// ================= A: default parameters, in loopback on clk
+reg  [7:0] a_tdata = 8'd0;
+reg        a_tvalid = 1'b0, a_tlast = 1'b0, a_rx_en = 1'b1;
+wire       a_tready;
+wire [7:0] a_rdata, a_txd;
+wire       a_rvalid, a_rlast, a_ruser, a_tx_en, a_tx_er;
+wire       a_tsp, a_tuf, a_rsp, a_rbf, a_rbc;
+
+eth_mac_1g dut_a (
+    .rx_clk(clk), .rx_rst(rst), .tx_clk(clk), .tx_rst(rst),
+    .tx_axis_tdata(a_tdata), .tx_axis_tvalid(a_tvalid), .tx_axis_tready(a_tready),
+    .tx_axis_tlast(a_tlast), .tx_axis_tuser(1'b0),
+    .rx_axis_tdata(a_rdata), .rx_axis_tvalid(a_rvalid), .rx_axis_tlast(a_rlast), .rx_axis_tuser(a_ruser),
+    .gmii_rxd(a_txd), .gmii_rx_dv(a_tx_en), .gmii_rx_er(a_tx_er),
+    .gmii_txd(a_txd), .gmii_tx_en(a_tx_en), .gmii_tx_er(a_tx_er),
+    .tx_start_packet(a_tsp), .tx_error_underflow(a_tuf), .rx_start_packet(a_rsp),
+    .rx_error_bad_frame(a_rbf), .rx_error_bad_fcs(a_rbc),
+    .cfg_ifg(8'd12), .cfg_tx_enable(1'b1), .cfg_rx_enable(a_rx_en)
+);
+
+reg [7:0] a_q [0:16383];     // bytes that must come back, frame after frame
+reg       a_ql [0:16383];    // ... and which of them is a frame's last
+integer   a_qw = 0, a_qr = 0;
+integer   a_sent = 0, a_wire = 0, a_back = 0, a_tsp_n = 0, a_rsp_n = 0;
+reg       a_en_d = 1'b0;
+
+task a_send;                 // a_len random bytes into A; they come back padded to 60 if receiving
+    integer k, t;
+    reg [7:0] b;
+    begin
+        k = 0;
+        t = 0;
+        while (k < a_len && !stuck) begin
+            t = t + 1;
+            if (t > 4000) begin
+                fail("A: a byte was never taken");
+                stuck = 1'b1;
+            end
+            b = $random(seed_a);
+            a_tdata = b;
+            a_tvalid = 1'b1;
+            a_tlast = (k == a_len - 1);
+            @(posedge clk);
+            if (a_tready) begin
+                if (a_rx_en) begin
+                    a_q[a_qw % 16384] = b;
+                    a_ql[a_qw % 16384] = (k == a_len - 1) && (a_len >= 60);
+                    a_qw = a_qw + 1;
+                end
+                k = k + 1;
+            end
+            @(negedge clk);
+        end
+        a_tvalid = 1'b0;
+        a_tlast = 1'b0;
+        if (a_rx_en) begin
+            for (k = a_len; k < 60; k = k + 1) begin
+                a_q[a_qw % 16384] = 8'h00;
+                a_ql[a_qw % 16384] = (k == 59);
+                a_qw = a_qw + 1;
+            end
+        end
+        a_sent = a_sent + 1;
+    end
+endtask
+
+always @(posedge clk) begin
+    if (a_tx_en && !a_en_d) a_wire = a_wire + 1;
+    a_en_d = a_tx_en;
+    if (a_tsp) a_tsp_n = a_tsp_n + 1;
+    if (a_rsp) a_rsp_n = a_rsp_n + 1;
+    if (!rst && (a_rbf || a_rbc || a_tuf)) fail("A: an error flag in loopback");
+    if (a_rvalid) begin
+        if (a_qr >= a_qw) fail("A: a byte came back that was not sent");
+        else if (a_rdata !== a_q[a_qr % 16384] || a_rlast !== a_ql[a_qr % 16384] || (a_rlast && a_ruser))
+            fail("A: a byte came back wrong");
+        a_qr = a_qr + 1;
+        if (a_rlast) a_back = a_back + 1;
+    end
+end
+
+// ================= B: MIN_FRAME_LENGTH 32, tx on clk, rx on its own 10 ns clock
+reg  [7:0] b_tdata = 8'd0;
+reg        b_tvalid = 1'b0, b_tlast = 1'b0;
+wire       b_tready;
+wire [7:0] b_txd;
+wire       b_tx_en, b_tx_er;
+reg  [7:0] b_rxd = 8'd0;
+reg        b_rx_dv = 1'b0, b_rx_er = 1'b0;
+wire [7:0] b_rdata;
+wire       b_rvalid, b_rlast, b_ruser, b_tsp, b_tuf, b_rsp, b_rbf, b_rbc;
+
+eth_mac_1g #(.ENABLE_PADDING(1), .MIN_FRAME_LENGTH(32)) dut_b (
+    .rx_clk(rx_clk), .rx_rst(rst), .tx_clk(clk), .tx_rst(rst),
+    .tx_axis_tdata(b_tdata), .tx_axis_tvalid(b_tvalid), .tx_axis_tready(b_tready),
+    .tx_axis_tlast(b_tlast), .tx_axis_tuser(1'b0),
+    .rx_axis_tdata(b_rdata), .rx_axis_tvalid(b_rvalid), .rx_axis_tlast(b_rlast), .rx_axis_tuser(b_ruser),
+    .gmii_rxd(b_rxd), .gmii_rx_dv(b_rx_dv), .gmii_rx_er(b_rx_er),
+    .gmii_txd(b_txd), .gmii_tx_en(b_tx_en), .gmii_tx_er(b_tx_er),
+    .tx_start_packet(b_tsp), .tx_error_underflow(b_tuf), .rx_start_packet(b_rsp),
+    .rx_error_bad_frame(b_rbf), .rx_error_bad_fcs(b_rbc),
+    .cfg_ifg(8'd12), .cfg_tx_enable(1'b1), .cfg_rx_enable(1'b1)
+);
+
+// B's transmitter: each frame on the wire must be preamble, SFD, data padded to 28, FCS
+reg [7:0] bt_q [0:16383];
+integer   bt_qw = 0, bt_qr = 0, bt_sent = 0, bt_wire = 0, bt_n = 0, bt_tsp = 0;
+reg [7:0] bt_got [0:2047];
+reg       bt_en_d = 1'b0;
+
+task b_send_tx;
+    integer k, t;
+    reg [7:0] b;
+    begin
+        k = 0;
+        t = 0;
+        while (k < t_len && !stuck) begin
+            t = t + 1;
+            if (t > 4000) begin
+                fail("B: a byte was never taken");
+                stuck = 1'b1;
+            end
+            b = $random(seed_t);
+            b_tdata = b;
+            b_tvalid = 1'b1;
+            b_tlast = (k == t_len - 1);
+            @(posedge clk);
+            if (b_tready) begin
+                bt_q[bt_qw % 16384] = b;
+                bt_qw = bt_qw + 1;
+                k = k + 1;
+            end
+            @(negedge clk);
+        end
+        b_tvalid = 1'b0;
+        b_tlast = 1'b0;
+        bt_sent = bt_sent + 1;
+    end
+endtask
+
+integer bt_len [0:255];
+task b_check_wire;           // the frame in bt_got[0..bt_n-1] against the next bt_len bytes queued
+    integer k, total, dl;
+    reg [31:0] c;
+    reg [7:0] want;
+    reg bad;
+    begin
+        dl = bt_len[bt_wire];
+        total = (dl < 28) ? 28 : dl;
+        bad = (bt_n != 8 + total + 4);
+        for (k = 0; k < 7; k = k + 1) if (bt_got[k] !== 8'h55) bad = 1'b1;
+        if (bt_got[7] !== 8'hD5) bad = 1'b1;
+        c = 32'hFFFFFFFF;
+        for (k = 0; k < total && 8 + k < bt_n; k = k + 1) begin
+            want = (k < dl) ? bt_q[(bt_qr + k) % 16384] : 8'h00;
+            if (bt_got[8 + k] !== want) bad = 1'b1;
+            c = crc_byte(c, want);
+        end
+        c = ~c;
+        for (k = 0; k < 4; k = k + 1) if (8 + total + k < bt_n && bt_got[8 + total + k] !== c[8*k +: 8]) bad = 1'b1;
+        if (bad) fail("B: a frame on the wire is wrong");
+        bt_qr = bt_qr + dl;
+    end
+endtask
+
+always @(posedge clk) begin
+    if (b_tsp) bt_tsp = bt_tsp + 1;
+    if (b_tx_en) begin
+        if (bt_n < 2048) bt_got[bt_n] = b_txd;
+        bt_n = bt_n + 1;
+    end else if (bt_en_d) begin
+        b_check_wire;
+        bt_wire = bt_wire + 1;
+        bt_n = 0;
+    end
+    bt_en_d = b_tx_en;
+    if (!rst && b_tuf) fail("B: an underflow");
+end
+
+// B's receiver: GMII frames on rx_clk; what must come out, and its flags
+reg [7:0] br_q [0:16383];
+reg       br_ql [0:16383], br_qu [0:16383], br_qf [0:16383];
+integer   br_qw = 0, br_qr = 0, br_sent = 0, br_out = 0, br_rsp = 0, br_bad = 0, br_fcs = 0;
+reg [7:0] fb [0:1599];
+
+task b_send_rx;              // r_len random bytes and an FCS; r_kind 0 good, 1 bad FCS, 2 rx_er on a data byte
+    integer k, er_at, last;
+    reg [31:0] c;
+    begin
+        c = 32'hFFFFFFFF;
+        for (k = 0; k < r_len; k = k + 1) begin
+            fb[k] = $random(seed_r);
+            c = crc_byte(c, fb[k]);
+        end
+        c = ~c;
+        for (k = 0; k < 4; k = k + 1) fb[r_len + k] = c[8*k +: 8];
+        if (r_kind == 1) fb[r_len + 1] = fb[r_len + 1] ^ 8'h40;
+        er_at = (r_kind == 2) ? $unsigned($random(seed_r)) % r_len : -1;
+        last = (r_kind == 2) ? er_at : r_len - 1;
+        for (k = 0; k <= last; k = k + 1) begin
+            br_q[br_qw % 16384] = fb[k];
+            br_ql[br_qw % 16384] = (k == last);
+            br_qu[br_qw % 16384] = (k == last) && (r_kind != 0);
+            br_qf[br_qw % 16384] = (k == last) && (r_kind == 1);
+            br_qw = br_qw + 1;
+        end
+        b_rx_dv = 1'b1;
+        for (k = 0; k < 8; k = k + 1) begin
+            b_rxd = (k < 7) ? 8'h55 : 8'hD5;
+            @(negedge rx_clk);
+        end
+        for (k = 0; k < r_len + 4; k = k + 1) begin
+            b_rxd = fb[k];
+            b_rx_er = (k == er_at);
+            @(negedge rx_clk);
+        end
+        b_rx_dv = 1'b0;
+        b_rx_er = 1'b0;
+        b_rxd = 8'h00;
+        repeat (1 + $unsigned($random(seed_r)) % 12) @(negedge rx_clk);
+        br_sent = br_sent + 1;
+    end
+endtask
+
+always @(posedge rx_clk) begin
+    if (b_rsp) br_rsp = br_rsp + 1;
+    if (b_rbf) br_bad = br_bad + 1;
+    if (b_rbc) br_fcs = br_fcs + 1;
+    if (b_rvalid) begin
+        if (br_qr >= br_qw) fail("B: a frame came out that was not sent");
+        else if (b_rdata !== br_q[br_qr % 16384] || b_rlast !== br_ql[br_qr % 16384] ||
+                 (b_rlast && b_ruser !== br_qu[br_qr % 16384]) ||
+                 b_rbf !== (b_rlast && br_qu[br_qr % 16384]) || b_rbc !== (b_rlast && br_qf[br_qr % 16384]))
+            fail("B: a received byte or flag is wrong");
+        br_qr = br_qr + 1;
+        if (b_rlast) br_out = br_out + 1;
+    end else if (b_rbf || b_rbc) fail("B: a flag without a last byte");
+end
+
+// ================= stimulus
+integer da, dt, dr;
+reg new_en;
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (4) @(negedge clk);
+    rst = 1'b0;
+    repeat (4) @(negedge clk);
+
+    fork
+        begin
+            // A: frames of 16, 1, 59, 60, 61 and 100 bytes come back; then one with reception off
+            a_len = 16; a_send;
+            a_len = 1; a_send;
+            a_len = 59; a_send;
+            a_len = 60; a_send;
+            a_len = 61; a_send;
+            a_len = 100; a_send;
+            repeat (150) @(negedge clk);
+            a_rx_en = 1'b0;
+            a_len = 30; a_send;
+            repeat (100) @(negedge clk);
+            a_rx_en = 1'b1;
+        end
+        begin
+            // B's transmitter: 16, 27, 28 and 29 bytes (padding to 28)
+            for (dt = 0; dt < 4; dt = dt + 1) begin
+                t_len = (dt == 0) ? 16 : 26 + dt;
+                bt_len[bt_sent] = t_len;
+                b_send_tx;
+                repeat (40) @(negedge clk);
+            end
+        end
+        begin
+            // B's receiver: good, bad FCS, rx_er, good
+            @(negedge rx_clk);
+            for (dr = 0; dr < 4; dr = dr + 1) begin
+                r_kind = (dr == 3) ? 0 : dr;
+                r_len = 20 + 10 * dr;
+                b_send_rx;
+            end
+        end
+    join
+    repeat (40) @(negedge clk);
+
+    // the diagram under Submit shows the part above; the random part is checked in text
+    $dumpoff;
+    fork
+        for (da = 0; da < 60; da = da + 1) begin
+            // reception is switched only when no frame is on its way, so the model knows its fate
+            new_en = ($unsigned($random(seed_a)) % 8 != 0);
+            if (new_en != a_rx_en) begin
+                repeat (100) @(negedge clk);
+                a_rx_en = new_en;
+            end
+            a_len = 1 + $unsigned($random(seed_a)) % 120;
+            a_send;
+            repeat ($unsigned($random(seed_a)) % 30) @(negedge clk);
+        end
+        for (dt = 0; dt < 60; dt = dt + 1) begin
+            t_len = 1 + $unsigned($random(seed_t)) % 80;
+            bt_len[bt_sent] = t_len;
+            b_send_tx;
+            repeat ($unsigned($random(seed_t)) % 30) @(negedge clk);
+        end
+        begin
+            @(negedge rx_clk);
+            for (dr = 0; dr < 60; dr = dr + 1) begin
+                r_kind = $unsigned($random(seed_r)) % 4;
+                if (r_kind == 3) r_kind = 0;
+                r_len = 1 + $unsigned($random(seed_r)) % 120;
+                b_send_rx;
+            end
+        end
+    join
+    repeat (400) @(negedge clk);
+
+    if (a_qr != a_qw) fail("A: frames sent did not all come back");
+    if (a_wire != a_sent || a_tsp_n != a_sent || a_rsp_n != a_sent) fail("A: frames on the wire or start_packet");
+    if (bt_wire != bt_sent || bt_tsp != bt_sent) fail("B: frames on the wire or tx start_packet");
+    if (br_qr != br_qw || br_rsp != br_sent) fail("B: frames received or rx start_packet");
+    $display("A: %0d frames sent, %0d on the wire, %0d came back; B: %0d sent and %0d on the wire, %0d received, %0d bad, %0d bad FCS",
+             a_sent, a_wire, a_back, bt_sent, bt_wire, br_out, br_bad, br_fcs);
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ mutant The receiver runs on tx_clk
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module eth_mac_1g #(
+    parameter ENABLE_PADDING = 1,
+    parameter MIN_FRAME_LENGTH = 64
+) (
+    input  wire       rx_clk,
+    input  wire       rx_rst,
+    input  wire       tx_clk,
+    input  wire       tx_rst,
+
+    input  wire [7:0] tx_axis_tdata,
+    input  wire       tx_axis_tvalid,
+    output wire       tx_axis_tready,
+    input  wire       tx_axis_tlast,
+    input  wire       tx_axis_tuser,
+
+    output wire [7:0] rx_axis_tdata,
+    output wire       rx_axis_tvalid,
+    output wire       rx_axis_tlast,
+    output wire       rx_axis_tuser,
+
+    input  wire [7:0] gmii_rxd,
+    input  wire       gmii_rx_dv,
+    input  wire       gmii_rx_er,
+    output wire [7:0] gmii_txd,
+    output wire       gmii_tx_en,
+    output wire       gmii_tx_er,
+
+    output wire       tx_start_packet,
+    output wire       tx_error_underflow,
+    output wire       rx_start_packet,
+    output wire       rx_error_bad_frame,
+    output wire       rx_error_bad_fcs,
+
+    input  wire [7:0] cfg_ifg,
+    input  wire       cfg_tx_enable,
+    input  wire       cfg_rx_enable
+);
+
+axis_gmii_rx axis_gmii_rx_inst (
+    .clk(tx_clk),
+    .rst(rx_rst),
+    .gmii_rxd(gmii_rxd),
+    .gmii_rx_dv(gmii_rx_dv),
+    .gmii_rx_er(gmii_rx_er),
+    .m_axis_tdata(rx_axis_tdata),
+    .m_axis_tvalid(rx_axis_tvalid),
+    .m_axis_tlast(rx_axis_tlast),
+    .m_axis_tuser(rx_axis_tuser),
+    .cfg_rx_enable(cfg_rx_enable),
+    .start_packet(rx_start_packet),
+    .error_bad_frame(rx_error_bad_frame),
+    .error_bad_fcs(rx_error_bad_fcs)
+);
+
+axis_gmii_tx #(
+    .ENABLE_PADDING(ENABLE_PADDING),
+    .MIN_FRAME_LENGTH(MIN_FRAME_LENGTH)
+)
+axis_gmii_tx_inst (
+    .clk(tx_clk),
+    .rst(tx_rst),
+    .s_axis_tdata(tx_axis_tdata),
+    .s_axis_tvalid(tx_axis_tvalid),
+    .s_axis_tready(tx_axis_tready),
+    .s_axis_tlast(tx_axis_tlast),
+    .s_axis_tuser(tx_axis_tuser),
+    .gmii_txd(gmii_txd),
+    .gmii_tx_en(gmii_tx_en),
+    .gmii_tx_er(gmii_tx_er),
+    .cfg_ifg(cfg_ifg),
+    .cfg_tx_enable(cfg_tx_enable),
+    .start_packet(tx_start_packet),
+    .error_underflow(tx_error_underflow)
+);
+
+endmodule
+
+`resetall
+
+@@ mutant cfg_rx_enable and cfg_tx_enable are swapped
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module eth_mac_1g #(
+    parameter ENABLE_PADDING = 1,
+    parameter MIN_FRAME_LENGTH = 64
+) (
+    input  wire       rx_clk,
+    input  wire       rx_rst,
+    input  wire       tx_clk,
+    input  wire       tx_rst,
+
+    input  wire [7:0] tx_axis_tdata,
+    input  wire       tx_axis_tvalid,
+    output wire       tx_axis_tready,
+    input  wire       tx_axis_tlast,
+    input  wire       tx_axis_tuser,
+
+    output wire [7:0] rx_axis_tdata,
+    output wire       rx_axis_tvalid,
+    output wire       rx_axis_tlast,
+    output wire       rx_axis_tuser,
+
+    input  wire [7:0] gmii_rxd,
+    input  wire       gmii_rx_dv,
+    input  wire       gmii_rx_er,
+    output wire [7:0] gmii_txd,
+    output wire       gmii_tx_en,
+    output wire       gmii_tx_er,
+
+    output wire       tx_start_packet,
+    output wire       tx_error_underflow,
+    output wire       rx_start_packet,
+    output wire       rx_error_bad_frame,
+    output wire       rx_error_bad_fcs,
+
+    input  wire [7:0] cfg_ifg,
+    input  wire       cfg_tx_enable,
+    input  wire       cfg_rx_enable
+);
+
+axis_gmii_rx axis_gmii_rx_inst (
+    .clk(rx_clk),
+    .rst(rx_rst),
+    .gmii_rxd(gmii_rxd),
+    .gmii_rx_dv(gmii_rx_dv),
+    .gmii_rx_er(gmii_rx_er),
+    .m_axis_tdata(rx_axis_tdata),
+    .m_axis_tvalid(rx_axis_tvalid),
+    .m_axis_tlast(rx_axis_tlast),
+    .m_axis_tuser(rx_axis_tuser),
+    .cfg_rx_enable(cfg_tx_enable),
+    .start_packet(rx_start_packet),
+    .error_bad_frame(rx_error_bad_frame),
+    .error_bad_fcs(rx_error_bad_fcs)
+);
+
+axis_gmii_tx #(
+    .ENABLE_PADDING(ENABLE_PADDING),
+    .MIN_FRAME_LENGTH(MIN_FRAME_LENGTH)
+)
+axis_gmii_tx_inst (
+    .clk(tx_clk),
+    .rst(tx_rst),
+    .s_axis_tdata(tx_axis_tdata),
+    .s_axis_tvalid(tx_axis_tvalid),
+    .s_axis_tready(tx_axis_tready),
+    .s_axis_tlast(tx_axis_tlast),
+    .s_axis_tuser(tx_axis_tuser),
+    .gmii_txd(gmii_txd),
+    .gmii_tx_en(gmii_tx_en),
+    .gmii_tx_er(gmii_tx_er),
+    .cfg_ifg(cfg_ifg),
+    .cfg_tx_enable(cfg_rx_enable),
+    .start_packet(tx_start_packet),
+    .error_underflow(tx_error_underflow)
+);
+
+endmodule
+
+`resetall
+
+@@ mutant MIN_FRAME_LENGTH is not passed down, so the transmitter always pads to 60 bytes
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module eth_mac_1g #(
+    parameter ENABLE_PADDING = 1,
+    parameter MIN_FRAME_LENGTH = 64
+) (
+    input  wire       rx_clk,
+    input  wire       rx_rst,
+    input  wire       tx_clk,
+    input  wire       tx_rst,
+
+    input  wire [7:0] tx_axis_tdata,
+    input  wire       tx_axis_tvalid,
+    output wire       tx_axis_tready,
+    input  wire       tx_axis_tlast,
+    input  wire       tx_axis_tuser,
+
+    output wire [7:0] rx_axis_tdata,
+    output wire       rx_axis_tvalid,
+    output wire       rx_axis_tlast,
+    output wire       rx_axis_tuser,
+
+    input  wire [7:0] gmii_rxd,
+    input  wire       gmii_rx_dv,
+    input  wire       gmii_rx_er,
+    output wire [7:0] gmii_txd,
+    output wire       gmii_tx_en,
+    output wire       gmii_tx_er,
+
+    output wire       tx_start_packet,
+    output wire       tx_error_underflow,
+    output wire       rx_start_packet,
+    output wire       rx_error_bad_frame,
+    output wire       rx_error_bad_fcs,
+
+    input  wire [7:0] cfg_ifg,
+    input  wire       cfg_tx_enable,
+    input  wire       cfg_rx_enable
+);
+
+axis_gmii_rx axis_gmii_rx_inst (
+    .clk(rx_clk),
+    .rst(rx_rst),
+    .gmii_rxd(gmii_rxd),
+    .gmii_rx_dv(gmii_rx_dv),
+    .gmii_rx_er(gmii_rx_er),
+    .m_axis_tdata(rx_axis_tdata),
+    .m_axis_tvalid(rx_axis_tvalid),
+    .m_axis_tlast(rx_axis_tlast),
+    .m_axis_tuser(rx_axis_tuser),
+    .cfg_rx_enable(cfg_rx_enable),
+    .start_packet(rx_start_packet),
+    .error_bad_frame(rx_error_bad_frame),
+    .error_bad_fcs(rx_error_bad_fcs)
+);
+
+axis_gmii_tx #(
+    .ENABLE_PADDING(ENABLE_PADDING)
+)
+axis_gmii_tx_inst (
+    .clk(tx_clk),
+    .rst(tx_rst),
+    .s_axis_tdata(tx_axis_tdata),
+    .s_axis_tvalid(tx_axis_tvalid),
+    .s_axis_tready(tx_axis_tready),
+    .s_axis_tlast(tx_axis_tlast),
+    .s_axis_tuser(tx_axis_tuser),
+    .gmii_txd(gmii_txd),
+    .gmii_tx_en(gmii_tx_en),
+    .gmii_tx_er(gmii_tx_er),
+    .cfg_ifg(cfg_ifg),
+    .cfg_tx_enable(cfg_tx_enable),
+    .start_packet(tx_start_packet),
+    .error_underflow(tx_error_underflow)
+);
+
+endmodule
+
+`resetall
+
+@@ mutant rx_error_bad_frame and rx_error_bad_fcs are swapped
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module eth_mac_1g #(
+    parameter ENABLE_PADDING = 1,
+    parameter MIN_FRAME_LENGTH = 64
+) (
+    input  wire       rx_clk,
+    input  wire       rx_rst,
+    input  wire       tx_clk,
+    input  wire       tx_rst,
+
+    input  wire [7:0] tx_axis_tdata,
+    input  wire       tx_axis_tvalid,
+    output wire       tx_axis_tready,
+    input  wire       tx_axis_tlast,
+    input  wire       tx_axis_tuser,
+
+    output wire [7:0] rx_axis_tdata,
+    output wire       rx_axis_tvalid,
+    output wire       rx_axis_tlast,
+    output wire       rx_axis_tuser,
+
+    input  wire [7:0] gmii_rxd,
+    input  wire       gmii_rx_dv,
+    input  wire       gmii_rx_er,
+    output wire [7:0] gmii_txd,
+    output wire       gmii_tx_en,
+    output wire       gmii_tx_er,
+
+    output wire       tx_start_packet,
+    output wire       tx_error_underflow,
+    output wire       rx_start_packet,
+    output wire       rx_error_bad_frame,
+    output wire       rx_error_bad_fcs,
+
+    input  wire [7:0] cfg_ifg,
+    input  wire       cfg_tx_enable,
+    input  wire       cfg_rx_enable
+);
+
+axis_gmii_rx axis_gmii_rx_inst (
+    .clk(rx_clk),
+    .rst(rx_rst),
+    .gmii_rxd(gmii_rxd),
+    .gmii_rx_dv(gmii_rx_dv),
+    .gmii_rx_er(gmii_rx_er),
+    .m_axis_tdata(rx_axis_tdata),
+    .m_axis_tvalid(rx_axis_tvalid),
+    .m_axis_tlast(rx_axis_tlast),
+    .m_axis_tuser(rx_axis_tuser),
+    .cfg_rx_enable(cfg_rx_enable),
+    .start_packet(rx_start_packet),
+    .error_bad_frame(rx_error_bad_fcs),
+    .error_bad_fcs(rx_error_bad_frame)
+);
+
+axis_gmii_tx #(
+    .ENABLE_PADDING(ENABLE_PADDING),
+    .MIN_FRAME_LENGTH(MIN_FRAME_LENGTH)
+)
+axis_gmii_tx_inst (
+    .clk(tx_clk),
+    .rst(tx_rst),
+    .s_axis_tdata(tx_axis_tdata),
+    .s_axis_tvalid(tx_axis_tvalid),
+    .s_axis_tready(tx_axis_tready),
+    .s_axis_tlast(tx_axis_tlast),
+    .s_axis_tuser(tx_axis_tuser),
+    .gmii_txd(gmii_txd),
+    .gmii_tx_en(gmii_tx_en),
+    .gmii_tx_er(gmii_tx_er),
+    .cfg_ifg(cfg_ifg),
+    .cfg_tx_enable(cfg_tx_enable),
+    .start_packet(tx_start_packet),
+    .error_underflow(tx_error_underflow)
+);
+
+endmodule
+
+`resetall
+
+@@ hint
+Two instances. Go through the port list of each half and connect every port to the MAC port with the same name and a `tx_` or `rx_` prefix, or to the clock and reset of its half.
+
+@@ hint
+`axis_gmii_rx axis_gmii_rx_inst (.clk(rx_clk), .rst(rx_rst), ...)` and `axis_gmii_tx #(.ENABLE_PADDING(ENABLE_PADDING), .MIN_FRAME_LENGTH(MIN_FRAME_LENGTH)) axis_gmii_tx_inst (.clk(tx_clk), .rst(tx_rst), ...)`. The stream `m_axis_*` of the receiver is `rx_axis_*`; the stream `s_axis_*` of the transmitter is `tx_axis_*`.
+
+For the testbench: one instance in loopback, and one whose receiver has a clock of a different period from its transmitter, both with `MIN_FRAME_LENGTH` set to 32. Send a frame with `rx_er` to the second.
+
+@@ hint
+```verilog
+axis_gmii_rx axis_gmii_rx_inst (
+    .clk(rx_clk),
+    .rst(rx_rst),
+    .gmii_rxd(gmii_rxd),
+    .gmii_rx_dv(gmii_rx_dv),
+    .gmii_rx_er(gmii_rx_er),
+    .m_axis_tdata(rx_axis_tdata),
+    .m_axis_tvalid(rx_axis_tvalid),
+    .m_axis_tlast(rx_axis_tlast),
+    .m_axis_tuser(rx_axis_tuser),
+    .cfg_rx_enable(cfg_rx_enable),
+    .start_packet(rx_start_packet),
+    .error_bad_frame(rx_error_bad_frame),
+    .error_bad_fcs(rx_error_bad_fcs)
+);
+```

@@ -1,0 +1,2193 @@
+@@ meta
+title: axis_gmii_rx, the whole receiver
+top: axis_gmii_rx
+clock: clk
+uses: 09-lfsr-full
+time_limit: 2ms
+source: rtl/axis_gmii_rx.v: the same module with MII, clk_enable and PTP added; start_packet_int_reg is where the real file captures the PTP timestamp.
+
+@@ lesson
+## The last two ports
+
+Your receiver does everything a receiver must: it finds frames, strips the FCS, checks it, and believes the PHY when it reports an error. Two ports of verilog-ethernet's `axis_gmii_rx` are still missing, the same two that [[07-axis-gmii-tx]] added to the transmitter. One lets software switch reception off. The other says, as early as possible, that a frame has started.
+
+## Switching reception off
+
+`cfg_rx_enable` comes from a control register. When it is low, the receiver ignores new frames: the line may be noisy while a link comes up, or software may not be ready for traffic yet. The question is where to look at it. The transmitter looked at `cfg_tx_enable` only in IDLE, so that a frame in progress was never cut. The receiver does the same:
+
+```verilog
+STATE_IDLE: begin
+    reset_crc = 1'b1;
+    if (gmii_rx_dv_d4 && !gmii_rx_er_d4 && gmii_rxd_d4 == ETH_SFD && cfg_rx_enable) begin
+        state_next = STATE_PAYLOAD;
+    end else begin
+        state_next = STATE_IDLE;
+    end
+end
+```
+
+A frame that has started is received to its end, even if `cfg_rx_enable` falls in the middle of it. Cutting it would deliver half a frame, and its `tuser` would have to say "bad" about a frame that was perfectly good. Switching off between frames is clean; switching off inside one is the same as switching off after it.
+
+While `cfg_rx_enable` is low and a frame goes by, IDLE watches its bytes pass through `gmii_rxd_d4` and starts nothing, even at a `D5` among the data, because the test needs `cfg_rx_enable` every time. One case is left open: if `cfg_rx_enable` rises while such a frame is still passing, IDLE is looking at its data, and a `D5` there starts a frame in the middle of a frame, which ends bad. The real file does the same. Switch reception on while the line is quiet.
+
+## A frame has started
+
+The second port, **`start_packet`**, is a one-cycle pulse when a frame starts. The data takes six cycles to come out of the delay line, but some uses want to know sooner. A counter of frames does not care about the delay. A **timestamp** does: the time a frame arrived should be the time its SFD was on the wire, not six cycles later, plus whatever the delay line adds.
+
+So `start_packet` does not come from the state machine at all. It watches the wire directly, with its own register, `in_frame`, which knows whether the wire is inside a frame:
+
+```verilog
+start_packet_int_reg <= 1'b0;
+start_packet_reg <= start_packet_int_reg;
+
+if (in_frame) begin
+    in_frame <= gmii_rx_dv;             // the frame lasts while the line is valid
+end else if (gmii_rx_dv && gmii_rxd == ETH_SFD) begin
+    in_frame <= 1'b1;
+    start_packet_int_reg <= 1'b1;
+end
+```
+
+Outside a frame, an SFD with `gmii_rx_dv` sets `in_frame` and starts the pulse. Inside one, `in_frame` holds until the line goes quiet, so an SFD byte among the data starts nothing. The pulse passes through `start_packet_int_reg` before it reaches `start_packet_reg`, a cycle later than it needs to.
+
+> **In the real code:** `rtl/axis_gmii_rx.v` uses that extra cycle: when `start_packet_int_reg` is high, it captures the PTP timestamp into `ptp_ts_reg` on the same edge that raises `start_packet_reg`, so that the pulse and the timestamp appear together. This course has no PTP, but it keeps the register, so that `start_packet` comes in exactly the cycle the real file gives it.
+
+Here is the running frame's start once more:
+
+```wave
+clk           pppppppppp
+rxd           ====...=.= 55 D5 02 00 02 00
+dv            1.........
+in_frame      0.1.......
+sp_int        0.10......
+start_packet  0..10.....
+d4            =.....===. 55 D5 02 00
+tdata         =.......== 00 02 00
+```
+
+The SFD is on the wire in column 1. `in_frame` and `start_packet_int_reg` rise in column 2, and `start_packet` is high in column 3. The SFD reaches the far end of the delay line in column 6, and the first byte comes out in column 8, five cycles after the pulse.
+
+Notice what `start_packet` ignores. It does not wait for `cfg_rx_enable`, and it does not care about `rx_er`. It reports what is on the wire, not what the receiver will deliver. A frame that the receiver ignores still makes a pulse.
+
+## The whole receiver
+
+With these two ports, your module has the ports and the behaviour of verilog-ethernet's `axis_gmii_rx` at 1 Gbit/s, cycle for cycle. That is checked outside the course: our solution and the real file, fed the same stream of thousands of frames, good and bad, give the same output on every cycle. The only parts of the real file it leaves out are MII, `clk_enable` and PTP.
+
+## Testing the last two ports
+
+Two new checks. For `cfg_rx_enable`, the scoreboard must know that a frame sent while reception is off produces nothing; `send` simply leaves it off the scoreboard. A frame where reception is switched off in the middle goes on the scoreboard as usual, and the switch happens inside `send`'s loop over the bytes:
+
+```verilog
+cfg_rx_enable = !en_off;                    // off for the whole frame, or on
+...
+for (k = 0; k < total; k = k + 1) begin
+    gmii_rxd = wire_bytes[k];
+    if (k == en_cut) cfg_rx_enable = 1'b0;  // switched off inside the frame
+    @(negedge clk);
+end
+```
+
+For `start_packet`, the testbench needs the edge on which each pulse must come. Give the monitor the edge counter of [[02-tx-handshake]], `edge_no`. On the falling edge where `send` puts the SFD on the wire, the next rising edge samples it, so the pulse must be seen two edges after that:
+
+```verilog
+gmii_rxd = 8'hD5;
+sfd_edge = edge_no + 1;          // the rising edge that samples the SFD
+@(negedge clk);
+```
+
+and in the monitor, on every edge:
+
+```verilog
+if (start_packet !== (edge_no == sfd_edge + 2)) begin
+    $display("t=%0d ns: start_packet %b on edge %0d, SFD on edge %0d", $time,
+             start_packet, edge_no, sfd_edge);
+    errors = errors + 1;
+end
+```
+
+**The plan for your testbench.** Your last testbench with `cfg_rx_enable` and the `start_packet` check. The learner's part of the design is small, so the weight here is on the tests. Stories: the running frame (`start_packet` on time); the running frame with `cfg_rx_enable` low throughout (nothing comes out, but `start_packet` still pulses); the running frame with `cfg_rx_enable` falling after its twentieth byte (it comes out whole); a frame whose data is full of `D5` bytes (one pulse only); then a good frame to finish.
+
+## Summary
+
+- `cfg_rx_enable` is tested only where a frame starts, so a frame in progress is never cut.
+- `start_packet` watches the wire, not the delay line: `in_frame` is set by an SFD with `gmii_rx_dv` and cleared when the line goes quiet.
+- The pulse passes through `start_packet_int_reg`, the cycle where the real file captures a timestamp; it comes two edges after the edge that samples the SFD.
+- `start_packet` pulses for every frame on the wire, received or not.
+
+:::quiz
+Reception is switched off while a frame is on the wire, and switched on again two cycles after the frame ends. Is that frame received, and does `start_packet` pulse for it?
+:::answer
+It depends on when it was switched off. If `cfg_rx_enable` was already low when IDLE found the SFD at the far end of the line, the frame is ignored; if it fell later, the frame is received whole. `start_packet` pulses in either case: it watches the wire and never looks at `cfg_rx_enable`.
+:::
+
+@@ task
+Finish `axis_gmii_rx` with the last two ports of verilog-ethernet's module. The starter is the last problem's solution with the two new ports in its header.
+
+## The design
+
+Module `axis_gmii_rx`:
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk`, `rst` | input | 1, 1 | 125 MHz clock and synchronous reset |
+| `gmii_rxd`, `gmii_rx_dv`, `gmii_rx_er` | input | 8, 1, 1 | the wire |
+| `m_axis_tdata`, `m_axis_tvalid`, `m_axis_tlast`, `m_axis_tuser` | output | 8, 1, 1, 1 | the frames received |
+| `cfg_rx_enable` | input | 1 | 1: the receiver may start frames |
+| `start_packet` | output | 1 | one-cycle pulse: a frame started on the wire |
+| `error_bad_frame`, `error_bad_fcs` | output | 1, 1 | one-cycle pulses: a bad frame ended |
+
+1. Everything from the last problem still holds.
+2. IDLE starts a frame only when `cfg_rx_enable` is high as well. A frame already under way is received to its end whatever `cfg_rx_enable` does.
+3. `in_frame` is set on an edge where `gmii_rx_dv` is high and `gmii_rxd` is the SFD while it is low, and cleared on an edge where it is high and `gmii_rx_dv` is low.
+4. On the edge that sets `in_frame`, `start_packet_int_reg` goes high for one cycle; `start_packet_reg` follows it one cycle later and drives `start_packet`. So `start_packet` is seen two rising edges after the edge that samples the SFD, for every frame on the wire, whatever `cfg_rx_enable` and `gmii_rx_er` do.
+5. `rst` clears `in_frame`, `start_packet_int_reg` and `start_packet_reg`.
+6. When `cfg_rx_enable` rises while an ignored frame is still on the wire, a `D5` among that frame's data starts a frame, as in the real file. The tests switch reception on only while the line is quiet.
+
+The learner's part is small; the weight of this problem is on the testbench.
+
+Why this module: this is the receive half of the MAC that the rest of the course builds on, with the ports, states and register names of the real one.
+
+## The testbench
+
+Module `tb`. Check `start_packet` on every edge against the edge that sampled each SFD, and send frames with reception off, and switched off in the middle. The planted bugs are:
+
+- a receiver that ignores `cfg_rx_enable`
+- a receiver that ends the frame at once when `cfg_rx_enable` falls in the middle of it
+- a `start_packet` that comes a cycle early, set straight from the SFD
+- a `start_packet` that ignores `in_frame`, so an SFD byte inside a frame pulses it again
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_gmii_rx (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] gmii_rxd,
+    input  wire       gmii_rx_dv,
+    input  wire       gmii_rx_er,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser,
+
+    input  wire       cfg_rx_enable,
+
+    output wire       start_packet,
+    output wire       error_bad_frame,
+    output wire       error_bad_fcs
+);
+
+localparam [7:0]
+    ETH_PRE = 8'h55,
+    ETH_SFD = 8'hD5;
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_PAYLOAD = 3'd1,
+    STATE_WAIT_LAST = 3'd2;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+// Your code here: cfg_rx_enable where a frame starts, and start_packet from the wire, with
+// in_frame, start_packet_int_reg and start_packet_reg.
+
+reg reset_crc;
+reg update_crc;
+
+reg [7:0] gmii_rxd_d0 = 8'd0;
+reg [7:0] gmii_rxd_d1 = 8'd0;
+reg [7:0] gmii_rxd_d2 = 8'd0;
+reg [7:0] gmii_rxd_d3 = 8'd0;
+reg [7:0] gmii_rxd_d4 = 8'd0;
+
+reg gmii_rx_dv_d0 = 1'b0;
+reg gmii_rx_dv_d1 = 1'b0;
+reg gmii_rx_dv_d2 = 1'b0;
+reg gmii_rx_dv_d3 = 1'b0;
+reg gmii_rx_dv_d4 = 1'b0;
+
+reg gmii_rx_er_d0 = 1'b0;
+reg gmii_rx_er_d1 = 1'b0;
+reg gmii_rx_er_d2 = 1'b0;
+reg gmii_rx_er_d3 = 1'b0;
+reg gmii_rx_er_d4 = 1'b0;
+
+reg [7:0] m_axis_tdata_reg = 8'd0, m_axis_tdata_next;
+reg m_axis_tvalid_reg = 1'b0, m_axis_tvalid_next;
+reg m_axis_tlast_reg = 1'b0, m_axis_tlast_next;
+reg m_axis_tuser_reg = 1'b0, m_axis_tuser_next;
+
+reg error_bad_frame_reg = 1'b0, error_bad_frame_next;
+reg error_bad_fcs_reg = 1'b0, error_bad_fcs_next;
+
+reg [31:0] crc_state = 32'hFFFFFFFF;
+wire [31:0] crc_next;
+
+assign m_axis_tdata = m_axis_tdata_reg;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tlast = m_axis_tlast_reg;
+assign m_axis_tuser = m_axis_tuser_reg;
+
+assign error_bad_frame = error_bad_frame_reg;
+assign error_bad_fcs = error_bad_fcs_reg;
+
+lfsr #(
+    .LFSR_WIDTH(32),
+    .LFSR_POLY(32'h4c11db7),
+    .LFSR_CONFIG("GALOIS"),
+    .LFSR_FEED_FORWARD(0),
+    .REVERSE(1),
+    .DATA_WIDTH(8),
+    .STYLE("AUTO")
+)
+eth_crc_8 (
+    .data_in(gmii_rxd_d4),
+    .state_in(crc_state),
+    .data_out(),
+    .state_out(crc_next)
+);
+
+always @* begin
+    state_next = STATE_IDLE;
+
+    reset_crc = 1'b0;
+    update_crc = 1'b0;
+
+    m_axis_tdata_next = 8'd0;
+    m_axis_tvalid_next = 1'b0;
+    m_axis_tlast_next = 1'b0;
+    m_axis_tuser_next = 1'b0;
+
+    error_bad_frame_next = 1'b0;
+    error_bad_fcs_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            reset_crc = 1'b1;
+            if (gmii_rx_dv_d4 && !gmii_rx_er_d4 && gmii_rxd_d4 == ETH_SFD) begin
+                state_next = STATE_PAYLOAD;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_PAYLOAD: begin
+            update_crc = 1'b1;
+            m_axis_tdata_next = gmii_rxd_d4;
+            m_axis_tvalid_next = 1'b1;
+            if (gmii_rx_dv_d4 && gmii_rx_er_d4) begin
+                m_axis_tlast_next = 1'b1;
+                m_axis_tuser_next = 1'b1;
+                error_bad_frame_next = 1'b1;
+                state_next = STATE_WAIT_LAST;
+            end else if (!gmii_rx_dv) begin
+                m_axis_tlast_next = 1'b1;
+                if (gmii_rx_er_d0 || gmii_rx_er_d1 || gmii_rx_er_d2 || gmii_rx_er_d3) begin
+                    m_axis_tuser_next = 1'b1;
+                    error_bad_frame_next = 1'b1;
+                end else if ({gmii_rxd_d0, gmii_rxd_d1, gmii_rxd_d2, gmii_rxd_d3} == ~crc_next) begin
+                    m_axis_tuser_next = 1'b0;
+                end else begin
+                    m_axis_tuser_next = 1'b1;
+                    error_bad_frame_next = 1'b1;
+                    error_bad_fcs_next = 1'b1;
+                end
+                state_next = STATE_IDLE;
+            end else begin
+                state_next = STATE_PAYLOAD;
+            end
+        end
+        STATE_WAIT_LAST: begin
+            if (!gmii_rx_dv) begin
+                state_next = STATE_IDLE;
+            end else begin
+                state_next = STATE_WAIT_LAST;
+            end
+        end
+        default: begin
+            state_next = STATE_IDLE;
+        end
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+
+    m_axis_tdata_reg <= m_axis_tdata_next;
+    m_axis_tvalid_reg <= m_axis_tvalid_next;
+    m_axis_tlast_reg <= m_axis_tlast_next;
+    m_axis_tuser_reg <= m_axis_tuser_next;
+
+    gmii_rxd_d0 <= gmii_rxd;
+    gmii_rxd_d1 <= gmii_rxd_d0;
+    gmii_rxd_d2 <= gmii_rxd_d1;
+    gmii_rxd_d3 <= gmii_rxd_d2;
+    gmii_rxd_d4 <= gmii_rxd_d3;
+
+    gmii_rx_dv_d0 <= gmii_rx_dv;
+    gmii_rx_dv_d1 <= gmii_rx_dv_d0 & gmii_rx_dv;
+    gmii_rx_dv_d2 <= gmii_rx_dv_d1 & gmii_rx_dv;
+    gmii_rx_dv_d3 <= gmii_rx_dv_d2 & gmii_rx_dv;
+    gmii_rx_dv_d4 <= gmii_rx_dv_d3 & gmii_rx_dv;
+
+    gmii_rx_er_d0 <= gmii_rx_er;
+    gmii_rx_er_d1 <= gmii_rx_er_d0;
+    gmii_rx_er_d2 <= gmii_rx_er_d1;
+    gmii_rx_er_d3 <= gmii_rx_er_d2;
+    gmii_rx_er_d4 <= gmii_rx_er_d3;
+
+    if (reset_crc) begin
+        crc_state <= 32'hFFFFFFFF;
+    end else if (update_crc) begin
+        crc_state <= crc_next;
+    end
+
+    error_bad_frame_reg <= error_bad_frame_next;
+    error_bad_fcs_reg <= error_bad_fcs_next;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        m_axis_tvalid_reg <= 1'b0;
+        error_bad_frame_reg <= 1'b0;
+        error_bad_fcs_reg <= 1'b0;
+        gmii_rx_dv_d0 <= 1'b0;
+        gmii_rx_dv_d1 <= 1'b0;
+        gmii_rx_dv_d2 <= 1'b0;
+        gmii_rx_dv_d3 <= 1'b0;
+        gmii_rx_dv_d4 <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_gmii_rx (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] gmii_rxd,
+    input  wire       gmii_rx_dv,
+    input  wire       gmii_rx_er,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser,
+
+    input  wire       cfg_rx_enable,
+
+    output wire       start_packet,
+    output wire       error_bad_frame,
+    output wire       error_bad_fcs
+);
+
+localparam [7:0]
+    ETH_PRE = 8'h55,
+    ETH_SFD = 8'hD5;
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_PAYLOAD = 3'd1,
+    STATE_WAIT_LAST = 3'd2;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg reset_crc;
+reg update_crc;
+
+reg in_frame = 1'b0;
+
+reg [7:0] gmii_rxd_d0 = 8'd0;
+reg [7:0] gmii_rxd_d1 = 8'd0;
+reg [7:0] gmii_rxd_d2 = 8'd0;
+reg [7:0] gmii_rxd_d3 = 8'd0;
+reg [7:0] gmii_rxd_d4 = 8'd0;
+
+reg gmii_rx_dv_d0 = 1'b0;
+reg gmii_rx_dv_d1 = 1'b0;
+reg gmii_rx_dv_d2 = 1'b0;
+reg gmii_rx_dv_d3 = 1'b0;
+reg gmii_rx_dv_d4 = 1'b0;
+
+reg gmii_rx_er_d0 = 1'b0;
+reg gmii_rx_er_d1 = 1'b0;
+reg gmii_rx_er_d2 = 1'b0;
+reg gmii_rx_er_d3 = 1'b0;
+reg gmii_rx_er_d4 = 1'b0;
+
+reg [7:0] m_axis_tdata_reg = 8'd0, m_axis_tdata_next;
+reg m_axis_tvalid_reg = 1'b0, m_axis_tvalid_next;
+reg m_axis_tlast_reg = 1'b0, m_axis_tlast_next;
+reg m_axis_tuser_reg = 1'b0, m_axis_tuser_next;
+
+reg start_packet_int_reg = 1'b0;
+reg start_packet_reg = 1'b0;
+reg error_bad_frame_reg = 1'b0, error_bad_frame_next;
+reg error_bad_fcs_reg = 1'b0, error_bad_fcs_next;
+
+reg [31:0] crc_state = 32'hFFFFFFFF;
+wire [31:0] crc_next;
+
+assign m_axis_tdata = m_axis_tdata_reg;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tlast = m_axis_tlast_reg;
+assign m_axis_tuser = m_axis_tuser_reg;
+
+assign start_packet = start_packet_reg;
+assign error_bad_frame = error_bad_frame_reg;
+assign error_bad_fcs = error_bad_fcs_reg;
+
+lfsr #(
+    .LFSR_WIDTH(32),
+    .LFSR_POLY(32'h4c11db7),
+    .LFSR_CONFIG("GALOIS"),
+    .LFSR_FEED_FORWARD(0),
+    .REVERSE(1),
+    .DATA_WIDTH(8),
+    .STYLE("AUTO")
+)
+eth_crc_8 (
+    .data_in(gmii_rxd_d4),
+    .state_in(crc_state),
+    .data_out(),
+    .state_out(crc_next)
+);
+
+always @* begin
+    state_next = STATE_IDLE;
+
+    reset_crc = 1'b0;
+    update_crc = 1'b0;
+
+    m_axis_tdata_next = 8'd0;
+    m_axis_tvalid_next = 1'b0;
+    m_axis_tlast_next = 1'b0;
+    m_axis_tuser_next = 1'b0;
+
+    error_bad_frame_next = 1'b0;
+    error_bad_fcs_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            reset_crc = 1'b1;
+            if (gmii_rx_dv_d4 && !gmii_rx_er_d4 && gmii_rxd_d4 == ETH_SFD && cfg_rx_enable) begin
+                state_next = STATE_PAYLOAD;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_PAYLOAD: begin
+            update_crc = 1'b1;
+            m_axis_tdata_next = gmii_rxd_d4;
+            m_axis_tvalid_next = 1'b1;
+            if (gmii_rx_dv_d4 && gmii_rx_er_d4) begin
+                m_axis_tlast_next = 1'b1;
+                m_axis_tuser_next = 1'b1;
+                error_bad_frame_next = 1'b1;
+                state_next = STATE_WAIT_LAST;
+            end else if (!gmii_rx_dv) begin
+                m_axis_tlast_next = 1'b1;
+                if (gmii_rx_er_d0 || gmii_rx_er_d1 || gmii_rx_er_d2 || gmii_rx_er_d3) begin
+                    m_axis_tuser_next = 1'b1;
+                    error_bad_frame_next = 1'b1;
+                end else if ({gmii_rxd_d0, gmii_rxd_d1, gmii_rxd_d2, gmii_rxd_d3} == ~crc_next) begin
+                    m_axis_tuser_next = 1'b0;
+                end else begin
+                    m_axis_tuser_next = 1'b1;
+                    error_bad_frame_next = 1'b1;
+                    error_bad_fcs_next = 1'b1;
+                end
+                state_next = STATE_IDLE;
+            end else begin
+                state_next = STATE_PAYLOAD;
+            end
+        end
+        STATE_WAIT_LAST: begin
+            if (!gmii_rx_dv) begin
+                state_next = STATE_IDLE;
+            end else begin
+                state_next = STATE_WAIT_LAST;
+            end
+        end
+        default: begin
+            state_next = STATE_IDLE;
+        end
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+
+    m_axis_tdata_reg <= m_axis_tdata_next;
+    m_axis_tvalid_reg <= m_axis_tvalid_next;
+    m_axis_tlast_reg <= m_axis_tlast_next;
+    m_axis_tuser_reg <= m_axis_tuser_next;
+
+    start_packet_int_reg <= 1'b0;
+    start_packet_reg <= start_packet_int_reg;
+
+    if (in_frame) begin
+        in_frame <= gmii_rx_dv;
+    end else if (gmii_rx_dv && gmii_rxd == ETH_SFD) begin
+        in_frame <= 1'b1;
+        start_packet_int_reg <= 1'b1;
+    end
+
+    gmii_rxd_d0 <= gmii_rxd;
+    gmii_rxd_d1 <= gmii_rxd_d0;
+    gmii_rxd_d2 <= gmii_rxd_d1;
+    gmii_rxd_d3 <= gmii_rxd_d2;
+    gmii_rxd_d4 <= gmii_rxd_d3;
+
+    gmii_rx_dv_d0 <= gmii_rx_dv;
+    gmii_rx_dv_d1 <= gmii_rx_dv_d0 & gmii_rx_dv;
+    gmii_rx_dv_d2 <= gmii_rx_dv_d1 & gmii_rx_dv;
+    gmii_rx_dv_d3 <= gmii_rx_dv_d2 & gmii_rx_dv;
+    gmii_rx_dv_d4 <= gmii_rx_dv_d3 & gmii_rx_dv;
+
+    gmii_rx_er_d0 <= gmii_rx_er;
+    gmii_rx_er_d1 <= gmii_rx_er_d0;
+    gmii_rx_er_d2 <= gmii_rx_er_d1;
+    gmii_rx_er_d3 <= gmii_rx_er_d2;
+    gmii_rx_er_d4 <= gmii_rx_er_d3;
+
+    if (reset_crc) begin
+        crc_state <= 32'hFFFFFFFF;
+    end else if (update_crc) begin
+        crc_state <= crc_next;
+    end
+
+    error_bad_frame_reg <= error_bad_frame_next;
+    error_bad_fcs_reg <= error_bad_fcs_next;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        m_axis_tvalid_reg <= 1'b0;
+        start_packet_int_reg <= 1'b0;
+        start_packet_reg <= 1'b0;
+        error_bad_frame_reg <= 1'b0;
+        error_bad_fcs_reg <= 1'b0;
+        in_frame <= 1'b0;
+        gmii_rx_dv_d0 <= 1'b0;
+        gmii_rx_dv_d1 <= 1'b0;
+        gmii_rx_dv_d2 <= 1'b0;
+        gmii_rx_dv_d3 <= 1'b0;
+        gmii_rx_dv_d4 <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg        clk = 1'b0;
+reg        rst = 1'b1;
+reg  [7:0] gmii_rxd = 8'd0;
+reg        gmii_rx_dv = 1'b0;
+reg        gmii_rx_er = 1'b0;
+reg        cfg_rx_enable = 1'b1;
+wire [7:0] m_axis_tdata;
+wire       m_axis_tvalid;
+wire       m_axis_tlast;
+wire       m_axis_tuser;
+wire       error_bad_frame;
+wire       error_bad_fcs;
+wire       start_packet;
+
+axis_gmii_rx dut (
+    .clk(clk), .rst(rst),
+    .gmii_rxd(gmii_rxd), .gmii_rx_dv(gmii_rx_dv), .gmii_rx_er(gmii_rx_er),
+    .m_axis_tdata(m_axis_tdata), .m_axis_tvalid(m_axis_tvalid), .m_axis_tlast(m_axis_tlast),
+    .m_axis_tuser(m_axis_tuser),
+    .cfg_rx_enable(cfg_rx_enable), .start_packet(start_packet),
+    .error_bad_frame(error_bad_frame), .error_bad_fcs(error_bad_fcs)
+);
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer i;
+integer len;                 // data bytes in the next frame (the FCS is added by send)
+integer damage = -1;         // the byte after the SFD that send damages, or -1
+integer er_at = -1;          // the byte after the SFD sent with rx_er; -1 none, -2 the SFD
+integer cut = -1;            // bytes after the SFD actually sent, or -1 for all of them
+reg     en_off = 1'b0;       // cfg_rx_enable low for the whole frame
+integer en_cut = -1;         // cfg_rx_enable falls with this byte after the SFD, or -1
+integer edge_no = 0;         // rising edges since the start
+integer sfd_edge = -10;      // the rising edge that sampled the last SFD
+reg [7:0] frame [0:127];     // the next frame's data
+reg [7:0] wire_bytes [0:131];
+
+// the scoreboard: every frame sent, in order, and whether it is bad
+reg [7:0] sent [0:4095];
+integer   f_start [0:63];
+integer   f_len [0:63];
+reg       f_bad [0:63];
+reg       f_fcs [0:63];      // bad because of the FCS
+integer   n_sent = 0;
+integer   w_sent = 0;
+integer   frames = 0;
+integer   n_got = 0;
+reg       bad_now, fcs_now;
+
+// the running frame: 02 00 00 00 00 02  02 00 00 00 00 01  88 B5  48 69, then 44 zeros
+reg [127:0] running = 128'h02000000000202000000000188B54869;
+
+// the CRC-32 of Ethernet a byte at a time, as the standard defines it
+function [31:0] crc_byte;
+    input [31:0] crc;
+    input [7:0]  b;
+    integer j;
+    begin
+        crc_byte = crc ^ b;
+        for (j = 0; j < 8; j = j + 1)
+            crc_byte = crc_byte[0] ? (crc_byte >> 1) ^ 32'hEDB88320 : crc_byte >> 1;
+    end
+endfunction
+
+// one frame on the wire: seven 55, the SFD, frame[0..len-1] and its FCS, with byte `damage`
+// flipped, byte `er_at` sent with rx_er, and only `cut` bytes sent after the SFD if cut >= 0;
+// what the receiver must make of it joins the scoreboard
+task send;
+    integer k, total;
+    reg [31:0] crc;
+    begin
+        crc = 32'hFFFFFFFF;
+        for (k = 0; k < len; k = k + 1) begin
+            wire_bytes[k] = frame[k];
+            crc = crc_byte(crc, frame[k]);
+        end
+        crc = ~crc;
+        for (k = 0; k < 4; k = k + 1) wire_bytes[len + k] = crc >> (8 * k);
+        if (damage >= 0) wire_bytes[damage] = wire_bytes[damage] ^ 8'h01;
+        total = (cut >= 0) ? cut : len + 4;
+        f_start[n_sent] = w_sent;
+        f_len[n_sent] = total - 4;           // a frame cut short: its last four bytes are taken for the FCS
+        f_bad[n_sent] = (damage >= 0) || (cut >= 0);
+        f_fcs[n_sent] = f_bad[n_sent];
+        if (er_at >= 0 && er_at < total - 4) begin
+            f_len[n_sent] = er_at + 1;       // the frame ends on the byte with rx_er
+            f_bad[n_sent] = 1'b1;
+            f_fcs[n_sent] = 1'b0;
+        end else if (er_at >= 0) begin       // rx_er on an FCS byte
+            f_bad[n_sent] = 1'b1;
+            f_fcs[n_sent] = 1'b0;
+        end
+        if (er_at != -2 && !en_off) begin    // rx_er on the SFD, or reception off: no frame at all
+            for (k = 0; k < f_len[n_sent]; k = k + 1) sent[w_sent + k] = wire_bytes[k];
+            w_sent = w_sent + f_len[n_sent];
+            n_sent = n_sent + 1;
+        end
+        cfg_rx_enable = !en_off;
+        gmii_rx_dv = 1'b1;
+        for (k = 0; k < 8; k = k + 1) begin
+            gmii_rxd = (k < 7) ? 8'h55 : 8'hD5;
+            gmii_rx_er = (k == 7 && er_at == -2);
+            if (k == 7) sfd_edge = edge_no + 1;      // the rising edge that samples the SFD
+            @(negedge clk);
+        end
+        for (k = 0; k < total; k = k + 1) begin
+            gmii_rxd = wire_bytes[k];
+            gmii_rx_er = (k == er_at);
+            if (k == en_cut) cfg_rx_enable = 1'b0;
+            @(negedge clk);
+        end
+        gmii_rx_dv = 1'b0;
+        gmii_rx_er = 1'b0;
+        gmii_rxd = 8'h00;
+        cfg_rx_enable = 1'b1;
+        damage = -1;
+        er_at = -1;
+        cut = -1;
+        en_off = 1'b0;
+        en_cut = -1;
+    end
+endtask
+
+task idle;
+    input integer cycles;
+    input [7:0] junk;
+    begin
+        gmii_rxd = junk;
+        repeat (cycles) @(negedge clk);
+        gmii_rxd = 8'h00;
+    end
+endtask
+
+// the monitor: bytes, tlast and tuser against the scoreboard; the flags on every edge
+always @(posedge clk) begin
+    edge_no = edge_no + 1;
+    if (!rst && start_packet !== (edge_no == sfd_edge + 2)) begin
+        $display("t=%0d ns: start_packet %b on edge %0d, SFD on edge %0d", $time, start_packet, edge_no, sfd_edge);
+        errors = errors + 1;
+    end
+    bad_now = m_axis_tvalid && m_axis_tlast && frames < n_sent && f_bad[frames];
+    fcs_now = m_axis_tvalid && m_axis_tlast && frames < n_sent && f_fcs[frames];
+    if (!rst && (error_bad_frame !== bad_now || error_bad_fcs !== fcs_now)) begin
+        $display("t=%0d ns: error_bad_frame %b error_bad_fcs %b, expected %b %b", $time,
+                 error_bad_frame, error_bad_fcs, bad_now, fcs_now);
+        errors = errors + 1;
+    end
+    if (m_axis_tvalid) begin
+        if (frames >= n_sent) begin
+            $display("t=%0d ns: %h came out, but every frame sent has already come out", $time, m_axis_tdata);
+            errors = errors + 1;
+        end else begin
+            if (n_got >= f_len[frames] || m_axis_tdata !== sent[f_start[frames] + n_got]) begin
+                $display("t=%0d ns: frame %0d byte %0d is %h, expected %h", $time, frames, n_got,
+                         m_axis_tdata, sent[f_start[frames] + n_got]);
+                errors = errors + 1;
+            end
+            if (m_axis_tlast !== (n_got == f_len[frames] - 1)) begin
+                $display("t=%0d ns: frame %0d byte %0d has tlast %b", $time, frames, n_got, m_axis_tlast);
+                errors = errors + 1;
+            end
+            if (m_axis_tlast && m_axis_tuser !== f_bad[frames]) begin
+                $display("t=%0d ns: frame %0d ends with tuser %b, expected %b", $time, frames,
+                         m_axis_tuser, f_bad[frames]);
+                errors = errors + 1;
+            end
+            n_got = n_got + 1;
+            if (m_axis_tlast) begin
+                frames = frames + 1;
+                n_got = 0;
+            end
+        end
+    end
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (3) @(negedge clk);
+    rst = 1'b0;
+    idle(3, 8'h00);
+    // Story 1: rx_er on byte 10 of a frame with D5 at bytes 25 and 30. The frame ends on byte
+    // 10, bad but not for its FCS. A receiver that goes back to IDLE takes the later D5 for an
+    // SFD; one that reads rx_er a stage early ends the frame on byte 9.
+    len = 40;
+    for (i = 0; i < len; i = i + 1) frame[i] = 8'h40 + i;
+    frame[25] = 8'hD5;
+    frame[30] = 8'hD5;
+    er_at = 10;
+    send;
+    idle(12, 8'h00);
+
+    // Story 2: the running frame, good, with start_packet two edges after its SFD. A
+    // start_packet that skips start_packet_int_reg comes a cycle early.
+    len = 60;
+    for (i = 0; i < 60; i = i + 1) frame[i] = (i < 16) ? running >> (120 - 8 * i) : 8'h00;
+    send;
+    idle(12, 8'h00);
+
+    // Story 3: rx_er on the first FCS byte of the running frame, whose FCS is right. Bad, not
+    // for its FCS; a receiver that ignores rx_er on the FCS calls it good.
+    er_at = 60;
+    send;
+    idle(12, 8'h00);
+
+    // Story 4: rx_er on the SFD of a frame with no D5 in it: nothing may come out.
+    len = 30;
+    for (i = 0; i < len; i = i + 1) frame[i] = 8'h20 + i;
+    er_at = -2;
+    send;
+    idle(12, 8'h00);
+
+    // Story 5: the running frame cut short after thirty bytes: 26 come out, with a wrong FCS.
+    len = 60;
+    for (i = 0; i < 60; i = i + 1) frame[i] = (i < 16) ? running >> (120 - 8 * i) : 8'h00;
+    cut = 30;
+    send;
+    idle(12, 8'h00);
+
+    // Story 6: the running frame with reception off throughout: nothing comes out, but
+    // start_packet still pulses. A receiver that ignores cfg_rx_enable delivers it.
+    en_off = 1'b1;
+    send;
+    idle(12, 8'h00);
+
+    // Story 7: reception switched off after byte 20: the frame comes out whole. A receiver
+    // that tests cfg_rx_enable in PAYLOAD cuts it.
+    en_cut = 20;
+    send;
+    idle(12, 8'h00);
+
+    // Story 8: a frame full of D5 and 55 bytes: start_packet pulses once. A start_packet that
+    // ignores in_frame pulses again at every D5.
+    len = 40;
+    for (i = 0; i < len; i = i + 1) frame[i] = (i % 3 == 0) ? 8'hD5 : 8'h55;
+    send;
+    idle(1, 8'h00);
+
+    // Story 9: a good frame right behind it, and its start_packet on time.
+    len = 20;
+    for (i = 0; i < len; i = i + 1) frame[i] = 8'h60 + i;
+    send;
+    idle(10, 8'h00);
+
+    if (frames !== n_sent) begin
+        $display("t=%0d ns: %0d frames sent, %0d came out", $time, n_sent, frames);
+        errors = errors + 1;
+    end
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+`cfg_rx_enable` joins the four conditions IDLE already tests, which is the only place a frame can start. `start_packet` is a separate little machine on the raw wire: `in_frame` remembers being inside a frame, so only the first SFD of each frame counts, and the pulse takes one extra register, where the real file captures its timestamp.
+
+The model testbench adds three things to the last one: the edge counter, `sfd_edge` set on the falling edge that drives each SFD, and `cfg_rx_enable` driven by `send`.
+
+- **The running frame** checks `start_packet` two edges after its SFD; the version without `start_packet_int_reg` is a cycle early.
+- **Reception off for a whole frame** catches the receiver that ignores `cfg_rx_enable`, and checks that `start_packet` still pulses.
+- **Reception switched off after byte 20** catches the receiver that cuts the frame: it ends early, with a wrong FCS.
+- **A frame full of `D5` bytes** catches the `start_packet` that ignores `in_frame`: it pulses at every `D5` after the first.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg clk = 1'b0;
+reg rst = 1'b1;
+always #4 clk = ~clk;
+
+reg  [7:0] gmii_rxd = 8'd0;
+reg        gmii_rx_dv = 1'b0;
+reg        gmii_rx_er = 1'b0;
+reg        cfg_rx_enable = 1'b1;
+wire [7:0] m_axis_tdata;
+wire       m_axis_tvalid, m_axis_tlast;
+wire       m_axis_tuser, error_bad_frame, error_bad_fcs;
+wire       start_packet;
+
+axis_gmii_rx dut (
+    .clk(clk),
+    .rst(rst),
+    .gmii_rxd(gmii_rxd),
+    .gmii_rx_dv(gmii_rx_dv),
+    .gmii_rx_er(gmii_rx_er),
+    .m_axis_tdata(m_axis_tdata),
+    .m_axis_tvalid(m_axis_tvalid),
+    .m_axis_tlast(m_axis_tlast),
+    .m_axis_tuser(m_axis_tuser),
+    .cfg_rx_enable(cfg_rx_enable),
+    .start_packet(start_packet),
+    .error_bad_frame(error_bad_frame),
+    .error_bad_fcs(error_bad_fcs)
+);
+
+localparam LATENCY = 6;   // edges from the edge that samples a byte to the edge that sees it on m_axis_tdata
+integer errors = 0;
+integer now = 0;          // rising edges so far; the driver reads it on falling edges
+integer frames_out = 0;
+
+// what must come out, in order: the byte, the edge at which it is seen, tlast, tuser, error_bad_fcs
+reg [7:0] q_data [0:4095];
+integer   q_at   [0:4095];
+reg       q_last [0:4095];
+reg       q_user [0:4095];
+reg       q_fcs  [0:4095];
+integer   q_head = 0, q_tail = 0;
+integer   sp_at [0:63];      // edges at which start_packet is seen high
+integer   sp_head = 0, sp_tail = 0;
+reg       in_frame_m = 1'b0; // the model's own idea of being inside a frame on the wire
+
+reg       due;
+reg [7:0] e_data;
+reg       e_valid, e_last, e_user, e_frame, e_fcs, e_start;
+always @(posedge clk) begin
+    now = now + 1;
+    due = (q_head != q_tail) && (q_at[q_head % 4096] == now);
+    e_valid = due;
+    e_data = due ? q_data[q_head % 4096] : 8'd0;
+    e_last = due && q_last[q_head % 4096];
+    e_user = e_last && q_user[q_head % 4096];
+    e_frame = e_user;
+    e_fcs = e_last && q_fcs[q_head % 4096];
+    e_start = (sp_head != sp_tail) && (sp_at[sp_head % 64] == now);
+    if (e_start) sp_head = sp_head + 1;
+    if (!rst && (m_axis_tvalid !== e_valid ||
+                 (e_valid && m_axis_tdata !== e_data) ||
+                 (e_valid && m_axis_tlast !== e_last) ||
+                 (e_valid && m_axis_tuser !== e_user) ||
+                 error_bad_frame !== e_frame ||
+                 error_bad_fcs !== e_fcs ||
+                 start_packet !== e_start)) begin
+        if (errors < 6) begin
+            $display("t=%0d ns: got tvalid %b tdata %h tlast %b tuser %b bad_frame %b bad_fcs %b start_packet %b" , $time, m_axis_tvalid, m_axis_tdata, m_axis_tlast, m_axis_tuser, error_bad_frame, error_bad_fcs, start_packet);
+            $display("            expected tvalid %b tdata %h tlast %b tuser %b bad_frame %b bad_fcs %b start_packet %b", e_valid, e_data, e_last, e_user, e_frame, e_fcs, e_start);
+        end
+        errors = errors + 1;
+    end
+    if (due) begin
+        if (e_last) frames_out = frames_out + 1;
+        q_head = q_head + 1;
+    end
+end
+
+// the reflected CRC-32 of one more byte, bit by bit
+function [31:0] crc_byte;
+    input [31:0] crc;
+    input [7:0] data;
+    integer i;
+    reg [31:0] c;
+    begin
+        c = crc ^ {24'd0, data};
+        for (i = 0; i < 8; i = i + 1) c = c[0] ? (c >> 1) ^ 32'hEDB88320 : (c >> 1);
+        crc_byte = c;
+    end
+endfunction
+
+// the frame to send: fb[0..total-1] are the bytes after the SFD (data, then the FCS),
+// fe[i] raises rx_er with byte i; only the first `sent` bytes go out (fewer: cut short)
+reg [7:0] fb [0:1599];
+reg       fe [0:1599];
+integer   total, sent, pre;
+reg       er_sfd;     // rx_er with the SFD byte
+reg       en_off;     // cfg_rx_enable low for the whole frame
+integer   en_cut;     // cfg_rx_enable low from this byte to the end of the frame (-1: never)
+integer seed = 7;
+integer n, j, pos;
+
+// data bytes, then the right FCS, least significant byte first
+task fill_fcs;
+    input integer len;
+    integer i;
+    reg [31:0] c;
+    begin
+        c = 32'hFFFFFFFF;
+        for (i = 0; i < len; i = i + 1) c = crc_byte(c, fb[i]);
+        c = ~c;
+        for (i = 0; i < 4; i = i + 1) fb[len + i] = c[8*i +: 8];
+        total = len + 4;
+        sent = total;
+        for (i = 0; i < total; i = i + 1) fe[i] = 1'b0;
+    end
+endtask
+
+// what the receiver must make of the frame; s0 is the edge that samples fb[0]
+task expect_frame;
+    input integer s0;
+    integer i, last, first_er;
+    reg user, fcs, er_fcs;
+    reg [31:0] c;
+    begin
+        user = 1'b0;
+        fcs = 1'b0;
+        last = sent - 5;                      // the FCS never comes out
+        first_er = -1;
+        for (i = sent - 5; i >= 0; i = i - 1) if (fe[i]) first_er = i;
+        er_fcs = 1'b0;
+        for (i = sent - 4; i < sent; i = i + 1) if (fe[i]) er_fcs = 1'b1;
+        if (first_er >= 0) begin
+            last = first_er;                  // the frame ends on the byte with rx_er
+            user = 1'b1;
+        end else if (er_fcs) begin
+            user = 1'b1;
+        end else begin
+            c = 32'hFFFFFFFF;
+            for (i = 0; i < sent; i = i + 1) c = crc_byte(c, fb[i]);
+            user = (~c != 32'h2144DF1C);         // the residue of a good frame
+            fcs = user;
+        end
+        if (en_off) last = -1;
+        for (i = 0; i <= last; i = i + 1) begin
+            q_data[q_tail % 4096] = fb[i];
+            q_at[q_tail % 4096] = s0 + i + LATENCY;
+            q_last[q_tail % 4096] = (i == last);
+            q_user[q_tail % 4096] = user;
+            q_fcs[q_tail % 4096] = fcs;
+            q_tail = q_tail + 1;
+        end
+    end
+endtask
+
+// one frame on the wire: pre bytes of 55, the SFD, then fb[0..sent-1]; sent == 0 with
+// pre_cut > 0 stops inside the preamble
+task send_frame;
+    input integer pre_cut;   // 0, or the number of preamble bytes after which the line goes quiet
+    integer i;
+    begin
+        for (i = 0; i < pre && (pre_cut == 0 || i < pre_cut); i = i + 1) begin
+            gmii_rx_dv = 1'b1;
+            gmii_rxd = 8'h55;
+            @(negedge clk);
+        end
+        if (pre_cut == 0) begin
+            gmii_rx_dv = 1'b1;
+            gmii_rxd = 8'hD5;
+            gmii_rx_er = er_sfd;
+            if (!in_frame_m) begin
+                sp_at[sp_tail % 64] = now + 1 + 2;
+                sp_tail = sp_tail + 1;
+            end
+            in_frame_m = 1'b1;
+            @(negedge clk);
+            if (!er_sfd) expect_frame(now + 1);
+            for (i = 0; i < sent; i = i + 1) begin
+                gmii_rxd = fb[i];
+                gmii_rx_er = fe[i];
+                if (en_cut >= 0 && i >= en_cut) cfg_rx_enable = 1'b0;
+                @(negedge clk);
+            end
+        end
+        gmii_rx_dv = 1'b0;
+        gmii_rx_er = 1'b0;
+        in_frame_m = 1'b0;
+        if (!en_off) cfg_rx_enable = 1'b1;
+        er_sfd = 1'b0;
+    end
+endtask
+
+// quiet line for some cycles; the bytes on gmii_rxd mean nothing while gmii_rx_dv is low
+task idle;
+    input integer cycles;
+    input [7:0] junk;
+    integer i;
+    begin
+        for (i = 0; i < cycles; i = i + 1) begin
+            gmii_rx_dv = 1'b0;
+            gmii_rxd = junk;
+            @(negedge clk);
+        end
+    end
+endtask
+
+task running_frame;
+    integer i;
+    begin
+        fb[0] = 8'h02;
+        fb[1] = 8'h00;
+        fb[2] = 8'h00;
+        fb[3] = 8'h00;
+        fb[4] = 8'h00;
+        fb[5] = 8'h02;
+        fb[6] = 8'h02;
+        fb[7] = 8'h00;
+        fb[8] = 8'h00;
+        fb[9] = 8'h00;
+        fb[10] = 8'h00;
+        fb[11] = 8'h01;
+        fb[12] = 8'h88;
+        fb[13] = 8'hB5;
+        fb[14] = 8'h48;
+        fb[15] = 8'h69;
+        for (i = 16; i < 60; i = i + 1) fb[i] = 8'h00;
+        fill_fcs(60);
+    end
+endtask
+
+task random_frame;
+    input integer len;
+    integer i;
+    begin
+        for (i = 0; i < len; i = i + 1) fb[i] = $random(seed);
+        fill_fcs(len);
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    pre = 7;
+    er_sfd = 1'b0;
+    en_off = 1'b0;
+    en_cut = -1;
+    repeat (4) @(negedge clk);
+    rst = 1'b0;
+    idle(3, 8'h00);
+
+    // the running frame, twice; between them the idle line carries SFD and preamble bytes
+    running_frame;
+    send_frame(0);
+    idle(4, 8'hD5);
+    idle(2, 8'h55);
+    idle(4, 8'hD5);
+    running_frame;
+    send_frame(0);
+    idle(12, 8'h00);
+
+    // a frame whose last four bytes are all D5: none of them may start another frame
+    for (j = 0; j < 5; j = j + 1) fb[j] = 8'h10 + j;
+    fill_fcs(5);
+    for (j = 5; j < 9; j = j + 1) fb[j] = 8'hD5;
+    send_frame(0);
+    idle(12, 8'h00);
+
+    // the shortest frame: one byte and the FCS; then two frames one idle cycle apart
+    random_frame(1);
+    send_frame(0);
+    idle(1, 8'hD5);
+    random_frame(20);
+    send_frame(0);
+    idle(1, 8'hD5);
+    random_frame(46);
+    send_frame(0);
+    idle(10, 8'h00);
+
+    // a short preamble (two bytes), then none at all
+    pre = 2;
+    random_frame(30);
+    send_frame(0);
+    idle(10, 8'h00);
+    pre = 0;
+    random_frame(30);
+    send_frame(0);
+    idle(10, 8'h00);
+    pre = 7;
+
+    // a bad FCS: one data byte damaged, then the first FCS byte damaged
+    running_frame;
+    fb[20] = fb[20] ^ 8'h04;
+    send_frame(0);
+    idle(12, 8'h00);
+    running_frame;
+    fb[60] = fb[60] ^ 8'h01;
+    send_frame(0);
+    idle(12, 8'h00);
+    running_frame;
+    fb[63] = fb[63] ^ 8'h80;
+    send_frame(0);
+    idle(12, 8'h00);
+
+    // rx_er on a data byte, with an SFD byte later in the frame: the rest is ignored
+    random_frame(40);
+    fb[25] = 8'hD5;
+    fb[30] = 8'hD5;
+    fill_fcs(40);
+    fe[10] = 1'b1;
+    send_frame(0);
+    idle(12, 8'h00);
+    // rx_er on the first data byte and on the last one
+    random_frame(30);
+    fe[0] = 1'b1;
+    send_frame(0);
+    idle(12, 8'h00);
+    random_frame(30);
+    fe[29] = 1'b1;
+    send_frame(0);
+    idle(12, 8'h00);
+    // rx_er on an FCS byte of a frame whose FCS is right
+    running_frame;
+    fe[62] = 1'b1;
+    send_frame(0);
+    idle(12, 8'h00);
+    // rx_er with the SFD: no frame (and no D5 in the data to start one later)
+    for (j = 0; j < 30; j = j + 1) fb[j] = 8'h20 + j;
+    fill_fcs(30);
+    er_sfd = 1'b1;
+    send_frame(0);
+    idle(12, 8'h00);
+    // rx_er while gmii_rx_dv is low means nothing
+    gmii_rx_er = 1'b1;
+    idle(5, 8'h0E);
+    gmii_rx_er = 1'b0;
+    idle(5, 8'h00);
+    // frames cut short: inside the preamble, and in the data
+    running_frame;
+    send_frame(4);
+    idle(12, 8'h00);
+    running_frame;
+    sent = 30;
+    send_frame(0);
+    idle(12, 8'h00);
+
+    // receive switched off for a whole frame, then switched off inside a frame
+    en_off = 1'b1;
+    cfg_rx_enable = 1'b0;
+    running_frame;
+    send_frame(0);
+    en_off = 1'b0;
+    idle(6, 8'h00);
+    cfg_rx_enable = 1'b1;
+    idle(6, 8'h00);
+    en_cut = 20;
+    running_frame;
+    send_frame(0);
+    en_cut = -1;
+    idle(12, 8'h00);
+    // SFD bytes inside the data: start_packet pulses once per frame
+    for (j = 0; j < 40; j = j + 1) fb[j] = (j % 3 == 0) ? 8'hD5 : 8'h55;
+    fill_fcs(40);
+    send_frame(0);
+    idle(12, 8'h00);
+
+    // the diagram under Submit shows the part above; the random part is checked in text
+    $dumpoff;
+    for (n = 0; n < 150; n = n + 1) begin
+        j = $unsigned($random(seed)) % 8;
+        random_frame((j == 0) ? 1 + $unsigned($random(seed)) % 1500 : (j < 3) ? 1 + $unsigned($random(seed)) % 8
+                     : 1 + $unsigned($random(seed)) % 100);
+        pre = ($unsigned($random(seed)) % 8 == 0) ? $unsigned($random(seed)) % 8 : 7;
+        j = $unsigned($random(seed)) % 8;
+        pos = $unsigned($random(seed)) % total;
+        if (j == 1) fb[pos] = fb[pos] ^ 8'h10;
+        if (j == 2) fe[$unsigned($random(seed)) % total] = 1'b1;
+        if (j == 3) fe[total - 4 + $unsigned($random(seed)) % 4] = 1'b1;
+        if (j == 4) sent = 5 + $unsigned($random(seed)) % (total - 4);
+        en_off = ($unsigned($random(seed)) % 16 == 0);
+        cfg_rx_enable = !en_off;
+        en_cut = (!en_off && $unsigned($random(seed)) % 16 == 0) ? 5 + $unsigned($random(seed)) % (sent - 4) : -1;
+        if (j == 5) send_frame(1 + $unsigned($random(seed)) % 7);
+        else send_frame(0);
+        en_off = 1'b0;
+        en_cut = -1;
+        idle(6, $random(seed));
+        cfg_rx_enable = 1'b1;
+        gmii_rx_er = ($unsigned($random(seed)) % 16 == 0);
+        idle(1 + $unsigned($random(seed)) % 16, $random(seed));
+        gmii_rx_er = 1'b0;
+    end
+    idle(20, 8'h00);
+
+    if (q_head != q_tail) begin
+        $display("t=%0d ns: %0d expected bytes never came out", $time, q_tail - q_head);
+        errors = errors + 1;
+    end
+    if (errors == 0) $display("TEST PASSED");
+    else $display("TEST FAILED: %0d mismatches", errors);
+    $finish;
+end
+
+endmodule
+
+@@ mutant cfg_rx_enable is ignored
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_gmii_rx (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] gmii_rxd,
+    input  wire       gmii_rx_dv,
+    input  wire       gmii_rx_er,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser,
+
+    input  wire       cfg_rx_enable,
+
+    output wire       start_packet,
+    output wire       error_bad_frame,
+    output wire       error_bad_fcs
+);
+
+localparam [7:0]
+    ETH_PRE = 8'h55,
+    ETH_SFD = 8'hD5;
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_PAYLOAD = 3'd1,
+    STATE_WAIT_LAST = 3'd2;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg reset_crc;
+reg update_crc;
+
+reg in_frame = 1'b0;
+
+reg [7:0] gmii_rxd_d0 = 8'd0;
+reg [7:0] gmii_rxd_d1 = 8'd0;
+reg [7:0] gmii_rxd_d2 = 8'd0;
+reg [7:0] gmii_rxd_d3 = 8'd0;
+reg [7:0] gmii_rxd_d4 = 8'd0;
+
+reg gmii_rx_dv_d0 = 1'b0;
+reg gmii_rx_dv_d1 = 1'b0;
+reg gmii_rx_dv_d2 = 1'b0;
+reg gmii_rx_dv_d3 = 1'b0;
+reg gmii_rx_dv_d4 = 1'b0;
+
+reg gmii_rx_er_d0 = 1'b0;
+reg gmii_rx_er_d1 = 1'b0;
+reg gmii_rx_er_d2 = 1'b0;
+reg gmii_rx_er_d3 = 1'b0;
+reg gmii_rx_er_d4 = 1'b0;
+
+reg [7:0] m_axis_tdata_reg = 8'd0, m_axis_tdata_next;
+reg m_axis_tvalid_reg = 1'b0, m_axis_tvalid_next;
+reg m_axis_tlast_reg = 1'b0, m_axis_tlast_next;
+reg m_axis_tuser_reg = 1'b0, m_axis_tuser_next;
+
+reg start_packet_int_reg = 1'b0;
+reg start_packet_reg = 1'b0;
+reg error_bad_frame_reg = 1'b0, error_bad_frame_next;
+reg error_bad_fcs_reg = 1'b0, error_bad_fcs_next;
+
+reg [31:0] crc_state = 32'hFFFFFFFF;
+wire [31:0] crc_next;
+
+assign m_axis_tdata = m_axis_tdata_reg;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tlast = m_axis_tlast_reg;
+assign m_axis_tuser = m_axis_tuser_reg;
+
+assign start_packet = start_packet_reg;
+assign error_bad_frame = error_bad_frame_reg;
+assign error_bad_fcs = error_bad_fcs_reg;
+
+lfsr #(
+    .LFSR_WIDTH(32),
+    .LFSR_POLY(32'h4c11db7),
+    .LFSR_CONFIG("GALOIS"),
+    .LFSR_FEED_FORWARD(0),
+    .REVERSE(1),
+    .DATA_WIDTH(8),
+    .STYLE("AUTO")
+)
+eth_crc_8 (
+    .data_in(gmii_rxd_d4),
+    .state_in(crc_state),
+    .data_out(),
+    .state_out(crc_next)
+);
+
+always @* begin
+    state_next = STATE_IDLE;
+
+    reset_crc = 1'b0;
+    update_crc = 1'b0;
+
+    m_axis_tdata_next = 8'd0;
+    m_axis_tvalid_next = 1'b0;
+    m_axis_tlast_next = 1'b0;
+    m_axis_tuser_next = 1'b0;
+
+    error_bad_frame_next = 1'b0;
+    error_bad_fcs_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            reset_crc = 1'b1;
+            if (gmii_rx_dv_d4 && !gmii_rx_er_d4 && gmii_rxd_d4 == ETH_SFD) begin
+                state_next = STATE_PAYLOAD;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_PAYLOAD: begin
+            update_crc = 1'b1;
+            m_axis_tdata_next = gmii_rxd_d4;
+            m_axis_tvalid_next = 1'b1;
+            if (gmii_rx_dv_d4 && gmii_rx_er_d4) begin
+                m_axis_tlast_next = 1'b1;
+                m_axis_tuser_next = 1'b1;
+                error_bad_frame_next = 1'b1;
+                state_next = STATE_WAIT_LAST;
+            end else if (!gmii_rx_dv) begin
+                m_axis_tlast_next = 1'b1;
+                if (gmii_rx_er_d0 || gmii_rx_er_d1 || gmii_rx_er_d2 || gmii_rx_er_d3) begin
+                    m_axis_tuser_next = 1'b1;
+                    error_bad_frame_next = 1'b1;
+                end else if ({gmii_rxd_d0, gmii_rxd_d1, gmii_rxd_d2, gmii_rxd_d3} == ~crc_next) begin
+                    m_axis_tuser_next = 1'b0;
+                end else begin
+                    m_axis_tuser_next = 1'b1;
+                    error_bad_frame_next = 1'b1;
+                    error_bad_fcs_next = 1'b1;
+                end
+                state_next = STATE_IDLE;
+            end else begin
+                state_next = STATE_PAYLOAD;
+            end
+        end
+        STATE_WAIT_LAST: begin
+            if (!gmii_rx_dv) begin
+                state_next = STATE_IDLE;
+            end else begin
+                state_next = STATE_WAIT_LAST;
+            end
+        end
+        default: begin
+            state_next = STATE_IDLE;
+        end
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+
+    m_axis_tdata_reg <= m_axis_tdata_next;
+    m_axis_tvalid_reg <= m_axis_tvalid_next;
+    m_axis_tlast_reg <= m_axis_tlast_next;
+    m_axis_tuser_reg <= m_axis_tuser_next;
+
+    start_packet_int_reg <= 1'b0;
+    start_packet_reg <= start_packet_int_reg;
+
+    if (in_frame) begin
+        in_frame <= gmii_rx_dv;
+    end else if (gmii_rx_dv && gmii_rxd == ETH_SFD) begin
+        in_frame <= 1'b1;
+        start_packet_int_reg <= 1'b1;
+    end
+
+    gmii_rxd_d0 <= gmii_rxd;
+    gmii_rxd_d1 <= gmii_rxd_d0;
+    gmii_rxd_d2 <= gmii_rxd_d1;
+    gmii_rxd_d3 <= gmii_rxd_d2;
+    gmii_rxd_d4 <= gmii_rxd_d3;
+
+    gmii_rx_dv_d0 <= gmii_rx_dv;
+    gmii_rx_dv_d1 <= gmii_rx_dv_d0 & gmii_rx_dv;
+    gmii_rx_dv_d2 <= gmii_rx_dv_d1 & gmii_rx_dv;
+    gmii_rx_dv_d3 <= gmii_rx_dv_d2 & gmii_rx_dv;
+    gmii_rx_dv_d4 <= gmii_rx_dv_d3 & gmii_rx_dv;
+
+    gmii_rx_er_d0 <= gmii_rx_er;
+    gmii_rx_er_d1 <= gmii_rx_er_d0;
+    gmii_rx_er_d2 <= gmii_rx_er_d1;
+    gmii_rx_er_d3 <= gmii_rx_er_d2;
+    gmii_rx_er_d4 <= gmii_rx_er_d3;
+
+    if (reset_crc) begin
+        crc_state <= 32'hFFFFFFFF;
+    end else if (update_crc) begin
+        crc_state <= crc_next;
+    end
+
+    error_bad_frame_reg <= error_bad_frame_next;
+    error_bad_fcs_reg <= error_bad_fcs_next;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        m_axis_tvalid_reg <= 1'b0;
+        start_packet_int_reg <= 1'b0;
+        start_packet_reg <= 1'b0;
+        error_bad_frame_reg <= 1'b0;
+        error_bad_fcs_reg <= 1'b0;
+        in_frame <= 1'b0;
+        gmii_rx_dv_d0 <= 1'b0;
+        gmii_rx_dv_d1 <= 1'b0;
+        gmii_rx_dv_d2 <= 1'b0;
+        gmii_rx_dv_d3 <= 1'b0;
+        gmii_rx_dv_d4 <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant A frame is ended at once, with tlast, when cfg_rx_enable falls in the middle of it
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_gmii_rx (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] gmii_rxd,
+    input  wire       gmii_rx_dv,
+    input  wire       gmii_rx_er,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser,
+
+    input  wire       cfg_rx_enable,
+
+    output wire       start_packet,
+    output wire       error_bad_frame,
+    output wire       error_bad_fcs
+);
+
+localparam [7:0]
+    ETH_PRE = 8'h55,
+    ETH_SFD = 8'hD5;
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_PAYLOAD = 3'd1,
+    STATE_WAIT_LAST = 3'd2;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg reset_crc;
+reg update_crc;
+
+reg in_frame = 1'b0;
+
+reg [7:0] gmii_rxd_d0 = 8'd0;
+reg [7:0] gmii_rxd_d1 = 8'd0;
+reg [7:0] gmii_rxd_d2 = 8'd0;
+reg [7:0] gmii_rxd_d3 = 8'd0;
+reg [7:0] gmii_rxd_d4 = 8'd0;
+
+reg gmii_rx_dv_d0 = 1'b0;
+reg gmii_rx_dv_d1 = 1'b0;
+reg gmii_rx_dv_d2 = 1'b0;
+reg gmii_rx_dv_d3 = 1'b0;
+reg gmii_rx_dv_d4 = 1'b0;
+
+reg gmii_rx_er_d0 = 1'b0;
+reg gmii_rx_er_d1 = 1'b0;
+reg gmii_rx_er_d2 = 1'b0;
+reg gmii_rx_er_d3 = 1'b0;
+reg gmii_rx_er_d4 = 1'b0;
+
+reg [7:0] m_axis_tdata_reg = 8'd0, m_axis_tdata_next;
+reg m_axis_tvalid_reg = 1'b0, m_axis_tvalid_next;
+reg m_axis_tlast_reg = 1'b0, m_axis_tlast_next;
+reg m_axis_tuser_reg = 1'b0, m_axis_tuser_next;
+
+reg start_packet_int_reg = 1'b0;
+reg start_packet_reg = 1'b0;
+reg error_bad_frame_reg = 1'b0, error_bad_frame_next;
+reg error_bad_fcs_reg = 1'b0, error_bad_fcs_next;
+
+reg [31:0] crc_state = 32'hFFFFFFFF;
+wire [31:0] crc_next;
+
+assign m_axis_tdata = m_axis_tdata_reg;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tlast = m_axis_tlast_reg;
+assign m_axis_tuser = m_axis_tuser_reg;
+
+assign start_packet = start_packet_reg;
+assign error_bad_frame = error_bad_frame_reg;
+assign error_bad_fcs = error_bad_fcs_reg;
+
+lfsr #(
+    .LFSR_WIDTH(32),
+    .LFSR_POLY(32'h4c11db7),
+    .LFSR_CONFIG("GALOIS"),
+    .LFSR_FEED_FORWARD(0),
+    .REVERSE(1),
+    .DATA_WIDTH(8),
+    .STYLE("AUTO")
+)
+eth_crc_8 (
+    .data_in(gmii_rxd_d4),
+    .state_in(crc_state),
+    .data_out(),
+    .state_out(crc_next)
+);
+
+always @* begin
+    state_next = STATE_IDLE;
+
+    reset_crc = 1'b0;
+    update_crc = 1'b0;
+
+    m_axis_tdata_next = 8'd0;
+    m_axis_tvalid_next = 1'b0;
+    m_axis_tlast_next = 1'b0;
+    m_axis_tuser_next = 1'b0;
+
+    error_bad_frame_next = 1'b0;
+    error_bad_fcs_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            reset_crc = 1'b1;
+            if (gmii_rx_dv_d4 && !gmii_rx_er_d4 && gmii_rxd_d4 == ETH_SFD && cfg_rx_enable) begin
+                state_next = STATE_PAYLOAD;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_PAYLOAD: begin
+            update_crc = 1'b1;
+            m_axis_tdata_next = gmii_rxd_d4;
+            m_axis_tvalid_next = 1'b1;
+            if (gmii_rx_dv_d4 && gmii_rx_er_d4) begin
+                m_axis_tlast_next = 1'b1;
+                m_axis_tuser_next = 1'b1;
+                error_bad_frame_next = 1'b1;
+                state_next = STATE_WAIT_LAST;
+            end else if (!gmii_rx_dv || !cfg_rx_enable) begin
+                m_axis_tlast_next = 1'b1;
+                if (gmii_rx_er_d0 || gmii_rx_er_d1 || gmii_rx_er_d2 || gmii_rx_er_d3) begin
+                    m_axis_tuser_next = 1'b1;
+                    error_bad_frame_next = 1'b1;
+                end else if ({gmii_rxd_d0, gmii_rxd_d1, gmii_rxd_d2, gmii_rxd_d3} == ~crc_next) begin
+                    m_axis_tuser_next = 1'b0;
+                end else begin
+                    m_axis_tuser_next = 1'b1;
+                    error_bad_frame_next = 1'b1;
+                    error_bad_fcs_next = 1'b1;
+                end
+                state_next = STATE_IDLE;
+            end else begin
+                state_next = STATE_PAYLOAD;
+            end
+        end
+        STATE_WAIT_LAST: begin
+            if (!gmii_rx_dv) begin
+                state_next = STATE_IDLE;
+            end else begin
+                state_next = STATE_WAIT_LAST;
+            end
+        end
+        default: begin
+            state_next = STATE_IDLE;
+        end
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+
+    m_axis_tdata_reg <= m_axis_tdata_next;
+    m_axis_tvalid_reg <= m_axis_tvalid_next;
+    m_axis_tlast_reg <= m_axis_tlast_next;
+    m_axis_tuser_reg <= m_axis_tuser_next;
+
+    start_packet_int_reg <= 1'b0;
+    start_packet_reg <= start_packet_int_reg;
+
+    if (in_frame) begin
+        in_frame <= gmii_rx_dv;
+    end else if (gmii_rx_dv && gmii_rxd == ETH_SFD) begin
+        in_frame <= 1'b1;
+        start_packet_int_reg <= 1'b1;
+    end
+
+    gmii_rxd_d0 <= gmii_rxd;
+    gmii_rxd_d1 <= gmii_rxd_d0;
+    gmii_rxd_d2 <= gmii_rxd_d1;
+    gmii_rxd_d3 <= gmii_rxd_d2;
+    gmii_rxd_d4 <= gmii_rxd_d3;
+
+    gmii_rx_dv_d0 <= gmii_rx_dv;
+    gmii_rx_dv_d1 <= gmii_rx_dv_d0 & gmii_rx_dv;
+    gmii_rx_dv_d2 <= gmii_rx_dv_d1 & gmii_rx_dv;
+    gmii_rx_dv_d3 <= gmii_rx_dv_d2 & gmii_rx_dv;
+    gmii_rx_dv_d4 <= gmii_rx_dv_d3 & gmii_rx_dv;
+
+    gmii_rx_er_d0 <= gmii_rx_er;
+    gmii_rx_er_d1 <= gmii_rx_er_d0;
+    gmii_rx_er_d2 <= gmii_rx_er_d1;
+    gmii_rx_er_d3 <= gmii_rx_er_d2;
+    gmii_rx_er_d4 <= gmii_rx_er_d3;
+
+    if (reset_crc) begin
+        crc_state <= 32'hFFFFFFFF;
+    end else if (update_crc) begin
+        crc_state <= crc_next;
+    end
+
+    error_bad_frame_reg <= error_bad_frame_next;
+    error_bad_fcs_reg <= error_bad_fcs_next;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        m_axis_tvalid_reg <= 1'b0;
+        start_packet_int_reg <= 1'b0;
+        start_packet_reg <= 1'b0;
+        error_bad_frame_reg <= 1'b0;
+        error_bad_fcs_reg <= 1'b0;
+        in_frame <= 1'b0;
+        gmii_rx_dv_d0 <= 1'b0;
+        gmii_rx_dv_d1 <= 1'b0;
+        gmii_rx_dv_d2 <= 1'b0;
+        gmii_rx_dv_d3 <= 1'b0;
+        gmii_rx_dv_d4 <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant start_packet comes a cycle early: the SFD sets start_packet_reg directly, skipping start_packet_int_reg
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_gmii_rx (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] gmii_rxd,
+    input  wire       gmii_rx_dv,
+    input  wire       gmii_rx_er,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser,
+
+    input  wire       cfg_rx_enable,
+
+    output wire       start_packet,
+    output wire       error_bad_frame,
+    output wire       error_bad_fcs
+);
+
+localparam [7:0]
+    ETH_PRE = 8'h55,
+    ETH_SFD = 8'hD5;
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_PAYLOAD = 3'd1,
+    STATE_WAIT_LAST = 3'd2;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg reset_crc;
+reg update_crc;
+
+reg in_frame = 1'b0;
+
+reg [7:0] gmii_rxd_d0 = 8'd0;
+reg [7:0] gmii_rxd_d1 = 8'd0;
+reg [7:0] gmii_rxd_d2 = 8'd0;
+reg [7:0] gmii_rxd_d3 = 8'd0;
+reg [7:0] gmii_rxd_d4 = 8'd0;
+
+reg gmii_rx_dv_d0 = 1'b0;
+reg gmii_rx_dv_d1 = 1'b0;
+reg gmii_rx_dv_d2 = 1'b0;
+reg gmii_rx_dv_d3 = 1'b0;
+reg gmii_rx_dv_d4 = 1'b0;
+
+reg gmii_rx_er_d0 = 1'b0;
+reg gmii_rx_er_d1 = 1'b0;
+reg gmii_rx_er_d2 = 1'b0;
+reg gmii_rx_er_d3 = 1'b0;
+reg gmii_rx_er_d4 = 1'b0;
+
+reg [7:0] m_axis_tdata_reg = 8'd0, m_axis_tdata_next;
+reg m_axis_tvalid_reg = 1'b0, m_axis_tvalid_next;
+reg m_axis_tlast_reg = 1'b0, m_axis_tlast_next;
+reg m_axis_tuser_reg = 1'b0, m_axis_tuser_next;
+
+reg start_packet_int_reg = 1'b0;
+reg start_packet_reg = 1'b0;
+reg error_bad_frame_reg = 1'b0, error_bad_frame_next;
+reg error_bad_fcs_reg = 1'b0, error_bad_fcs_next;
+
+reg [31:0] crc_state = 32'hFFFFFFFF;
+wire [31:0] crc_next;
+
+assign m_axis_tdata = m_axis_tdata_reg;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tlast = m_axis_tlast_reg;
+assign m_axis_tuser = m_axis_tuser_reg;
+
+assign start_packet = start_packet_reg;
+assign error_bad_frame = error_bad_frame_reg;
+assign error_bad_fcs = error_bad_fcs_reg;
+
+lfsr #(
+    .LFSR_WIDTH(32),
+    .LFSR_POLY(32'h4c11db7),
+    .LFSR_CONFIG("GALOIS"),
+    .LFSR_FEED_FORWARD(0),
+    .REVERSE(1),
+    .DATA_WIDTH(8),
+    .STYLE("AUTO")
+)
+eth_crc_8 (
+    .data_in(gmii_rxd_d4),
+    .state_in(crc_state),
+    .data_out(),
+    .state_out(crc_next)
+);
+
+always @* begin
+    state_next = STATE_IDLE;
+
+    reset_crc = 1'b0;
+    update_crc = 1'b0;
+
+    m_axis_tdata_next = 8'd0;
+    m_axis_tvalid_next = 1'b0;
+    m_axis_tlast_next = 1'b0;
+    m_axis_tuser_next = 1'b0;
+
+    error_bad_frame_next = 1'b0;
+    error_bad_fcs_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            reset_crc = 1'b1;
+            if (gmii_rx_dv_d4 && !gmii_rx_er_d4 && gmii_rxd_d4 == ETH_SFD && cfg_rx_enable) begin
+                state_next = STATE_PAYLOAD;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_PAYLOAD: begin
+            update_crc = 1'b1;
+            m_axis_tdata_next = gmii_rxd_d4;
+            m_axis_tvalid_next = 1'b1;
+            if (gmii_rx_dv_d4 && gmii_rx_er_d4) begin
+                m_axis_tlast_next = 1'b1;
+                m_axis_tuser_next = 1'b1;
+                error_bad_frame_next = 1'b1;
+                state_next = STATE_WAIT_LAST;
+            end else if (!gmii_rx_dv) begin
+                m_axis_tlast_next = 1'b1;
+                if (gmii_rx_er_d0 || gmii_rx_er_d1 || gmii_rx_er_d2 || gmii_rx_er_d3) begin
+                    m_axis_tuser_next = 1'b1;
+                    error_bad_frame_next = 1'b1;
+                end else if ({gmii_rxd_d0, gmii_rxd_d1, gmii_rxd_d2, gmii_rxd_d3} == ~crc_next) begin
+                    m_axis_tuser_next = 1'b0;
+                end else begin
+                    m_axis_tuser_next = 1'b1;
+                    error_bad_frame_next = 1'b1;
+                    error_bad_fcs_next = 1'b1;
+                end
+                state_next = STATE_IDLE;
+            end else begin
+                state_next = STATE_PAYLOAD;
+            end
+        end
+        STATE_WAIT_LAST: begin
+            if (!gmii_rx_dv) begin
+                state_next = STATE_IDLE;
+            end else begin
+                state_next = STATE_WAIT_LAST;
+            end
+        end
+        default: begin
+            state_next = STATE_IDLE;
+        end
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+
+    m_axis_tdata_reg <= m_axis_tdata_next;
+    m_axis_tvalid_reg <= m_axis_tvalid_next;
+    m_axis_tlast_reg <= m_axis_tlast_next;
+    m_axis_tuser_reg <= m_axis_tuser_next;
+
+    start_packet_int_reg <= 1'b0;
+    start_packet_reg <= start_packet_int_reg;
+
+    if (in_frame) begin
+        in_frame <= gmii_rx_dv;
+    end else if (gmii_rx_dv && gmii_rxd == ETH_SFD) begin
+        in_frame <= 1'b1;
+        start_packet_reg <= 1'b1;
+    end
+
+    gmii_rxd_d0 <= gmii_rxd;
+    gmii_rxd_d1 <= gmii_rxd_d0;
+    gmii_rxd_d2 <= gmii_rxd_d1;
+    gmii_rxd_d3 <= gmii_rxd_d2;
+    gmii_rxd_d4 <= gmii_rxd_d3;
+
+    gmii_rx_dv_d0 <= gmii_rx_dv;
+    gmii_rx_dv_d1 <= gmii_rx_dv_d0 & gmii_rx_dv;
+    gmii_rx_dv_d2 <= gmii_rx_dv_d1 & gmii_rx_dv;
+    gmii_rx_dv_d3 <= gmii_rx_dv_d2 & gmii_rx_dv;
+    gmii_rx_dv_d4 <= gmii_rx_dv_d3 & gmii_rx_dv;
+
+    gmii_rx_er_d0 <= gmii_rx_er;
+    gmii_rx_er_d1 <= gmii_rx_er_d0;
+    gmii_rx_er_d2 <= gmii_rx_er_d1;
+    gmii_rx_er_d3 <= gmii_rx_er_d2;
+    gmii_rx_er_d4 <= gmii_rx_er_d3;
+
+    if (reset_crc) begin
+        crc_state <= 32'hFFFFFFFF;
+    end else if (update_crc) begin
+        crc_state <= crc_next;
+    end
+
+    error_bad_frame_reg <= error_bad_frame_next;
+    error_bad_fcs_reg <= error_bad_fcs_next;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        m_axis_tvalid_reg <= 1'b0;
+        start_packet_int_reg <= 1'b0;
+        start_packet_reg <= 1'b0;
+        error_bad_frame_reg <= 1'b0;
+        error_bad_fcs_reg <= 1'b0;
+        in_frame <= 1'b0;
+        gmii_rx_dv_d0 <= 1'b0;
+        gmii_rx_dv_d1 <= 1'b0;
+        gmii_rx_dv_d2 <= 1'b0;
+        gmii_rx_dv_d3 <= 1'b0;
+        gmii_rx_dv_d4 <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant start_packet ignores in_frame, so an SFD byte inside a frame pulses it again
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_gmii_rx (
+    input  wire       clk,
+    input  wire       rst,
+
+    input  wire [7:0] gmii_rxd,
+    input  wire       gmii_rx_dv,
+    input  wire       gmii_rx_er,
+
+    output wire [7:0] m_axis_tdata,
+    output wire       m_axis_tvalid,
+    output wire       m_axis_tlast,
+    output wire       m_axis_tuser,
+
+    input  wire       cfg_rx_enable,
+
+    output wire       start_packet,
+    output wire       error_bad_frame,
+    output wire       error_bad_fcs
+);
+
+localparam [7:0]
+    ETH_PRE = 8'h55,
+    ETH_SFD = 8'hD5;
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_PAYLOAD = 3'd1,
+    STATE_WAIT_LAST = 3'd2;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg reset_crc;
+reg update_crc;
+
+reg in_frame = 1'b0;
+
+reg [7:0] gmii_rxd_d0 = 8'd0;
+reg [7:0] gmii_rxd_d1 = 8'd0;
+reg [7:0] gmii_rxd_d2 = 8'd0;
+reg [7:0] gmii_rxd_d3 = 8'd0;
+reg [7:0] gmii_rxd_d4 = 8'd0;
+
+reg gmii_rx_dv_d0 = 1'b0;
+reg gmii_rx_dv_d1 = 1'b0;
+reg gmii_rx_dv_d2 = 1'b0;
+reg gmii_rx_dv_d3 = 1'b0;
+reg gmii_rx_dv_d4 = 1'b0;
+
+reg gmii_rx_er_d0 = 1'b0;
+reg gmii_rx_er_d1 = 1'b0;
+reg gmii_rx_er_d2 = 1'b0;
+reg gmii_rx_er_d3 = 1'b0;
+reg gmii_rx_er_d4 = 1'b0;
+
+reg [7:0] m_axis_tdata_reg = 8'd0, m_axis_tdata_next;
+reg m_axis_tvalid_reg = 1'b0, m_axis_tvalid_next;
+reg m_axis_tlast_reg = 1'b0, m_axis_tlast_next;
+reg m_axis_tuser_reg = 1'b0, m_axis_tuser_next;
+
+reg start_packet_int_reg = 1'b0;
+reg start_packet_reg = 1'b0;
+reg error_bad_frame_reg = 1'b0, error_bad_frame_next;
+reg error_bad_fcs_reg = 1'b0, error_bad_fcs_next;
+
+reg [31:0] crc_state = 32'hFFFFFFFF;
+wire [31:0] crc_next;
+
+assign m_axis_tdata = m_axis_tdata_reg;
+assign m_axis_tvalid = m_axis_tvalid_reg;
+assign m_axis_tlast = m_axis_tlast_reg;
+assign m_axis_tuser = m_axis_tuser_reg;
+
+assign start_packet = start_packet_reg;
+assign error_bad_frame = error_bad_frame_reg;
+assign error_bad_fcs = error_bad_fcs_reg;
+
+lfsr #(
+    .LFSR_WIDTH(32),
+    .LFSR_POLY(32'h4c11db7),
+    .LFSR_CONFIG("GALOIS"),
+    .LFSR_FEED_FORWARD(0),
+    .REVERSE(1),
+    .DATA_WIDTH(8),
+    .STYLE("AUTO")
+)
+eth_crc_8 (
+    .data_in(gmii_rxd_d4),
+    .state_in(crc_state),
+    .data_out(),
+    .state_out(crc_next)
+);
+
+always @* begin
+    state_next = STATE_IDLE;
+
+    reset_crc = 1'b0;
+    update_crc = 1'b0;
+
+    m_axis_tdata_next = 8'd0;
+    m_axis_tvalid_next = 1'b0;
+    m_axis_tlast_next = 1'b0;
+    m_axis_tuser_next = 1'b0;
+
+    error_bad_frame_next = 1'b0;
+    error_bad_fcs_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            reset_crc = 1'b1;
+            if (gmii_rx_dv_d4 && !gmii_rx_er_d4 && gmii_rxd_d4 == ETH_SFD && cfg_rx_enable) begin
+                state_next = STATE_PAYLOAD;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_PAYLOAD: begin
+            update_crc = 1'b1;
+            m_axis_tdata_next = gmii_rxd_d4;
+            m_axis_tvalid_next = 1'b1;
+            if (gmii_rx_dv_d4 && gmii_rx_er_d4) begin
+                m_axis_tlast_next = 1'b1;
+                m_axis_tuser_next = 1'b1;
+                error_bad_frame_next = 1'b1;
+                state_next = STATE_WAIT_LAST;
+            end else if (!gmii_rx_dv) begin
+                m_axis_tlast_next = 1'b1;
+                if (gmii_rx_er_d0 || gmii_rx_er_d1 || gmii_rx_er_d2 || gmii_rx_er_d3) begin
+                    m_axis_tuser_next = 1'b1;
+                    error_bad_frame_next = 1'b1;
+                end else if ({gmii_rxd_d0, gmii_rxd_d1, gmii_rxd_d2, gmii_rxd_d3} == ~crc_next) begin
+                    m_axis_tuser_next = 1'b0;
+                end else begin
+                    m_axis_tuser_next = 1'b1;
+                    error_bad_frame_next = 1'b1;
+                    error_bad_fcs_next = 1'b1;
+                end
+                state_next = STATE_IDLE;
+            end else begin
+                state_next = STATE_PAYLOAD;
+            end
+        end
+        STATE_WAIT_LAST: begin
+            if (!gmii_rx_dv) begin
+                state_next = STATE_IDLE;
+            end else begin
+                state_next = STATE_WAIT_LAST;
+            end
+        end
+        default: begin
+            state_next = STATE_IDLE;
+        end
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+
+    m_axis_tdata_reg <= m_axis_tdata_next;
+    m_axis_tvalid_reg <= m_axis_tvalid_next;
+    m_axis_tlast_reg <= m_axis_tlast_next;
+    m_axis_tuser_reg <= m_axis_tuser_next;
+
+    start_packet_int_reg <= 1'b0;
+    start_packet_reg <= start_packet_int_reg;
+
+    if (in_frame) begin
+        in_frame <= gmii_rx_dv;
+    end
+    if (gmii_rx_dv && gmii_rxd == ETH_SFD) begin
+        in_frame <= 1'b1;
+        start_packet_int_reg <= 1'b1;
+    end
+
+    gmii_rxd_d0 <= gmii_rxd;
+    gmii_rxd_d1 <= gmii_rxd_d0;
+    gmii_rxd_d2 <= gmii_rxd_d1;
+    gmii_rxd_d3 <= gmii_rxd_d2;
+    gmii_rxd_d4 <= gmii_rxd_d3;
+
+    gmii_rx_dv_d0 <= gmii_rx_dv;
+    gmii_rx_dv_d1 <= gmii_rx_dv_d0 & gmii_rx_dv;
+    gmii_rx_dv_d2 <= gmii_rx_dv_d1 & gmii_rx_dv;
+    gmii_rx_dv_d3 <= gmii_rx_dv_d2 & gmii_rx_dv;
+    gmii_rx_dv_d4 <= gmii_rx_dv_d3 & gmii_rx_dv;
+
+    gmii_rx_er_d0 <= gmii_rx_er;
+    gmii_rx_er_d1 <= gmii_rx_er_d0;
+    gmii_rx_er_d2 <= gmii_rx_er_d1;
+    gmii_rx_er_d3 <= gmii_rx_er_d2;
+    gmii_rx_er_d4 <= gmii_rx_er_d3;
+
+    if (reset_crc) begin
+        crc_state <= 32'hFFFFFFFF;
+    end else if (update_crc) begin
+        crc_state <= crc_next;
+    end
+
+    error_bad_frame_reg <= error_bad_frame_next;
+    error_bad_fcs_reg <= error_bad_fcs_next;
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        m_axis_tvalid_reg <= 1'b0;
+        start_packet_int_reg <= 1'b0;
+        start_packet_reg <= 1'b0;
+        error_bad_frame_reg <= 1'b0;
+        error_bad_fcs_reg <= 1'b0;
+        in_frame <= 1'b0;
+        gmii_rx_dv_d0 <= 1'b0;
+        gmii_rx_dv_d1 <= 1'b0;
+        gmii_rx_dv_d2 <= 1'b0;
+        gmii_rx_dv_d3 <= 1'b0;
+        gmii_rx_dv_d4 <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+`cfg_rx_enable` is one more term in IDLE's test. `start_packet` needs three new registers in the clocked block, all working on `gmii_rxd` and `gmii_rx_dv`, not on the delay line.
+
+@@ hint
+IDLE: `... && gmii_rxd_d4 == ETH_SFD && cfg_rx_enable`. In the clocked block: `start_packet_int_reg <= 1'b0; start_packet_reg <= start_packet_int_reg;`, then if `in_frame`, `in_frame <= gmii_rx_dv`, else if `gmii_rx_dv && gmii_rxd == ETH_SFD`, set `in_frame` and `start_packet_int_reg`. Clear all three in the reset.
+
+For the testbench: record the edge that samples each SFD and check `start_packet` on every edge, not only when it is high. Send one frame with reception off and one where it goes off half way.
+
+@@ hint
+```verilog
+start_packet_int_reg <= 1'b0;
+start_packet_reg <= start_packet_int_reg;
+
+if (in_frame) begin
+    in_frame <= gmii_rx_dv;
+end else if (gmii_rx_dv && gmii_rxd == ETH_SFD) begin
+    in_frame <= 1'b1;
+    start_packet_int_reg <= 1'b1;
+end
+```

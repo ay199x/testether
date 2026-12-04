@@ -1,0 +1,1380 @@
+@@ meta
+title: The UDP checksum: pseudo header and payload
+top: udp_checksum
+clock: clk
+source: the sum of rtl/udp_checksum_gen.v (STATE_SUM_HEADER_1 to STATE_FINISH_SUM, the 32-bit checksum_reg and frame_ptr_reg), as a module of its own without the FIFOs, which the next problem adds.
+
+@@ lesson
+## A checksum over more than the datagram
+
+The running datagram's checksum, `9099`, covers its 8 header bytes and its 3 bytes of payload, and something that never travels in the datagram: a **pseudo header** of 12 bytes made from the IPv4 header. The idea, from RFC 768, is that a datagram delivered to the wrong address should fail its checksum even if its own bytes arrived intact. Here is everything the sum takes, as 16-bit words:
+
+| Words | From | Running datagram |
+|---|---|---|
+| source address | pseudo header | `C0A8 0164` |
+| destination address | pseudo header | `C0A8 0180` |
+| zero byte and protocol | pseudo header | `0011` |
+| UDP length | pseudo header | `000B` |
+| source port, destination port | UDP header | `04D2 04D2` |
+| length, checksum (taken as 0) | UDP header | `000B 0000` |
+| payload, padded to whole words | payload | `6865 7900` |
+
+The one's-complement sum of all of that is `6F66`, and the checksum is its complement, `~6F66 = 9099`. A receiver that sums the same words with the real checksum in place gets `FFFF`. Note that the length appears twice: once in the pseudo header, once in the UDP header.
+
+## The difficulty: the length comes last
+
+A sender knows the addresses and the ports from the start. It does not know the length until the payload's `tlast`, and the length is in the sum twice. The real code has a neat answer. Every payload byte makes the datagram one byte longer, so it adds 1 to each of the two length words, 2 in all, beside its own value:
+
+```verilog
+if (frame_ptr_reg[0]) begin
+    checksum_next = checksum_reg + {8'h00, s_axis_tdata} + 2;
+end else begin
+    checksum_next = checksum_reg + {s_axis_tdata, 8'h00} + 2;
+end
+frame_ptr_next = frame_ptr_reg + 16'd1;
+```
+
+The 8 header bytes are counted the same way, once, at the start: 8 for each length word is `0010`. The protocol word, `0011`, is a constant. So the sum starts at:
+
+```verilog
+checksum_next = 32'h0011 + 32'h0010;
+```
+
+`frame_ptr_reg` counts the datagram's bytes from 8 on, so that it ends equal to the UDP length, which goes out with the checksum. Its lowest bit says whether the next payload byte is a high or a low half: the first payload byte is byte 8, even, a high half, as in [[02-ip-checksum]].
+
+## A 32-bit sum, folded once at the end
+
+`ip_checksum16` added with `oc_add16` in every step. Here the real code keeps a 32-bit accumulator and lets the carries pile up in its upper half. A datagram has at most 65,535 bytes, so the upper half can never overflow. Three states add the header words two at a time:
+
+```verilog
+STATE_SUM_HEADER_1: begin
+    checksum_next = checksum_reg + ip_source_ip_reg[31:16] + ip_source_ip_reg[15:0];
+    state_next = STATE_SUM_HEADER_2;
+end
+```
+
+The second adds the destination address the same way, and the third the two ports, which also sets `frame_ptr_next = 16'd8`. Then the payload state adds one byte per cycle, and one state folds:
+
+```verilog
+STATE_FINISH_SUM: begin
+    checksum_part = checksum_reg[15:0] + checksum_reg[31:16];
+    checksum_next = ~(checksum_part[15:0] + checksum_part[16]);
+    hdr_valid_next = 1'b1;
+    state_next = STATE_IDLE;
+end
+```
+
+Adding the upper half to the lower half is the end-around carry of all the carries at once. That addition can carry once more, out of bit 15 into bit 16 of the 17-bit `checksum_part`, and that carry must go back in too: hence the second addition. It happens rarely, so a test must provoke it: the two payload bytes `72 02` from port 1234 make the lower half `FFFF` and the upper half 1, and the checksum comes out `FFFE`.
+
+Here is the running datagram being summed; the source port and the destination port are both `04D2`, so the third step adds `09A4`. `checksum_reg` is written without its leading zeros:
+
+```wave
+clk             pppppppppp
+s_hdr_valid     10........
+state_reg       =====..==.  0 1 2 3 4 5 0
+byte_taken      xxxx===xxx  68 65 79
+checksum_reg    x=======xx  21 C22D 18455 18DF9 1F5FB 1F662 26F64
+frame_ptr_reg   xxxx====xx  8 9 10 11
+m_valid         0.......10
+m_udp_checksum  xxxxxxxx=x  9099
+```
+
+## What the module offers
+
+The header comes in with a valid and a ready, and the payload is taken only in `STATE_SUM_PAYLOAD`, so `s_axis_tready` is that state, combinationally. Two cycles after the payload's `tlast`, `m_valid` pulses for one cycle with `m_udp_checksum` and `m_udp_length`. Nothing is buffered: the payload is gone by the time the checksum is ready. That is the problem of the next problem.
+
+> **In the real code:** these states and lines are the core of `rtl/udp_checksum_gen.v`, with the same names. The RFC asks a sender whose checksum comes out `0000` to send `FFFF` instead, because `0000` means "no checksum"; neither the real code nor this module does, so such a datagram is simply not checked by its receiver.
+
+## Testing it
+
+`tools/frames.py` computes UDP checksums, and its results were compared with scapy's. It gives `9099` for the running datagram, `2045` for "hello, world" from port 5678 to port 1234 between the same two addresses, and `FFFE` for the two bytes `72 02`. Count the `m_valid` pulses and keep the checksum and length of the last one:
+
+```verilog
+always @(posedge clk) begin
+    if (m_valid) begin
+        results = results + 1;
+        got_length = m_udp_length;
+        got_checksum = m_udp_checksum;
+    end
+end
+```
+
+**The plan for your testbench.** Set the addresses 192.168.1.100 and 192.168.1.128 and both ports to 1234. First the payload `hey`: one result, checksum `9099`, length 11. Then the twelve bytes of "hello, world" from port 5678: checksum `2045`, length 20. Last, the two bytes `72 02` from port 1234: checksum `FFFE`, length 10, the case in which the fold carries.
+
+## Summary
+
+- The UDP checksum covers a pseudo header (both addresses, the protocol, the length), the UDP header and the payload.
+- The length is counted as the payload arrives: 2 per byte, one for each of its two appearances.
+- The real code sums into 32 bits and folds at the end, twice, because the fold itself can carry.
+- The checksum is ready only after the last payload byte.
+
+:::quiz
+Why must the receiver's sum include the pseudo header, although those bytes are not in the datagram?
+:::answer
+Because the sender's checksum included them. A receiver that left them out would not get `FFFF`; and including them is the point: a datagram that reaches the wrong address, or claims the wrong length, fails the check.
+:::
+
+@@ task
+Finish `udp_checksum`. The starter has the ports, the registers, `STATE_IDLE` without the start value of the sum, and the clocked block. Write the start value and the five states of the sum.
+
+## The design
+
+Module `udp_checksum`:
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `s_hdr_valid`, `s_hdr_ready` | input, output | 1, 1 | the header handshake |
+| `s_ip_source_ip`, `s_ip_dest_ip` | input | 32, 32 | the two addresses of the pseudo header |
+| `s_udp_source_port`, `s_udp_dest_port` | input | 16, 16 | the two ports |
+| `s_axis_tdata`, `s_axis_tvalid`, `s_axis_tready`, `s_axis_tlast` | | 8, 1, 1, 1 | the payload, taken in `STATE_SUM_PAYLOAD` |
+| `m_valid` | output | 1 | one-cycle pulse: the checksum and the length are ready |
+| `m_udp_length`, `m_udp_checksum` | output | 16, 16 | `frame_ptr_reg` and `checksum_reg[15:0]` |
+
+1. In `STATE_IDLE`, when the header is taken: `checksum_next = 32'h0011 + 32'h0010`.
+2. `STATE_SUM_HEADER_1`, `_2`, `_3` add the two halves of the source address, of the destination address, then the two ports, one state each; `_3` also sets `frame_ptr_next = 8`.
+3. `STATE_SUM_PAYLOAD` sets `shift_payload_in`; for every byte taken it adds the byte in its half (`frame_ptr_reg[0]` set: the low half) plus 2, counts it in `frame_ptr`, and after `tlast` goes to `STATE_FINISH_SUM`.
+4. `STATE_FINISH_SUM`: `checksum_part = checksum_reg[15:0] + checksum_reg[31:16]`, `checksum_next = ~(checksum_part[15:0] + checksum_part[16])`, `hdr_valid_next = 1`, back to `STATE_IDLE`.
+
+Why this module: it is the sum inside `udp_checksum_gen`, the next problem.
+
+## The testbench
+
+Module `tb`. Sum the running datagram, "hello, world" from another port, and a two-byte payload whose fold carries, and check each checksum and length. The planted bugs are:
+
+- a sum that counts each payload byte once in the length instead of twice
+- a sum that starts without the 8 header bytes
+- a fold that drops its own carry
+- a sum that puts even payload bytes in the low half
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The UDP checksum of one datagram: the pseudo header (both IPv4 addresses, the protocol and the
+// length), the UDP header and the payload, summed in a 32-bit accumulator that is folded to 16
+// bits at the end. The header comes first as fields; the payload follows as a stream. m_valid
+// pulses with the checksum and the length once the payload's tlast has been summed.
+module udp_checksum (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire        s_hdr_valid,
+    output wire        s_hdr_ready,
+    input  wire [31:0] s_ip_source_ip,
+    input  wire [31:0] s_ip_dest_ip,
+    input  wire [15:0] s_udp_source_port,
+    input  wire [15:0] s_udp_dest_port,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    output wire        s_axis_tready,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum
+);
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_SUM_HEADER_1 = 3'd1,
+    STATE_SUM_HEADER_2 = 3'd2,
+    STATE_SUM_HEADER_3 = 3'd3,
+    STATE_SUM_PAYLOAD = 3'd4,
+    STATE_FINISH_SUM = 3'd5;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg store_udp_hdr;
+reg shift_payload_in;
+reg [16:0] checksum_part;
+
+reg [15:0] frame_ptr_reg = 16'd0, frame_ptr_next;
+reg [31:0] checksum_reg = 32'd0, checksum_next;
+
+reg [31:0] ip_source_ip_reg = 32'd0;
+reg [31:0] ip_dest_ip_reg = 32'd0;
+reg [15:0] udp_source_port_reg = 16'd0;
+reg [15:0] udp_dest_port_reg = 16'd0;
+
+reg hdr_valid_reg = 1'b0, hdr_valid_next;
+reg s_hdr_ready_reg = 1'b0, s_hdr_ready_next;
+
+assign s_hdr_ready = s_hdr_ready_reg;
+assign s_axis_tready = shift_payload_in;
+
+assign m_valid = hdr_valid_reg;
+assign m_udp_length = frame_ptr_reg;
+assign m_udp_checksum = checksum_reg[15:0];
+
+always @* begin
+    state_next = STATE_IDLE;
+
+    s_hdr_ready_next = 1'b0;
+
+    store_udp_hdr = 1'b0;
+    shift_payload_in = 1'b0;
+    checksum_part = 17'd0;
+
+    frame_ptr_next = frame_ptr_reg;
+    checksum_next = checksum_reg;
+
+    hdr_valid_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            // a new datagram
+            s_hdr_ready_next = 1'b1;
+            if (s_hdr_ready && s_hdr_valid) begin
+                store_udp_hdr = 1'b1;
+                frame_ptr_next = 16'd0;
+                // the protocol (0011) and the 8 header bytes, counted once in each length field
+                checksum_next = 32'h0;    // Your code here: what the sum starts with
+                s_hdr_ready_next = 1'b0;
+                state_next = STATE_SUM_HEADER_1;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        // Your code here: STATE_SUM_HEADER_1 to _3 (the two addresses, then the two ports),
+        // STATE_SUM_PAYLOAD (every byte in its half, plus 2, counted in frame_ptr) and
+        // STATE_FINISH_SUM (fold the upper half in twice, complement, pulse m_valid).
+        default: ;
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    s_hdr_ready_reg <= s_hdr_ready_next;
+    hdr_valid_reg <= hdr_valid_next;
+
+    frame_ptr_reg <= frame_ptr_next;
+    checksum_reg <= checksum_next;
+
+    if (store_udp_hdr) begin
+        ip_source_ip_reg <= s_ip_source_ip;
+        ip_dest_ip_reg <= s_ip_dest_ip;
+        udp_source_port_reg <= s_udp_source_port;
+        udp_dest_port_reg <= s_udp_dest_port;
+    end
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        s_hdr_ready_reg <= 1'b0;
+        hdr_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The UDP checksum of one datagram: the pseudo header (both IPv4 addresses, the protocol and the
+// length), the UDP header and the payload, summed in a 32-bit accumulator that is folded to 16
+// bits at the end. The header comes first as fields; the payload follows as a stream. m_valid
+// pulses with the checksum and the length once the payload's tlast has been summed.
+module udp_checksum (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire        s_hdr_valid,
+    output wire        s_hdr_ready,
+    input  wire [31:0] s_ip_source_ip,
+    input  wire [31:0] s_ip_dest_ip,
+    input  wire [15:0] s_udp_source_port,
+    input  wire [15:0] s_udp_dest_port,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    output wire        s_axis_tready,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum
+);
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_SUM_HEADER_1 = 3'd1,
+    STATE_SUM_HEADER_2 = 3'd2,
+    STATE_SUM_HEADER_3 = 3'd3,
+    STATE_SUM_PAYLOAD = 3'd4,
+    STATE_FINISH_SUM = 3'd5;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg store_udp_hdr;
+reg shift_payload_in;
+reg [16:0] checksum_part;
+
+reg [15:0] frame_ptr_reg = 16'd0, frame_ptr_next;
+reg [31:0] checksum_reg = 32'd0, checksum_next;
+
+reg [31:0] ip_source_ip_reg = 32'd0;
+reg [31:0] ip_dest_ip_reg = 32'd0;
+reg [15:0] udp_source_port_reg = 16'd0;
+reg [15:0] udp_dest_port_reg = 16'd0;
+
+reg hdr_valid_reg = 1'b0, hdr_valid_next;
+reg s_hdr_ready_reg = 1'b0, s_hdr_ready_next;
+
+assign s_hdr_ready = s_hdr_ready_reg;
+assign s_axis_tready = shift_payload_in;
+
+assign m_valid = hdr_valid_reg;
+assign m_udp_length = frame_ptr_reg;
+assign m_udp_checksum = checksum_reg[15:0];
+
+always @* begin
+    state_next = STATE_IDLE;
+
+    s_hdr_ready_next = 1'b0;
+
+    store_udp_hdr = 1'b0;
+    shift_payload_in = 1'b0;
+    checksum_part = 17'd0;
+
+    frame_ptr_next = frame_ptr_reg;
+    checksum_next = checksum_reg;
+
+    hdr_valid_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            // a new datagram
+            s_hdr_ready_next = 1'b1;
+            if (s_hdr_ready && s_hdr_valid) begin
+                store_udp_hdr = 1'b1;
+                frame_ptr_next = 16'd0;
+                // the protocol (0011) and the 8 header bytes, counted once in each length field
+                checksum_next = 32'h0011 + 32'h0010;
+                s_hdr_ready_next = 1'b0;
+                state_next = STATE_SUM_HEADER_1;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_SUM_HEADER_1: begin
+            checksum_next = checksum_reg + ip_source_ip_reg[31:16] + ip_source_ip_reg[15:0];
+            state_next = STATE_SUM_HEADER_2;
+        end
+        STATE_SUM_HEADER_2: begin
+            checksum_next = checksum_reg + ip_dest_ip_reg[31:16] + ip_dest_ip_reg[15:0];
+            state_next = STATE_SUM_HEADER_3;
+        end
+        STATE_SUM_HEADER_3: begin
+            checksum_next = checksum_reg + udp_source_port_reg + udp_dest_port_reg;
+            frame_ptr_next = 16'd8;
+            state_next = STATE_SUM_PAYLOAD;
+        end
+        STATE_SUM_PAYLOAD: begin
+            // every byte in its half, plus 2: one for each of the two length fields
+            shift_payload_in = 1'b1;
+            if (s_axis_tready && s_axis_tvalid) begin
+                if (frame_ptr_reg[0]) begin
+                    checksum_next = checksum_reg + {8'h00, s_axis_tdata} + 2;
+                end else begin
+                    checksum_next = checksum_reg + {s_axis_tdata, 8'h00} + 2;
+                end
+                frame_ptr_next = frame_ptr_reg + 16'd1;
+                if (s_axis_tlast) begin
+                    state_next = STATE_FINISH_SUM;
+                end else begin
+                    state_next = STATE_SUM_PAYLOAD;
+                end
+            end else begin
+                state_next = STATE_SUM_PAYLOAD;
+            end
+        end
+        STATE_FINISH_SUM: begin
+            // fold the upper half in, then its carry, and complement
+            checksum_part = checksum_reg[15:0] + checksum_reg[31:16];
+            checksum_next = ~(checksum_part[15:0] + checksum_part[16]);
+            hdr_valid_next = 1'b1;
+            state_next = STATE_IDLE;
+        end
+        default: ;
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    s_hdr_ready_reg <= s_hdr_ready_next;
+    hdr_valid_reg <= hdr_valid_next;
+
+    frame_ptr_reg <= frame_ptr_next;
+    checksum_reg <= checksum_next;
+
+    if (store_udp_hdr) begin
+        ip_source_ip_reg <= s_ip_source_ip;
+        ip_dest_ip_reg <= s_ip_dest_ip;
+        udp_source_port_reg <= s_udp_source_port;
+        udp_dest_port_reg <= s_udp_dest_port;
+    end
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        s_hdr_ready_reg <= 1'b0;
+        hdr_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+reg         s_hdr_valid = 1'b0;
+wire        s_hdr_ready;
+reg  [31:0] s_ip_source_ip = 32'hC0A80164;
+reg  [31:0] s_ip_dest_ip = 32'hC0A80180;
+reg  [15:0] s_udp_source_port = 16'd1234;
+reg  [15:0] s_udp_dest_port = 16'd1234;
+reg  [7:0]  s_axis_tdata = 8'd0;
+reg         s_axis_tvalid = 1'b0;
+wire        s_axis_tready;
+reg         s_axis_tlast = 1'b0;
+wire        m_valid;
+wire [15:0] m_udp_length, m_udp_checksum;
+
+udp_checksum dut (
+    .clk(clk), .rst(rst),
+    .s_hdr_valid(s_hdr_valid), .s_hdr_ready(s_hdr_ready),
+    .s_ip_source_ip(s_ip_source_ip), .s_ip_dest_ip(s_ip_dest_ip),
+    .s_udp_source_port(s_udp_source_port), .s_udp_dest_port(s_udp_dest_port),
+    .s_axis_tdata(s_axis_tdata), .s_axis_tvalid(s_axis_tvalid), .s_axis_tready(s_axis_tready), .s_axis_tlast(s_axis_tlast),
+    .m_valid(m_valid), .m_udp_length(m_udp_length), .m_udp_checksum(m_udp_checksum)
+);
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer k, n;
+integer results = 0;
+reg [7:0]  pay [0:63];
+reg [95:0] text;
+reg [15:0] got_length = 16'd0, got_checksum = 16'd0;
+
+always @(posedge clk) begin
+    if (m_valid) begin
+        results = results + 1;
+        got_length = m_udp_length;
+        got_checksum = m_udp_checksum;
+    end
+end
+
+// the header fields are set before; the payload is pay[0..n-1]
+task send;
+    begin
+        @(negedge clk);
+        s_hdr_valid = 1'b1;
+        @(posedge clk);
+        while (!s_hdr_ready) @(posedge clk);
+        @(negedge clk);
+        s_hdr_valid = 1'b0;
+        for (k = 0; k < n; k = k + 1) begin
+            s_axis_tvalid = 1'b1;
+            s_axis_tdata = pay[k];
+            s_axis_tlast = (k == n - 1);
+            @(posedge clk);
+            while (!s_axis_tready) @(posedge clk);
+            @(negedge clk);
+        end
+        s_axis_tvalid = 1'b0;
+        s_axis_tlast = 1'b0;
+        repeat (5) @(posedge clk);
+    end
+endtask
+
+task fail_if;
+    input bad;
+    input [8*60-1:0] what;
+    begin
+        if (bad) begin
+            errors = errors + 1;
+            $display("t=%0d ns: %0s", $time, what);
+        end
+    end
+endtask
+
+initial begin
+    #100000;
+    $display("TEST FAILED: timed out");
+    $finish;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (4) @(posedge clk);
+    @(negedge clk) rst = 1'b0;
+
+    // 1. the running datagram, 192.168.1.100 to 192.168.1.128, port 1234 to 1234, hey
+    pay[0] = 8'h68; pay[1] = 8'h65; pay[2] = 8'h79;
+    n = 3;
+    send;
+    fail_if(results != 1 || got_checksum !== 16'h9099 || got_length !== 16'd11, "hey: checksum 9099, length 11");
+
+    // 2. hello, world from port 5678
+    text = 96'h68656C6C6F2C20776F726C64;
+    for (k = 0; k < 12; k = k + 1) pay[k] = text[95 - 8 * k -: 8];
+    n = 12;
+    s_udp_source_port = 16'd5678;
+    send;
+    fail_if(results != 2 || got_checksum !== 16'h2045 || got_length !== 16'd20, "hello, world: checksum 2045, length 20");
+
+    // 3. two bytes, 72 02, from port 1234: the fold carries, the checksum is FFFE
+    pay[0] = 8'h72; pay[1] = 8'h02;
+    n = 2;
+    s_udp_source_port = 16'd1234;
+    send;
+    fail_if(results != 3 || got_checksum !== 16'hFFFE || got_length !== 16'd10, "72 02: checksum FFFE, length 10");
+
+    if (errors == 0) $display("TEST PASSED");
+    else $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+Five states that add what the pseudo header and the header contain, a payload state that also counts the length, and a fold. The two lengths are the part that needs thought: they cannot be added at the start because nobody knows them yet, so every byte pays its share as it passes.
+
+- **`hey`** catches three bugs: the length counted once (3 less in the sum), the start without `0010`, and the swapped halves; each gives a checksum other than `9099`.
+- **"hello, world"** checks an even payload and another port against `tools/frames.py`.
+- **`72 02`** catches the fold that drops its own carry: the lower half is `FFFF` and the upper half 1, so the first addition gives `10000`, and without the second the checksum reads `FFFF` instead of `FFFE`.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk = 1'b0;
+reg         rst = 1'b1;
+reg         s_hdr_valid = 1'b0;
+wire        s_hdr_ready;
+reg  [31:0] s_ip_source_ip = 32'd0, s_ip_dest_ip = 32'd0;
+reg  [15:0] s_udp_source_port = 16'd0, s_udp_dest_port = 16'd0;
+reg  [7:0]  s_axis_tdata = 8'd0;
+reg         s_axis_tvalid = 1'b0;
+wire        s_axis_tready;
+reg         s_axis_tlast = 1'b0;
+wire        m_valid;
+wire [15:0] m_udp_length, m_udp_checksum;
+
+udp_checksum dut (
+    .clk(clk), .rst(rst),
+    .s_hdr_valid(s_hdr_valid), .s_hdr_ready(s_hdr_ready),
+    .s_ip_source_ip(s_ip_source_ip), .s_ip_dest_ip(s_ip_dest_ip),
+    .s_udp_source_port(s_udp_source_port), .s_udp_dest_port(s_udp_dest_port),
+    .s_axis_tdata(s_axis_tdata), .s_axis_tvalid(s_axis_tvalid), .s_axis_tready(s_axis_tready), .s_axis_tlast(s_axis_tlast),
+    .m_valid(m_valid), .m_udp_length(m_udp_length), .m_udp_checksum(m_udp_checksum)
+);
+
+always #4 clk = ~clk;
+
+integer errors = 0;
+integer seed = 904;
+integer i, k, n;
+reg     gaps = 1'b0;
+reg [7:0]  pay [0:1599];
+reg [31:0] acc;
+reg [15:0] len16;
+
+// the results that must come out, in order: {length, checksum}
+reg [31:0] exp [0:1023];
+integer    exp_wr = 0, exp_rd = 0;
+
+// the UDP checksum the RFC 768 way: pseudo header, header with the checksum field 0, payload
+task expect_datagram;
+    begin
+        len16 = 8 + n;
+        acc = s_ip_source_ip[31:16] + s_ip_source_ip[15:0] + s_ip_dest_ip[31:16] + s_ip_dest_ip[15:0] +
+              16'h0011 + len16 + s_udp_source_port + s_udp_dest_port + len16;
+        for (k = 0; k < n; k = k + 1) acc = acc + ((k % 2) ? pay[k] : {pay[k], 8'h00});
+        while (acc[31:16] != 0) acc = acc[15:0] + acc[31:16];
+        exp[exp_wr] = {len16, ~acc[15:0]};
+        exp_wr = exp_wr + 1;
+    end
+endtask
+
+task send;
+    begin
+        expect_datagram;
+        @(negedge clk);
+        s_hdr_valid = 1'b1;
+        @(posedge clk);
+        while (!s_hdr_ready) @(posedge clk);
+        @(negedge clk);
+        s_hdr_valid = 1'b0;
+        for (k = 0; k < n; k = k + 1) begin
+            while (gaps && ($unsigned($random(seed)) % 4 == 0)) begin
+                s_axis_tvalid = 1'b0;
+                @(negedge clk);
+            end
+            s_axis_tvalid = 1'b1;
+            s_axis_tdata = pay[k];
+            s_axis_tlast = (k == n - 1);
+            @(posedge clk);
+            while (!s_axis_tready) @(posedge clk);
+            @(negedge clk);
+        end
+        s_axis_tvalid = 1'b0;
+        s_axis_tlast = 1'b0;
+    end
+endtask
+
+always @(posedge clk) begin
+    if (!rst && m_valid) begin
+        if (exp_rd >= exp_wr) begin
+            errors = errors + 1;
+            if (errors <= 6) $display("t=%0d ns: m_valid without a datagram", $time);
+        end else begin
+            if ({m_udp_length, m_udp_checksum} !== exp[exp_rd]) begin
+                errors = errors + 1;
+                if (errors <= 6) $display("t=%0d ns: datagram %0d: length %0d checksum %h, expected %0d and %h",
+                                          $time, exp_rd, m_udp_length, m_udp_checksum, exp[exp_rd][31:16], exp[exp_rd][15:0]);
+            end
+            exp_rd = exp_rd + 1;
+        end
+    end
+end
+
+// no payload byte may be taken before the header
+always @(posedge clk) begin
+    if (!rst && s_axis_tready && s_hdr_valid) begin
+        errors = errors + 1;
+        if (errors <= 6) $display("t=%0d ns: s_axis_tready while a header waits", $time);
+    end
+end
+
+initial begin
+    #1000000;
+    $display("t=%0d ns: the module stopped", $time);
+    $display("TEST FAILED: timed out");
+    $finish;
+end
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    repeat (4) @(posedge clk);
+    @(negedge clk) rst = 1'b0;
+
+    // the running datagram (9099), its reply (9099), hello, world from 5678 (2045), two bytes
+    // whose fold carries (FFFE), one byte, a full-size payload
+    s_ip_source_ip = 32'hC0A80164; s_ip_dest_ip = 32'hC0A80180; s_udp_source_port = 1234; s_udp_dest_port = 1234;
+    n = 3; pay[0] = 8'h68; pay[1] = 8'h65; pay[2] = 8'h79; send;
+    s_ip_source_ip = 32'hC0A80180; s_ip_dest_ip = 32'hC0A80164; send;
+    s_ip_source_ip = 32'hC0A80164; s_ip_dest_ip = 32'hC0A80180; s_udp_source_port = 5678;
+    {pay[0], pay[1], pay[2], pay[3], pay[4], pay[5], pay[6], pay[7], pay[8], pay[9], pay[10], pay[11]} =
+        96'h68656C6C6F2C20776F726C64;
+    n = 12; send;
+    s_udp_source_port = 1234; n = 2; pay[0] = 8'h72; pay[1] = 8'h02; send;
+    n = 1; pay[0] = 8'hFF; send;
+    n = 1472; for (k = 0; k < n; k = k + 1) pay[k] = 8'hFF - k[7:0]; send;
+    repeat (10) @(posedge clk);
+    if (exp_rd != exp_wr || exp[0][15:0] !== 16'h9099 || exp[2][15:0] !== 16'h2045 || exp[3][15:0] !== 16'hFFFE) begin
+        errors = errors + 1;
+        $display("t=%0d ns: %0d of %0d results after the directed datagrams (model %h %h %h)", $time, exp_rd, exp_wr,
+                 exp[0][15:0], exp[2][15:0], exp[3][15:0]);
+    end
+
+    // random datagrams, with gaps
+    $dumpoff;
+    gaps = 1'b1;
+    for (i = 0; i < 200; i = i + 1) begin
+        s_ip_source_ip = $random(seed); s_ip_dest_ip = $random(seed);
+        s_udp_source_port = $random(seed); s_udp_dest_port = $random(seed);
+        n = 1 + $unsigned($random(seed)) % 100;
+        for (k = 0; k < n; k = k + 1) pay[k] = $random(seed);
+        send;
+    end
+    repeat (10) @(posedge clk);
+
+    if (exp_rd != exp_wr) begin
+        errors = errors + 1;
+        $display("%0d of %0d results came out", exp_rd, exp_wr);
+    end
+    if (errors == 0) $display("TEST PASSED");
+    else $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ mutant Each payload byte counts once in the length instead of twice
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The UDP checksum of one datagram: the pseudo header (both IPv4 addresses, the protocol and the
+// length), the UDP header and the payload, summed in a 32-bit accumulator that is folded to 16
+// bits at the end. The header comes first as fields; the payload follows as a stream. m_valid
+// pulses with the checksum and the length once the payload's tlast has been summed.
+module udp_checksum (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire        s_hdr_valid,
+    output wire        s_hdr_ready,
+    input  wire [31:0] s_ip_source_ip,
+    input  wire [31:0] s_ip_dest_ip,
+    input  wire [15:0] s_udp_source_port,
+    input  wire [15:0] s_udp_dest_port,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    output wire        s_axis_tready,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum
+);
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_SUM_HEADER_1 = 3'd1,
+    STATE_SUM_HEADER_2 = 3'd2,
+    STATE_SUM_HEADER_3 = 3'd3,
+    STATE_SUM_PAYLOAD = 3'd4,
+    STATE_FINISH_SUM = 3'd5;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg store_udp_hdr;
+reg shift_payload_in;
+reg [16:0] checksum_part;
+
+reg [15:0] frame_ptr_reg = 16'd0, frame_ptr_next;
+reg [31:0] checksum_reg = 32'd0, checksum_next;
+
+reg [31:0] ip_source_ip_reg = 32'd0;
+reg [31:0] ip_dest_ip_reg = 32'd0;
+reg [15:0] udp_source_port_reg = 16'd0;
+reg [15:0] udp_dest_port_reg = 16'd0;
+
+reg hdr_valid_reg = 1'b0, hdr_valid_next;
+reg s_hdr_ready_reg = 1'b0, s_hdr_ready_next;
+
+assign s_hdr_ready = s_hdr_ready_reg;
+assign s_axis_tready = shift_payload_in;
+
+assign m_valid = hdr_valid_reg;
+assign m_udp_length = frame_ptr_reg;
+assign m_udp_checksum = checksum_reg[15:0];
+
+always @* begin
+    state_next = STATE_IDLE;
+
+    s_hdr_ready_next = 1'b0;
+
+    store_udp_hdr = 1'b0;
+    shift_payload_in = 1'b0;
+    checksum_part = 17'd0;
+
+    frame_ptr_next = frame_ptr_reg;
+    checksum_next = checksum_reg;
+
+    hdr_valid_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            // a new datagram
+            s_hdr_ready_next = 1'b1;
+            if (s_hdr_ready && s_hdr_valid) begin
+                store_udp_hdr = 1'b1;
+                frame_ptr_next = 16'd0;
+                // the protocol (0011) and the 8 header bytes, counted once in each length field
+                checksum_next = 32'h0011 + 32'h0010;
+                s_hdr_ready_next = 1'b0;
+                state_next = STATE_SUM_HEADER_1;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_SUM_HEADER_1: begin
+            checksum_next = checksum_reg + ip_source_ip_reg[31:16] + ip_source_ip_reg[15:0];
+            state_next = STATE_SUM_HEADER_2;
+        end
+        STATE_SUM_HEADER_2: begin
+            checksum_next = checksum_reg + ip_dest_ip_reg[31:16] + ip_dest_ip_reg[15:0];
+            state_next = STATE_SUM_HEADER_3;
+        end
+        STATE_SUM_HEADER_3: begin
+            checksum_next = checksum_reg + udp_source_port_reg + udp_dest_port_reg;
+            frame_ptr_next = 16'd8;
+            state_next = STATE_SUM_PAYLOAD;
+        end
+        STATE_SUM_PAYLOAD: begin
+            // every byte in its half, plus 2: one for each of the two length fields
+            shift_payload_in = 1'b1;
+            if (s_axis_tready && s_axis_tvalid) begin
+                if (frame_ptr_reg[0]) begin
+                    checksum_next = checksum_reg + {8'h00, s_axis_tdata} + 1;
+                end else begin
+                    checksum_next = checksum_reg + {s_axis_tdata, 8'h00} + 1;
+                end
+                frame_ptr_next = frame_ptr_reg + 16'd1;
+                if (s_axis_tlast) begin
+                    state_next = STATE_FINISH_SUM;
+                end else begin
+                    state_next = STATE_SUM_PAYLOAD;
+                end
+            end else begin
+                state_next = STATE_SUM_PAYLOAD;
+            end
+        end
+        STATE_FINISH_SUM: begin
+            // fold the upper half in, then its carry, and complement
+            checksum_part = checksum_reg[15:0] + checksum_reg[31:16];
+            checksum_next = ~(checksum_part[15:0] + checksum_part[16]);
+            hdr_valid_next = 1'b1;
+            state_next = STATE_IDLE;
+        end
+        default: ;
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    s_hdr_ready_reg <= s_hdr_ready_next;
+    hdr_valid_reg <= hdr_valid_next;
+
+    frame_ptr_reg <= frame_ptr_next;
+    checksum_reg <= checksum_next;
+
+    if (store_udp_hdr) begin
+        ip_source_ip_reg <= s_ip_source_ip;
+        ip_dest_ip_reg <= s_ip_dest_ip;
+        udp_source_port_reg <= s_udp_source_port;
+        udp_dest_port_reg <= s_udp_dest_port;
+    end
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        s_hdr_ready_reg <= 1'b0;
+        hdr_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The sum starts without the 8 header bytes
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The UDP checksum of one datagram: the pseudo header (both IPv4 addresses, the protocol and the
+// length), the UDP header and the payload, summed in a 32-bit accumulator that is folded to 16
+// bits at the end. The header comes first as fields; the payload follows as a stream. m_valid
+// pulses with the checksum and the length once the payload's tlast has been summed.
+module udp_checksum (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire        s_hdr_valid,
+    output wire        s_hdr_ready,
+    input  wire [31:0] s_ip_source_ip,
+    input  wire [31:0] s_ip_dest_ip,
+    input  wire [15:0] s_udp_source_port,
+    input  wire [15:0] s_udp_dest_port,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    output wire        s_axis_tready,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum
+);
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_SUM_HEADER_1 = 3'd1,
+    STATE_SUM_HEADER_2 = 3'd2,
+    STATE_SUM_HEADER_3 = 3'd3,
+    STATE_SUM_PAYLOAD = 3'd4,
+    STATE_FINISH_SUM = 3'd5;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg store_udp_hdr;
+reg shift_payload_in;
+reg [16:0] checksum_part;
+
+reg [15:0] frame_ptr_reg = 16'd0, frame_ptr_next;
+reg [31:0] checksum_reg = 32'd0, checksum_next;
+
+reg [31:0] ip_source_ip_reg = 32'd0;
+reg [31:0] ip_dest_ip_reg = 32'd0;
+reg [15:0] udp_source_port_reg = 16'd0;
+reg [15:0] udp_dest_port_reg = 16'd0;
+
+reg hdr_valid_reg = 1'b0, hdr_valid_next;
+reg s_hdr_ready_reg = 1'b0, s_hdr_ready_next;
+
+assign s_hdr_ready = s_hdr_ready_reg;
+assign s_axis_tready = shift_payload_in;
+
+assign m_valid = hdr_valid_reg;
+assign m_udp_length = frame_ptr_reg;
+assign m_udp_checksum = checksum_reg[15:0];
+
+always @* begin
+    state_next = STATE_IDLE;
+
+    s_hdr_ready_next = 1'b0;
+
+    store_udp_hdr = 1'b0;
+    shift_payload_in = 1'b0;
+    checksum_part = 17'd0;
+
+    frame_ptr_next = frame_ptr_reg;
+    checksum_next = checksum_reg;
+
+    hdr_valid_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            // a new datagram
+            s_hdr_ready_next = 1'b1;
+            if (s_hdr_ready && s_hdr_valid) begin
+                store_udp_hdr = 1'b1;
+                frame_ptr_next = 16'd0;
+                // the protocol (0011) and the 8 header bytes, counted once in each length field
+                checksum_next = 32'h0011;
+                s_hdr_ready_next = 1'b0;
+                state_next = STATE_SUM_HEADER_1;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_SUM_HEADER_1: begin
+            checksum_next = checksum_reg + ip_source_ip_reg[31:16] + ip_source_ip_reg[15:0];
+            state_next = STATE_SUM_HEADER_2;
+        end
+        STATE_SUM_HEADER_2: begin
+            checksum_next = checksum_reg + ip_dest_ip_reg[31:16] + ip_dest_ip_reg[15:0];
+            state_next = STATE_SUM_HEADER_3;
+        end
+        STATE_SUM_HEADER_3: begin
+            checksum_next = checksum_reg + udp_source_port_reg + udp_dest_port_reg;
+            frame_ptr_next = 16'd8;
+            state_next = STATE_SUM_PAYLOAD;
+        end
+        STATE_SUM_PAYLOAD: begin
+            // every byte in its half, plus 2: one for each of the two length fields
+            shift_payload_in = 1'b1;
+            if (s_axis_tready && s_axis_tvalid) begin
+                if (frame_ptr_reg[0]) begin
+                    checksum_next = checksum_reg + {8'h00, s_axis_tdata} + 2;
+                end else begin
+                    checksum_next = checksum_reg + {s_axis_tdata, 8'h00} + 2;
+                end
+                frame_ptr_next = frame_ptr_reg + 16'd1;
+                if (s_axis_tlast) begin
+                    state_next = STATE_FINISH_SUM;
+                end else begin
+                    state_next = STATE_SUM_PAYLOAD;
+                end
+            end else begin
+                state_next = STATE_SUM_PAYLOAD;
+            end
+        end
+        STATE_FINISH_SUM: begin
+            // fold the upper half in, then its carry, and complement
+            checksum_part = checksum_reg[15:0] + checksum_reg[31:16];
+            checksum_next = ~(checksum_part[15:0] + checksum_part[16]);
+            hdr_valid_next = 1'b1;
+            state_next = STATE_IDLE;
+        end
+        default: ;
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    s_hdr_ready_reg <= s_hdr_ready_next;
+    hdr_valid_reg <= hdr_valid_next;
+
+    frame_ptr_reg <= frame_ptr_next;
+    checksum_reg <= checksum_next;
+
+    if (store_udp_hdr) begin
+        ip_source_ip_reg <= s_ip_source_ip;
+        ip_dest_ip_reg <= s_ip_dest_ip;
+        udp_source_port_reg <= s_udp_source_port;
+        udp_dest_port_reg <= s_udp_dest_port;
+    end
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        s_hdr_ready_reg <= 1'b0;
+        hdr_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant The fold drops its own carry
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The UDP checksum of one datagram: the pseudo header (both IPv4 addresses, the protocol and the
+// length), the UDP header and the payload, summed in a 32-bit accumulator that is folded to 16
+// bits at the end. The header comes first as fields; the payload follows as a stream. m_valid
+// pulses with the checksum and the length once the payload's tlast has been summed.
+module udp_checksum (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire        s_hdr_valid,
+    output wire        s_hdr_ready,
+    input  wire [31:0] s_ip_source_ip,
+    input  wire [31:0] s_ip_dest_ip,
+    input  wire [15:0] s_udp_source_port,
+    input  wire [15:0] s_udp_dest_port,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    output wire        s_axis_tready,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum
+);
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_SUM_HEADER_1 = 3'd1,
+    STATE_SUM_HEADER_2 = 3'd2,
+    STATE_SUM_HEADER_3 = 3'd3,
+    STATE_SUM_PAYLOAD = 3'd4,
+    STATE_FINISH_SUM = 3'd5;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg store_udp_hdr;
+reg shift_payload_in;
+reg [16:0] checksum_part;
+
+reg [15:0] frame_ptr_reg = 16'd0, frame_ptr_next;
+reg [31:0] checksum_reg = 32'd0, checksum_next;
+
+reg [31:0] ip_source_ip_reg = 32'd0;
+reg [31:0] ip_dest_ip_reg = 32'd0;
+reg [15:0] udp_source_port_reg = 16'd0;
+reg [15:0] udp_dest_port_reg = 16'd0;
+
+reg hdr_valid_reg = 1'b0, hdr_valid_next;
+reg s_hdr_ready_reg = 1'b0, s_hdr_ready_next;
+
+assign s_hdr_ready = s_hdr_ready_reg;
+assign s_axis_tready = shift_payload_in;
+
+assign m_valid = hdr_valid_reg;
+assign m_udp_length = frame_ptr_reg;
+assign m_udp_checksum = checksum_reg[15:0];
+
+always @* begin
+    state_next = STATE_IDLE;
+
+    s_hdr_ready_next = 1'b0;
+
+    store_udp_hdr = 1'b0;
+    shift_payload_in = 1'b0;
+    checksum_part = 17'd0;
+
+    frame_ptr_next = frame_ptr_reg;
+    checksum_next = checksum_reg;
+
+    hdr_valid_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            // a new datagram
+            s_hdr_ready_next = 1'b1;
+            if (s_hdr_ready && s_hdr_valid) begin
+                store_udp_hdr = 1'b1;
+                frame_ptr_next = 16'd0;
+                // the protocol (0011) and the 8 header bytes, counted once in each length field
+                checksum_next = 32'h0011 + 32'h0010;
+                s_hdr_ready_next = 1'b0;
+                state_next = STATE_SUM_HEADER_1;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_SUM_HEADER_1: begin
+            checksum_next = checksum_reg + ip_source_ip_reg[31:16] + ip_source_ip_reg[15:0];
+            state_next = STATE_SUM_HEADER_2;
+        end
+        STATE_SUM_HEADER_2: begin
+            checksum_next = checksum_reg + ip_dest_ip_reg[31:16] + ip_dest_ip_reg[15:0];
+            state_next = STATE_SUM_HEADER_3;
+        end
+        STATE_SUM_HEADER_3: begin
+            checksum_next = checksum_reg + udp_source_port_reg + udp_dest_port_reg;
+            frame_ptr_next = 16'd8;
+            state_next = STATE_SUM_PAYLOAD;
+        end
+        STATE_SUM_PAYLOAD: begin
+            // every byte in its half, plus 2: one for each of the two length fields
+            shift_payload_in = 1'b1;
+            if (s_axis_tready && s_axis_tvalid) begin
+                if (frame_ptr_reg[0]) begin
+                    checksum_next = checksum_reg + {8'h00, s_axis_tdata} + 2;
+                end else begin
+                    checksum_next = checksum_reg + {s_axis_tdata, 8'h00} + 2;
+                end
+                frame_ptr_next = frame_ptr_reg + 16'd1;
+                if (s_axis_tlast) begin
+                    state_next = STATE_FINISH_SUM;
+                end else begin
+                    state_next = STATE_SUM_PAYLOAD;
+                end
+            end else begin
+                state_next = STATE_SUM_PAYLOAD;
+            end
+        end
+        STATE_FINISH_SUM: begin
+            // fold the upper half in, then its carry, and complement
+            checksum_part = checksum_reg[15:0] + checksum_reg[31:16];
+            checksum_next = ~checksum_part[15:0];
+            hdr_valid_next = 1'b1;
+            state_next = STATE_IDLE;
+        end
+        default: ;
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    s_hdr_ready_reg <= s_hdr_ready_next;
+    hdr_valid_reg <= hdr_valid_next;
+
+    frame_ptr_reg <= frame_ptr_next;
+    checksum_reg <= checksum_next;
+
+    if (store_udp_hdr) begin
+        ip_source_ip_reg <= s_ip_source_ip;
+        ip_dest_ip_reg <= s_ip_dest_ip;
+        udp_source_port_reg <= s_udp_source_port;
+        udp_dest_port_reg <= s_udp_dest_port;
+    end
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        s_hdr_ready_reg <= 1'b0;
+        hdr_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Even payload bytes go into the low half
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// The UDP checksum of one datagram: the pseudo header (both IPv4 addresses, the protocol and the
+// length), the UDP header and the payload, summed in a 32-bit accumulator that is folded to 16
+// bits at the end. The header comes first as fields; the payload follows as a stream. m_valid
+// pulses with the checksum and the length once the payload's tlast has been summed.
+module udp_checksum (
+    input  wire        clk,
+    input  wire        rst,
+
+    input  wire        s_hdr_valid,
+    output wire        s_hdr_ready,
+    input  wire [31:0] s_ip_source_ip,
+    input  wire [31:0] s_ip_dest_ip,
+    input  wire [15:0] s_udp_source_port,
+    input  wire [15:0] s_udp_dest_port,
+
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    output wire        s_axis_tready,
+    input  wire        s_axis_tlast,
+
+    output wire        m_valid,
+    output wire [15:0] m_udp_length,
+    output wire [15:0] m_udp_checksum
+);
+
+localparam [2:0]
+    STATE_IDLE = 3'd0,
+    STATE_SUM_HEADER_1 = 3'd1,
+    STATE_SUM_HEADER_2 = 3'd2,
+    STATE_SUM_HEADER_3 = 3'd3,
+    STATE_SUM_PAYLOAD = 3'd4,
+    STATE_FINISH_SUM = 3'd5;
+
+reg [2:0] state_reg = STATE_IDLE, state_next;
+
+reg store_udp_hdr;
+reg shift_payload_in;
+reg [16:0] checksum_part;
+
+reg [15:0] frame_ptr_reg = 16'd0, frame_ptr_next;
+reg [31:0] checksum_reg = 32'd0, checksum_next;
+
+reg [31:0] ip_source_ip_reg = 32'd0;
+reg [31:0] ip_dest_ip_reg = 32'd0;
+reg [15:0] udp_source_port_reg = 16'd0;
+reg [15:0] udp_dest_port_reg = 16'd0;
+
+reg hdr_valid_reg = 1'b0, hdr_valid_next;
+reg s_hdr_ready_reg = 1'b0, s_hdr_ready_next;
+
+assign s_hdr_ready = s_hdr_ready_reg;
+assign s_axis_tready = shift_payload_in;
+
+assign m_valid = hdr_valid_reg;
+assign m_udp_length = frame_ptr_reg;
+assign m_udp_checksum = checksum_reg[15:0];
+
+always @* begin
+    state_next = STATE_IDLE;
+
+    s_hdr_ready_next = 1'b0;
+
+    store_udp_hdr = 1'b0;
+    shift_payload_in = 1'b0;
+    checksum_part = 17'd0;
+
+    frame_ptr_next = frame_ptr_reg;
+    checksum_next = checksum_reg;
+
+    hdr_valid_next = 1'b0;
+
+    case (state_reg)
+        STATE_IDLE: begin
+            // a new datagram
+            s_hdr_ready_next = 1'b1;
+            if (s_hdr_ready && s_hdr_valid) begin
+                store_udp_hdr = 1'b1;
+                frame_ptr_next = 16'd0;
+                // the protocol (0011) and the 8 header bytes, counted once in each length field
+                checksum_next = 32'h0011 + 32'h0010;
+                s_hdr_ready_next = 1'b0;
+                state_next = STATE_SUM_HEADER_1;
+            end else begin
+                state_next = STATE_IDLE;
+            end
+        end
+        STATE_SUM_HEADER_1: begin
+            checksum_next = checksum_reg + ip_source_ip_reg[31:16] + ip_source_ip_reg[15:0];
+            state_next = STATE_SUM_HEADER_2;
+        end
+        STATE_SUM_HEADER_2: begin
+            checksum_next = checksum_reg + ip_dest_ip_reg[31:16] + ip_dest_ip_reg[15:0];
+            state_next = STATE_SUM_HEADER_3;
+        end
+        STATE_SUM_HEADER_3: begin
+            checksum_next = checksum_reg + udp_source_port_reg + udp_dest_port_reg;
+            frame_ptr_next = 16'd8;
+            state_next = STATE_SUM_PAYLOAD;
+        end
+        STATE_SUM_PAYLOAD: begin
+            // every byte in its half, plus 2: one for each of the two length fields
+            shift_payload_in = 1'b1;
+            if (s_axis_tready && s_axis_tvalid) begin
+                if (!frame_ptr_reg[0]) begin
+                    checksum_next = checksum_reg + {8'h00, s_axis_tdata} + 2;
+                end else begin
+                    checksum_next = checksum_reg + {s_axis_tdata, 8'h00} + 2;
+                end
+                frame_ptr_next = frame_ptr_reg + 16'd1;
+                if (s_axis_tlast) begin
+                    state_next = STATE_FINISH_SUM;
+                end else begin
+                    state_next = STATE_SUM_PAYLOAD;
+                end
+            end else begin
+                state_next = STATE_SUM_PAYLOAD;
+            end
+        end
+        STATE_FINISH_SUM: begin
+            // fold the upper half in, then its carry, and complement
+            checksum_part = checksum_reg[15:0] + checksum_reg[31:16];
+            checksum_next = ~(checksum_part[15:0] + checksum_part[16]);
+            hdr_valid_next = 1'b1;
+            state_next = STATE_IDLE;
+        end
+        default: ;
+    endcase
+end
+
+always @(posedge clk) begin
+    state_reg <= state_next;
+    s_hdr_ready_reg <= s_hdr_ready_next;
+    hdr_valid_reg <= hdr_valid_next;
+
+    frame_ptr_reg <= frame_ptr_next;
+    checksum_reg <= checksum_next;
+
+    if (store_udp_hdr) begin
+        ip_source_ip_reg <= s_ip_source_ip;
+        ip_dest_ip_reg <= s_ip_dest_ip;
+        udp_source_port_reg <= s_udp_source_port;
+        udp_dest_port_reg <= s_udp_dest_port;
+    end
+
+    if (rst) begin
+        state_reg <= STATE_IDLE;
+        s_hdr_ready_reg <= 1'b0;
+        hdr_valid_reg <= 1'b0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+The three header states are one line each plus `state_next`, for example `checksum_next = checksum_reg + ip_source_ip_reg[31:16] + ip_source_ip_reg[15:0];`.
+
+@@ hint
+`STATE_SUM_PAYLOAD` looks like the payload state of any receiver: `shift_payload_in = 1'b1;`, then everything inside `if (s_axis_tready && s_axis_tvalid)`, and the end of the payload with `tlast`.
+
+For the testbench: the two bytes `72 02` are there for the fold; without them the second addition of `STATE_FINISH_SUM` is never tested.
+
+@@ hint
+```verilog
+STATE_FINISH_SUM: begin
+    checksum_part = checksum_reg[15:0] + checksum_reg[31:16];
+    checksum_next = ~(checksum_part[15:0] + checksum_part[16]);
+    hdr_valid_next = 1'b1;
+    state_next = STATE_IDLE;
+end
+```

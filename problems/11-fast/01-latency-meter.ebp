@@ -1,0 +1,1682 @@
+@@ meta
+title: A latency meter: counting clocks between a request and its reply
+top: latency_meter
+clock: clk
+time_limit: 2ms
+source: verilog-ethernet has no latency meter; its receiver can stamp each frame with a PTP time when the SFD passes (rtl/axis_gmii_rx.v, PTP_TS_ENABLE: ptp_ts_reg is loaded on start_packet), the same idea of a time mark at a fixed point of the frame.
+
+@@ lesson
+## A board that times itself
+
+In [[06-latency-sim]] the testbench timed every echo at the pins. On the board there is no testbench. A PC can time its own datagrams, but its operating system, driver and network card add tens of microseconds that change from packet to packet, more than the core's whole latency. Only the board's own clock sees its pins closely enough, so the board must time itself and keep what it measured until someone asks.
+
+## Which time?
+
+Two definitions are in use, and they differ by a whole frame. RFC 1242, the terms for benchmarking network devices, measures a **store-and-forward** device from the last bit of the frame in to the first bit out (**last in, first out**), and a **cut-through** device from the first bit in to the first bit out (**first in, first out**). The course measures first in, first out for every core, start of frame to start of frame, as [[06-latency-sim]] did. It cannot hide a wait: the baseline's 1857 ns for a 64-byte frame would shrink to 1345 ns last in, first out, as if the receive FIFO's wait were free.
+
+Trading firms quote latency **wire to wire**: from the first bit of the request on the incoming cable to the first bit of the reply on the outgoing one, as a median, a tail (p99, p99.9) and a maximum. That is first in, first out, measured at the cable instead of at the pins. Stage 11's last problem measures it.
+
+## A counter and a memory of start times
+
+A **latency meter** counts clocks, and writes the count down when a request starts:
+
+```verilog
+time_reg <= time_reg + 1;                        // every clock
+if (start && !full) begin
+    stamp_wr = 1'b1;                             // stamp_mem[wr_ptr] <= time_reg
+    wr_ptr_next = wr_ptr_reg + 1;
+end
+```
+
+A reply takes the oldest start time still waiting, and the difference is the latency:
+
+```verilog
+wire [TIME_WIDTH-1:0] latency = time_reg - stamp_mem[rd_ptr_reg[STAMP_ADDR_WIDTH-1:0]] + OFFSET;
+...
+if (stop && !empty) begin
+    rd_ptr_next = rd_ptr_reg + 1;
+    valid_1_next = 1'b1;
+    bin_1_next = latency >= BINS ? BINS-1 : latency;
+end
+```
+
+Why a memory, and not one register? Back to back, the next request arrives before the reply to the last one has left ([[06-latency-sim]]). The memory of start times is a FIFO with the pointers of [[06-sync-fifo]], and the oldest start belongs to the next stop because the core answers in order. The subtraction wraps around correctly as long as no latency exceeds the counter's range, 2^16 clocks or 524 us.
+
+## One bin per clock
+
+Keeping every latency needs memory per packet. A **histogram** needs memory per possible value: one counter, a **bin**, for each number of clocks, in a block RAM. A measurement adds one to its bin, which takes three clocks: the bin's address, then its old count read from the RAM, then the count plus one written back.
+
+```verilog
+always @(posedge clk) begin
+    hist_old_reg <= hist_mem[bin_1_reg];         // clock 2: read
+    if (clear_reg) hist_mem[clear_ptr_reg] <= 0;
+    else if (valid_2_reg) hist_mem[bin_2_reg] <= hist_old_reg + 1;   // clock 3: write
+end
+```
+
+The last bin takes everything longer. With 8192 bins of 8 ns, everything up to 65.5 us gets its own bin, which covers the baseline's 36 us for a 1500-byte echo. The count, the minimum and the maximum are kept in registers, and a second read port gives any bin to the logic that reports them.
+
+Here a request starts at clock 1 and its reply 4 clocks later, at clock 5; OFFSET is 3:
+
+```wave
+clk          pppppppppp
+start        0100000000
+stop         0000010000
+time_reg     ==========  69 70 71 72 73 74 75 76 77 78
+valid_1_reg  0000001000
+bin_1_reg    =.....=...  0 7
+valid_2_reg  0000000100
+```
+
+The start writes 70 into the stamp memory at clock 1. At clock 5 the stop finds `time_reg` at 74: 74 - 70 + 3 = 7, so bin 7 is read at clock 6 and written at clock 7. A second stop must wait three clocks; replies are frames, at least 84 clocks apart.
+
+## Where it stops working
+
+The meter pairs each stop with the oldest start, so every start must get exactly one stop. On a real link that fails at once: a datagram to port 80 is a start with no reply, and an ARP reply is a stop with no request. Each one shifts every pair after it. So the board design does not start on every frame. It marks a frame only once it can tell that it is an echo request, at the last byte of its UDP header, and marks a reply only at its source port. Both marks sit a fixed number of bytes after their frame's start, so their difference is still the time from start to start, less a constant that OFFSET adds back. A start that will get no stop is dropped with `flush`; a stop with no start, or a start with the memory full, counts as **missed**, and a run with missed pairs is not trusted:
+
+```verilog
+if (flush) begin
+    rd_ptr_next = wr_ptr_reg;          // forget the starts still waiting
+end else if (stop) begin
+    if (empty) begin
+        missed_next = missed_next + 1;
+    end else begin
+```
+
+> **Key insight:** the meter's own number is only as good as the pairing. A meter that also counts its missed pairs can say when its histogram is wrong.
+
+## Testing it
+
+The meter's latencies come from your own pulses, so the testbench knows each answer: a start, then a stop 20 clocks later, must add one to bin 20 + OFFSET. A bin is read by putting its address on `rd_addr` on one falling edge and taking `rd_data` one clock later:
+
+```verilog
+task read_bin(input [5:0] a);
+    begin
+        rd_addr = a;
+        @(negedge clk);
+        @(negedge clk);
+        bin = rd_data;
+    end
+endtask
+```
+
+After a reset, and after every `clear`, the meter is busy clearing its bins one per clock; wait until `busy` falls before the first pulse.
+
+**The plan for your testbench.** Build the meter with 64 bins (`BIN_ADDR_WIDTH` 6), 4 start times and OFFSET 3, and wait for `busy` to fall. Story 1: two starts 5 clocks apart, then two stops 20 and 23 clocks after the first start: bins 23 and 21 must hold one each, the count 2, the minimum 21 and the maximum 23. Story 2: after a clear, the same latency three times: its bin must count 3. Story 3: a latency of 100 clocks must land in bin 63, not in bin 39, and the maximum must be 103. Story 4: a stop with nothing waiting counts as missed and nothing else; a start followed by a flush and then a stop counts as missed again.
+
+## Summary
+
+- Latency here is first in, first out: start of frame to start of frame, which trading firms measure wire to wire.
+- A meter counts clocks, keeps each start time in a small FIFO, and pairs each stop with the oldest start.
+- A histogram of one bin per clock, updated by read, add one, write back, keeps any number of packets in fixed memory.
+- The pairing holds only if every start gets one stop: mark only real requests and replies, and count what was missed.
+
+:::quiz
+The baseline core's 1500-byte echoes take 36321 ns. In which bin does each land, at 8 ns per bin and OFFSET 0, and would a meter with 4096 bins tell them apart from a 2-second delay?
+:::answer
+Bin 4540 (36321 / 8, rounded down to the clock). With 4096 bins it lands in the last bin, 4095, with everything longer, a 2-second delay included; only the maximum still tells them apart.
+:::
+
+@@ task
+Finish `latency_meter`. The starter has the ports, the clock counter, the memory of start times with its pointers, the histogram's block RAM with its read, write and clearing, and the counters. Write the latency, and what a start, a stop and a flush do.
+
+## The design
+
+Module `latency_meter`:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `TIME_WIDTH` | 16 | bits of the clock counter and of every measurement |
+| `BIN_ADDR_WIDTH` | 13 | the histogram has 2**`BIN_ADDR_WIDTH` bins, one per clock |
+| `BIN_WIDTH` | 32 | bits of each bin's count |
+| `STAMP_ADDR_WIDTH` | 4 | up to 2**`STAMP_ADDR_WIDTH` starts wait for their stops |
+| `OFFSET` | 0 | clocks added to every measurement |
+
+| Port | Direction | Meaning |
+|---|---|---|
+| `clk`, `rst` | in | clock, synchronous reset |
+| `start`, `stop` | in | one clock each: a request's mark, its reply's mark |
+| `flush` | in | one clock: forget every start still waiting |
+| `clear`, `busy` | in, out | empty the histogram and the counters; busy while clearing |
+| `rd_addr`, `rd_data` | in, out | any bin's count, one clock after its address |
+| `count`, `min`, `max`, `missed` | out | measurements, smallest and largest, missed pairs |
+
+1. `latency` is `time_reg` minus the start time at `rd_ptr_reg`, plus `OFFSET`.
+2. While `busy` is high, or in the clock of `clear`, starts, stops and flushes are ignored.
+3. A start writes `time_reg` into the memory and moves `wr_ptr_reg` on; with the memory full it counts one missed instead.
+4. A flush moves `rd_ptr_reg` to `wr_ptr_reg`. A stop in the same clock is ignored.
+5. A stop with nothing waiting counts one missed. Otherwise it moves `rd_ptr_reg` on, raises `valid_1_next`, sets `bin_1_next` to `latency`, or to the last bin when `latency` is past it, adds one to the count, and updates the minimum and the maximum.
+6. Write these as `_next` values in the `else` branch of the `always @*` block; the starter's defaults hold everything else.
+
+Why this module: stage 11 makes the core faster, and needs a meter on the board to show how much.
+
+## The testbench
+
+Module `tb`. Drive the pulses yourself, so that you know every answer. The planted bugs are:
+
+- a meter that pairs a stop with the newest start instead of the oldest
+- a meter that writes 1 into a bin instead of adding one to it
+- a meter whose latencies past the last bin wrap around into the low bins
+- a meter that pairs a stop with whatever the memory holds when no start is waiting
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// Latency meter: time from each start pulse to its stop pulse, in clocks, kept as a histogram
+// of one bin per clock, with the count, the minimum and the maximum. Starts wait in a small
+// memory of time stamps, so several requests may be on their way before the first reply; each
+// stop belongs to the oldest start still waiting. flush forgets the waiting starts.
+module latency_meter #(
+    parameter TIME_WIDTH = 16,
+    parameter BIN_ADDR_WIDTH = 13,
+    parameter BIN_WIDTH = 32,
+    parameter STAMP_ADDR_WIDTH = 4,
+    parameter OFFSET = 0
+) (
+    input  wire                      clk,
+    input  wire                      rst,
+
+    input  wire                      start,
+    input  wire                      stop,
+    input  wire                      flush,
+
+    input  wire                      clear,
+    output wire                      busy,
+
+    input  wire [BIN_ADDR_WIDTH-1:0] rd_addr,
+    output wire [BIN_WIDTH-1:0]      rd_data,
+
+    output wire [31:0]               count,
+    output wire [TIME_WIDTH-1:0]     min,
+    output wire [TIME_WIDTH-1:0]     max,
+    output wire [31:0]               missed
+);
+
+localparam BINS = 2**BIN_ADDR_WIDTH;
+
+reg [TIME_WIDTH-1:0] time_reg = 0;
+
+// time stamps of the starts still waiting for their stops
+reg [TIME_WIDTH-1:0] stamp_mem [(2**STAMP_ADDR_WIDTH)-1:0];
+reg [STAMP_ADDR_WIDTH:0] wr_ptr_reg = 0, wr_ptr_next;
+reg [STAMP_ADDR_WIDTH:0] rd_ptr_reg = 0, rd_ptr_next;
+reg stamp_wr;
+
+wire empty = wr_ptr_reg == rd_ptr_reg;
+wire full = wr_ptr_reg == (rd_ptr_reg ^ {1'b1, {STAMP_ADDR_WIDTH{1'b0}}});
+
+// the histogram: one bin per clock, the last bin for everything longer
+reg [BIN_WIDTH-1:0] hist_mem [BINS-1:0];
+reg [BIN_WIDTH-1:0] hist_old_reg = 0;
+reg [BIN_WIDTH-1:0] rd_data_reg = 0;
+
+reg clear_reg = 1'b1, clear_next;
+reg [BIN_ADDR_WIDTH-1:0] clear_ptr_reg = 0, clear_ptr_next;
+
+// read, add one, write back: three clocks per measurement
+reg valid_1_reg = 1'b0, valid_1_next;
+reg [BIN_ADDR_WIDTH-1:0] bin_1_reg = 0, bin_1_next;
+reg valid_2_reg = 1'b0;
+reg [BIN_ADDR_WIDTH-1:0] bin_2_reg = 0;
+
+reg [31:0] count_reg = 0, count_next;
+reg [TIME_WIDTH-1:0] min_reg = {TIME_WIDTH{1'b1}}, min_next;
+reg [TIME_WIDTH-1:0] max_reg = 0, max_next;
+reg [31:0] missed_reg = 0, missed_next;
+
+// your code: the latency of the stop in this clock
+
+assign busy = clear_reg;
+assign rd_data = rd_data_reg;
+assign count = count_reg;
+assign min = min_reg;
+assign max = max_reg;
+assign missed = missed_reg;
+
+always @* begin
+    wr_ptr_next = wr_ptr_reg;
+    rd_ptr_next = rd_ptr_reg;
+    stamp_wr = 1'b0;
+    clear_next = clear_reg;
+    clear_ptr_next = clear_ptr_reg;
+    valid_1_next = 1'b0;
+    bin_1_next = bin_1_reg;
+    count_next = count_reg;
+    min_next = min_reg;
+    max_next = max_reg;
+    missed_next = missed_reg;
+
+    if (clear_reg) begin
+        // one bin per clock; starts and stops meanwhile are not counted
+        clear_ptr_next = clear_ptr_reg + 1;
+        if (clear_ptr_reg == BINS-1) begin
+            clear_next = 1'b0;
+        end
+    end else if (clear) begin
+        clear_next = 1'b1;
+        clear_ptr_next = 0;
+        wr_ptr_next = 0;
+        rd_ptr_next = 0;
+        count_next = 0;
+        min_next = {TIME_WIDTH{1'b1}};
+        max_next = 0;
+        missed_next = 0;
+    end else begin
+        // your code: starts, a flush, stops
+    end
+end
+
+always @(posedge clk) begin
+    if (stamp_wr) begin
+        stamp_mem[wr_ptr_reg[STAMP_ADDR_WIDTH-1:0]] <= time_reg;
+    end
+end
+
+always @(posedge clk) begin
+    hist_old_reg <= hist_mem[bin_1_reg];
+    if (clear_reg) begin
+        hist_mem[clear_ptr_reg] <= 0;
+    end else if (valid_2_reg) begin
+        hist_mem[bin_2_reg] <= hist_old_reg + 1;
+    end
+end
+
+always @(posedge clk) begin
+    rd_data_reg <= hist_mem[rd_addr];
+end
+
+always @(posedge clk) begin
+    time_reg <= time_reg + 1;
+    wr_ptr_reg <= wr_ptr_next;
+    rd_ptr_reg <= rd_ptr_next;
+    clear_reg <= clear_next;
+    clear_ptr_reg <= clear_ptr_next;
+    valid_1_reg <= valid_1_next;
+    bin_1_reg <= bin_1_next;
+    valid_2_reg <= valid_1_reg;
+    bin_2_reg <= bin_1_reg;
+    count_reg <= count_next;
+    min_reg <= min_next;
+    max_reg <= max_next;
+    missed_reg <= missed_next;
+
+    if (rst) begin
+        wr_ptr_reg <= 0;
+        rd_ptr_reg <= 0;
+        clear_reg <= 1'b1;
+        clear_ptr_reg <= 0;
+        valid_1_reg <= 1'b0;
+        valid_2_reg <= 1'b0;
+        count_reg <= 0;
+        min_reg <= {TIME_WIDTH{1'b1}};
+        max_reg <= 0;
+        missed_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// Latency meter: time from each start pulse to its stop pulse, in clocks, kept as a histogram
+// of one bin per clock, with the count, the minimum and the maximum. Starts wait in a small
+// memory of time stamps, so several requests may be on their way before the first reply; each
+// stop belongs to the oldest start still waiting. flush forgets the waiting starts.
+module latency_meter #(
+    parameter TIME_WIDTH = 16,
+    parameter BIN_ADDR_WIDTH = 13,
+    parameter BIN_WIDTH = 32,
+    parameter STAMP_ADDR_WIDTH = 4,
+    parameter OFFSET = 0
+) (
+    input  wire                      clk,
+    input  wire                      rst,
+
+    input  wire                      start,
+    input  wire                      stop,
+    input  wire                      flush,
+
+    input  wire                      clear,
+    output wire                      busy,
+
+    input  wire [BIN_ADDR_WIDTH-1:0] rd_addr,
+    output wire [BIN_WIDTH-1:0]      rd_data,
+
+    output wire [31:0]               count,
+    output wire [TIME_WIDTH-1:0]     min,
+    output wire [TIME_WIDTH-1:0]     max,
+    output wire [31:0]               missed
+);
+
+localparam BINS = 2**BIN_ADDR_WIDTH;
+
+reg [TIME_WIDTH-1:0] time_reg = 0;
+
+// time stamps of the starts still waiting for their stops
+reg [TIME_WIDTH-1:0] stamp_mem [(2**STAMP_ADDR_WIDTH)-1:0];
+reg [STAMP_ADDR_WIDTH:0] wr_ptr_reg = 0, wr_ptr_next;
+reg [STAMP_ADDR_WIDTH:0] rd_ptr_reg = 0, rd_ptr_next;
+reg stamp_wr;
+
+wire empty = wr_ptr_reg == rd_ptr_reg;
+wire full = wr_ptr_reg == (rd_ptr_reg ^ {1'b1, {STAMP_ADDR_WIDTH{1'b0}}});
+
+// the histogram: one bin per clock, the last bin for everything longer
+reg [BIN_WIDTH-1:0] hist_mem [BINS-1:0];
+reg [BIN_WIDTH-1:0] hist_old_reg = 0;
+reg [BIN_WIDTH-1:0] rd_data_reg = 0;
+
+reg clear_reg = 1'b1, clear_next;
+reg [BIN_ADDR_WIDTH-1:0] clear_ptr_reg = 0, clear_ptr_next;
+
+// read, add one, write back: three clocks per measurement
+reg valid_1_reg = 1'b0, valid_1_next;
+reg [BIN_ADDR_WIDTH-1:0] bin_1_reg = 0, bin_1_next;
+reg valid_2_reg = 1'b0;
+reg [BIN_ADDR_WIDTH-1:0] bin_2_reg = 0;
+
+reg [31:0] count_reg = 0, count_next;
+reg [TIME_WIDTH-1:0] min_reg = {TIME_WIDTH{1'b1}}, min_next;
+reg [TIME_WIDTH-1:0] max_reg = 0, max_next;
+reg [31:0] missed_reg = 0, missed_next;
+
+wire [TIME_WIDTH-1:0] latency = time_reg - stamp_mem[rd_ptr_reg[STAMP_ADDR_WIDTH-1:0]] + OFFSET;
+
+assign busy = clear_reg;
+assign rd_data = rd_data_reg;
+assign count = count_reg;
+assign min = min_reg;
+assign max = max_reg;
+assign missed = missed_reg;
+
+always @* begin
+    wr_ptr_next = wr_ptr_reg;
+    rd_ptr_next = rd_ptr_reg;
+    stamp_wr = 1'b0;
+    clear_next = clear_reg;
+    clear_ptr_next = clear_ptr_reg;
+    valid_1_next = 1'b0;
+    bin_1_next = bin_1_reg;
+    count_next = count_reg;
+    min_next = min_reg;
+    max_next = max_reg;
+    missed_next = missed_reg;
+
+    if (clear_reg) begin
+        // one bin per clock; starts and stops meanwhile are not counted
+        clear_ptr_next = clear_ptr_reg + 1;
+        if (clear_ptr_reg == BINS-1) begin
+            clear_next = 1'b0;
+        end
+    end else if (clear) begin
+        clear_next = 1'b1;
+        clear_ptr_next = 0;
+        wr_ptr_next = 0;
+        rd_ptr_next = 0;
+        count_next = 0;
+        min_next = {TIME_WIDTH{1'b1}};
+        max_next = 0;
+        missed_next = 0;
+    end else begin
+        if (start) begin
+            if (full) begin
+                missed_next = missed_next + 1;
+            end else begin
+                stamp_wr = 1'b1;
+                wr_ptr_next = wr_ptr_reg + 1;
+            end
+        end
+        if (flush) begin
+            // starts that will get no stop: forget them, keep the histogram
+            rd_ptr_next = wr_ptr_reg;
+        end else if (stop) begin
+            if (empty) begin
+                missed_next = missed_next + 1;
+            end else begin
+                rd_ptr_next = rd_ptr_reg + 1;
+                valid_1_next = 1'b1;
+                bin_1_next = latency >= BINS ? BINS-1 : latency;
+                count_next = count_reg + 1;
+                if (latency < min_reg) begin
+                    min_next = latency;
+                end
+                if (latency > max_reg) begin
+                    max_next = latency;
+                end
+            end
+        end
+    end
+end
+
+always @(posedge clk) begin
+    if (stamp_wr) begin
+        stamp_mem[wr_ptr_reg[STAMP_ADDR_WIDTH-1:0]] <= time_reg;
+    end
+end
+
+always @(posedge clk) begin
+    hist_old_reg <= hist_mem[bin_1_reg];
+    if (clear_reg) begin
+        hist_mem[clear_ptr_reg] <= 0;
+    end else if (valid_2_reg) begin
+        hist_mem[bin_2_reg] <= hist_old_reg + 1;
+    end
+end
+
+always @(posedge clk) begin
+    rd_data_reg <= hist_mem[rd_addr];
+end
+
+always @(posedge clk) begin
+    time_reg <= time_reg + 1;
+    wr_ptr_reg <= wr_ptr_next;
+    rd_ptr_reg <= rd_ptr_next;
+    clear_reg <= clear_next;
+    clear_ptr_reg <= clear_ptr_next;
+    valid_1_reg <= valid_1_next;
+    bin_1_reg <= bin_1_next;
+    valid_2_reg <= valid_1_reg;
+    bin_2_reg <= bin_1_reg;
+    count_reg <= count_next;
+    min_reg <= min_next;
+    max_reg <= max_next;
+    missed_reg <= missed_next;
+
+    if (rst) begin
+        wr_ptr_reg <= 0;
+        rd_ptr_reg <= 0;
+        clear_reg <= 1'b1;
+        clear_ptr_reg <= 0;
+        valid_1_reg <= 1'b0;
+        valid_2_reg <= 1'b0;
+        count_reg <= 0;
+        min_reg <= {TIME_WIDTH{1'b1}};
+        max_reg <= 0;
+        missed_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg clk = 1'b0;
+reg rst = 1'b1;
+always #4 clk = ~clk;
+
+reg        start = 1'b0, stop = 1'b0, flush = 1'b0, clear = 1'b0;
+reg  [5:0] rd_addr = 6'd0;
+wire [31:0] rd_data, count, missed;
+wire [15:0] min, max;
+wire        busy;
+
+// 64 bins of one clock; every measurement gets 3 clocks added
+latency_meter #(
+    .TIME_WIDTH(16),
+    .BIN_ADDR_WIDTH(6),
+    .BIN_WIDTH(32),
+    .STAMP_ADDR_WIDTH(2),
+    .OFFSET(3)
+) dut (
+    .clk(clk), .rst(rst),
+    .start(start), .stop(stop), .flush(flush),
+    .clear(clear), .busy(busy),
+    .rd_addr(rd_addr), .rd_data(rd_data),
+    .count(count), .min(min), .max(max), .missed(missed)
+);
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+end
+
+integer errors = 0;
+
+task check(input bad, input [8*64-1:0] what);
+    begin
+        if (bad) begin
+            errors = errors + 1;
+            if (errors <= 6) $display("t=%0t: %0s", $time, what);
+        end
+    end
+endtask
+
+// one-clock pulses, set on the falling edge
+task pulse_start;
+    begin
+        start = 1'b1;
+        @(negedge clk);
+        start = 1'b0;
+    end
+endtask
+
+task pulse_stop;
+    begin
+        stop = 1'b1;
+        @(negedge clk);
+        stop = 1'b0;
+    end
+endtask
+
+task wait_clocks(input integer n);
+    begin
+        repeat (n) @(negedge clk);
+    end
+endtask
+
+// a bin's count: the address on one falling edge, the data one clock later
+reg [31:0] bin;
+task read_bin(input [5:0] a);
+    begin
+        rd_addr = a;
+        @(negedge clk);
+        @(negedge clk);
+        bin = rd_data;
+    end
+endtask
+
+task clear_all;
+    begin
+        clear = 1'b1;
+        @(negedge clk);
+        clear = 1'b0;
+        @(negedge clk);
+        while (busy) @(negedge clk);
+    end
+endtask
+
+initial begin
+    wait_clocks(3);
+    rst = 1'b0;
+    @(negedge clk);
+    while (busy) @(negedge clk);
+
+    // Story 1: two requests on their way at once. The first stop belongs to the first start:
+    // 20 clocks apart (bin 23), then the second, 18 apart (bin 21). Paired the wrong way round,
+    // the bins would be 18 + 3 and 20 + 3 crossed.
+    pulse_start;            // the start pulse sits on edge A
+    wait_clocks(4);
+    pulse_start;            // edge A + 5
+    wait_clocks(14);
+    pulse_stop;             // edge A + 20
+    wait_clocks(2);
+    pulse_stop;             // edge A + 23
+    wait_clocks(4);
+    read_bin(6'd23);
+    check(bin !== 32'd1, "the first stop is not paired with the oldest start (bin 23)");
+    read_bin(6'd21);
+    check(bin !== 32'd1, "the second stop is not paired with the newer start (bin 21)");
+    check(count !== 32'd2 || min !== 16'd21 || max !== 16'd23, "count, min or max wrong after story 1");
+
+    // Story 2: the same latency three times: the bin must count to 3, not stay at 1.
+    clear_all;
+    repeat (3) begin
+        pulse_start;
+        wait_clocks(9);
+        pulse_stop;         // 10 clocks after its start: bin 13
+        wait_clocks(5);
+    end
+    read_bin(6'd13);
+    check(bin !== 32'd3, "a bin hit three times does not count 3");
+
+    // Story 3: a latency past the last bin (100 clocks) lands in the last bin, 63.
+    clear_all;
+    pulse_start;
+    wait_clocks(99);
+    pulse_stop;
+    wait_clocks(4);
+    read_bin(6'd63);
+    check(bin !== 32'd1, "a latency past the last bin is not counted in the last bin");
+    read_bin(6'd39);        // 103 mod 64: where a wrapped latency would land
+    check(bin !== 32'd0, "a latency past the last bin wrapped into a low bin");
+    check(max !== 16'd103, "max is not the true latency");
+
+    // Story 4: a stop with no start waiting is not a measurement: it counts as missed.
+    clear_all;
+    pulse_stop;
+    wait_clocks(4);
+    check(count !== 32'd0 || missed !== 32'd1, "a stop with no start is not counted as missed");
+    // and a flush forgets a start that will get no stop
+    pulse_start;
+    flush = 1'b1;
+    @(negedge clk);
+    flush = 1'b0;
+    pulse_stop;
+    wait_clocks(4);
+    check(count !== 32'd0 || missed !== 32'd2, "a flushed start is still paired");
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The memory of start times is the FIFO of [[06-sync-fifo]], written inside the meter. Its read is not registered: the oldest start time is needed in the same clock as the stop, and a memory of 16 entries is built from LUTs, which can be read that way. The histogram, 8192 bins of 32 bits, goes into block RAM, which is why its update takes three clocks.
+
+The first story of the model testbench is the one that matters most on the board: two requests on their way at once, the case of back-to-back traffic. A meter that pairs the wrong way round still counts two measurements with plausible values, so only checking the two bins one by one shows the fault.
+
+> **For advanced readers:** the meter sees each mark one clock after the frame's byte passes. On the board, OFFSET takes off the fixed distance from the pins to the marks, and that distance is measured in simulation against a testbench that timestamps the pins, as the one of [[06-latency-sim]] did.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+// Reference testbench for latency_meter: two instances with different parameters, directed
+// cases for each planted bug, then random starts and stops checked against a model that keeps
+// its own list of time stamps and its own histogram.
+module tb;
+
+reg clk = 1'b0;
+reg rst = 1'b1;
+always #4 clk = ~clk;
+
+reg start = 1'b0, stop = 1'b0, flush = 1'b0, clear = 1'b0;
+reg [5:0] rd_addr = 6'd0;
+wire [31:0] a_rd_data, a_count, a_missed, b_rd_data, b_count, b_missed;
+wire [15:0] a_min, a_max, b_min, b_max;
+wire a_busy, b_busy;
+
+latency_meter #(.TIME_WIDTH(16), .BIN_ADDR_WIDTH(6), .BIN_WIDTH(32), .STAMP_ADDR_WIDTH(2), .OFFSET(3)) dut (
+    .clk(clk), .rst(rst), .start(start), .stop(stop), .flush(flush), .clear(clear), .busy(a_busy),
+    .rd_addr(rd_addr), .rd_data(a_rd_data), .count(a_count), .min(a_min), .max(a_max), .missed(a_missed));
+
+latency_meter #(.TIME_WIDTH(12), .BIN_ADDR_WIDTH(4), .BIN_WIDTH(16), .STAMP_ADDR_WIDTH(3), .OFFSET(0)) dut_b (
+    .clk(clk), .rst(rst), .start(start), .stop(stop), .flush(flush), .clear(clear), .busy(b_busy),
+    .rd_addr(rd_addr[3:0]), .rd_data(b_rd_data[15:0]), .count(b_count), .min(b_min[11:0]), .max(b_max[11:0]),
+    .missed(b_missed));
+assign b_rd_data[31:16] = 16'd0;
+assign b_min[15:12] = 4'd0;
+assign b_max[15:12] = 4'd0;
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+end
+
+integer errors = 0;
+integer now = 0;               // clocks since the meters left reset or clearing
+always @(posedge clk) now <= now + 1;
+
+// ---- the model: one per instance -------------------------------------------------------
+// m = 0: 64 bins, 4 stamps, offset 3; m = 1: 16 bins, 8 stamps, offset 0
+integer stamps [0:1][0:15];
+integer n_stamps [0:1];
+integer hist [0:1][0:63];
+integer m_count [0:1], m_min [0:1], m_max [0:1], m_missed [0:1];
+integer bins_of [0:1], depth_of [0:1], offset_of [0:1];
+integer i, m, lat;
+integer ii, mm;    // the model's own loop variables: the compare task waits across edges
+
+initial begin
+    bins_of[0] = 64; depth_of[0] = 4; offset_of[0] = 3;
+    bins_of[1] = 16; depth_of[1] = 8; offset_of[1] = 0;
+end
+
+task model_clear;
+    begin
+        for (m = 0; m < 2; m = m + 1) begin
+            n_stamps[m] = 0;
+            m_count[m] = 0;
+            m_min[m] = 65535;
+            m_max[m] = 0;
+            m_missed[m] = 0;
+            for (i = 0; i < 64; i = i + 1) hist[m][i] = 0;
+        end
+    end
+endtask
+
+// what each meter does with the start, stop and flush of this clock edge (sampled at posedge)
+always @(posedge clk) begin
+    if (!rst && !a_busy && !clear) begin
+        for (mm = 0; mm < 2; mm = mm + 1) begin
+            if (start) begin
+                if (n_stamps[mm] == depth_of[mm]) begin
+                    m_missed[mm] = m_missed[mm] + 1;
+                end else begin
+                    stamps[mm][n_stamps[mm]] = now;
+                    n_stamps[mm] = n_stamps[mm] + 1;
+                end
+            end
+            if (flush) begin
+                n_stamps[mm] = 0;
+            end else if (stop) begin
+                if (n_stamps[mm] == 0) begin
+                    m_missed[mm] = m_missed[mm] + 1;
+                end else begin
+                    lat = now - stamps[mm][0] + offset_of[mm];
+                    for (ii = 0; ii < 15; ii = ii + 1) stamps[mm][ii] = stamps[mm][ii + 1];
+                    n_stamps[mm] = n_stamps[mm] - 1;
+                    hist[mm][(lat >= bins_of[mm]) ? bins_of[mm] - 1 : lat] = hist[mm][(lat >= bins_of[mm]) ? bins_of[mm] - 1 : lat] + 1;
+                    m_count[mm] = m_count[mm] + 1;
+                    if (lat < m_min[mm]) m_min[mm] = lat;
+                    if (lat > m_max[mm]) m_max[mm] = lat;
+                end
+            end
+        end
+    end
+end
+
+// ---- driving --------------------------------------------------------------------------
+task pulse(input s, input p, input f);
+    begin
+        start = s;
+        stop = p;
+        flush = f;
+        @(negedge clk);
+        start = 1'b0;
+        stop = 1'b0;
+        flush = 1'b0;
+    end
+endtask
+
+task idle(input integer n);
+    begin
+        repeat (n) @(negedge clk);
+    end
+endtask
+
+task do_clear;
+    begin
+        clear = 1'b1;
+        @(negedge clk);
+        clear = 1'b0;
+        model_clear;
+        @(negedge clk);
+        while (a_busy || b_busy) @(negedge clk);
+    end
+endtask
+
+// compare every bin and every counter with the model
+reg [31:0] got;
+integer shown;
+task compare(input [8*24-1:0] where);
+    begin
+        idle(4);
+        shown = 0;
+        for (m = 0; m < 2; m = m + 1) begin
+            for (i = 0; i < bins_of[m]; i = i + 1) begin
+                rd_addr = i;
+                @(negedge clk);
+                @(negedge clk);
+                got = m ? b_rd_data : a_rd_data;
+                if (got !== hist[m][i]) begin
+                    errors = errors + 1;
+                    if (shown < 6) $display("%0s: meter %0d bin %0d holds %0d, expected %0d", where, m, i, got, hist[m][i]);
+                    shown = shown + 1;
+                end
+            end
+        end
+        if (a_count !== m_count[0] || a_missed !== m_missed[0] || (m_count[0] && (a_min !== m_min[0] || a_max !== m_max[0]))) begin
+            errors = errors + 1;
+            $display("%0s: meter 0 count %0d min %0d max %0d missed %0d, expected %0d %0d %0d %0d", where,
+                     a_count, a_min, a_max, a_missed, m_count[0], m_min[0], m_max[0], m_missed[0]);
+        end
+        if (b_count !== m_count[1] || b_missed !== m_missed[1] || (m_count[1] && (b_min !== m_min[1] || b_max !== m_max[1]))) begin
+            errors = errors + 1;
+            $display("%0s: meter 1 count %0d min %0d max %0d missed %0d, expected %0d %0d %0d %0d", where,
+                     b_count, b_min, b_max, b_missed, m_count[1], m_min[1], m_max[1], m_missed[1]);
+        end
+    end
+endtask
+
+integer seed = 11;
+integer k, gap, outstanding, gap_stop;
+
+initial begin
+    model_clear;
+    idle(3);
+    rst = 1'b0;
+    @(negedge clk);
+    while (a_busy || b_busy) @(negedge clk);
+
+    // two on their way: stops pair with the oldest start
+    pulse(1, 0, 0); idle(4); pulse(1, 0, 0); idle(14); pulse(0, 1, 0); idle(2); pulse(0, 1, 0);
+    compare("two in flight");
+    // the same latency many times
+    do_clear;
+    repeat (5) begin
+        pulse(1, 0, 0); idle(6); pulse(0, 1, 0); idle(4);
+    end
+    compare("repeated latency");
+    // past the last bin, in both meters (16 and 64 bins)
+    do_clear;
+    pulse(1, 0, 0); idle(120); pulse(0, 1, 0);
+    pulse(1, 0, 0); idle(30); pulse(0, 1, 0);
+    compare("past the last bin");
+    // stops with nothing waiting, starts beyond the stamp memory, a flush
+    do_clear;
+    pulse(0, 1, 0); idle(3);
+    repeat (10) pulse(1, 0, 0);
+    idle(5);
+    repeat (3) begin
+        pulse(0, 1, 0); idle(3);
+    end
+    pulse(0, 0, 1);
+    pulse(0, 1, 0);
+    idle(3);
+    compare("missed and flushed");
+    // a start and a stop in the same clock
+    do_clear;
+    pulse(1, 0, 0); idle(7); pulse(1, 1, 0); idle(5); pulse(0, 1, 0);
+    compare("start and stop together");
+
+    // random: up to the stamp memory's depth in flight, stops at least 3 clocks apart
+    do_clear;
+    outstanding = 0;
+    gap_stop = 0;
+    for (k = 0; k < 600; k = k + 1) begin
+        gap = $random(seed) & 7;
+        idle(gap);
+        if (outstanding < 3 && ($random(seed) & 1)) begin
+            pulse(1, 0, 0);
+            outstanding = outstanding + 1;
+        end else if (outstanding > 0) begin
+            pulse(0, 1, 0);
+            idle(2);
+            outstanding = outstanding - 1;
+        end
+    end
+    while (outstanding > 0) begin
+        idle(3);
+        pulse(0, 1, 0);
+        outstanding = outstanding - 1;
+    end
+    compare("random");
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ mutant A stop is paired with the newest start instead of the oldest
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// Latency meter: time from each start pulse to its stop pulse, in clocks, kept as a histogram
+// of one bin per clock, with the count, the minimum and the maximum. Starts wait in a small
+// memory of time stamps, so several requests may be on their way before the first reply; each
+// stop belongs to the oldest start still waiting. flush forgets the waiting starts.
+module latency_meter #(
+    parameter TIME_WIDTH = 16,
+    parameter BIN_ADDR_WIDTH = 13,
+    parameter BIN_WIDTH = 32,
+    parameter STAMP_ADDR_WIDTH = 4,
+    parameter OFFSET = 0
+) (
+    input  wire                      clk,
+    input  wire                      rst,
+
+    input  wire                      start,
+    input  wire                      stop,
+    input  wire                      flush,
+
+    input  wire                      clear,
+    output wire                      busy,
+
+    input  wire [BIN_ADDR_WIDTH-1:0] rd_addr,
+    output wire [BIN_WIDTH-1:0]      rd_data,
+
+    output wire [31:0]               count,
+    output wire [TIME_WIDTH-1:0]     min,
+    output wire [TIME_WIDTH-1:0]     max,
+    output wire [31:0]               missed
+);
+
+localparam BINS = 2**BIN_ADDR_WIDTH;
+
+reg [TIME_WIDTH-1:0] time_reg = 0;
+
+// time stamps of the starts still waiting for their stops
+reg [TIME_WIDTH-1:0] stamp_mem [(2**STAMP_ADDR_WIDTH)-1:0];
+reg [STAMP_ADDR_WIDTH:0] wr_ptr_reg = 0, wr_ptr_next;
+reg [STAMP_ADDR_WIDTH:0] rd_ptr_reg = 0, rd_ptr_next;
+reg stamp_wr;
+
+wire empty = wr_ptr_reg == rd_ptr_reg;
+wire full = wr_ptr_reg == (rd_ptr_reg ^ {1'b1, {STAMP_ADDR_WIDTH{1'b0}}});
+
+// the histogram: one bin per clock, the last bin for everything longer
+reg [BIN_WIDTH-1:0] hist_mem [BINS-1:0];
+reg [BIN_WIDTH-1:0] hist_old_reg = 0;
+reg [BIN_WIDTH-1:0] rd_data_reg = 0;
+
+reg clear_reg = 1'b1, clear_next;
+reg [BIN_ADDR_WIDTH-1:0] clear_ptr_reg = 0, clear_ptr_next;
+
+// read, add one, write back: three clocks per measurement
+reg valid_1_reg = 1'b0, valid_1_next;
+reg [BIN_ADDR_WIDTH-1:0] bin_1_reg = 0, bin_1_next;
+reg valid_2_reg = 1'b0;
+reg [BIN_ADDR_WIDTH-1:0] bin_2_reg = 0;
+
+reg [31:0] count_reg = 0, count_next;
+reg [TIME_WIDTH-1:0] min_reg = {TIME_WIDTH{1'b1}}, min_next;
+reg [TIME_WIDTH-1:0] max_reg = 0, max_next;
+reg [31:0] missed_reg = 0, missed_next;
+
+wire [TIME_WIDTH-1:0] latency = time_reg - stamp_mem[wr_ptr_reg[STAMP_ADDR_WIDTH-1:0] - 1] + OFFSET;
+
+assign busy = clear_reg;
+assign rd_data = rd_data_reg;
+assign count = count_reg;
+assign min = min_reg;
+assign max = max_reg;
+assign missed = missed_reg;
+
+always @* begin
+    wr_ptr_next = wr_ptr_reg;
+    rd_ptr_next = rd_ptr_reg;
+    stamp_wr = 1'b0;
+    clear_next = clear_reg;
+    clear_ptr_next = clear_ptr_reg;
+    valid_1_next = 1'b0;
+    bin_1_next = bin_1_reg;
+    count_next = count_reg;
+    min_next = min_reg;
+    max_next = max_reg;
+    missed_next = missed_reg;
+
+    if (clear_reg) begin
+        // one bin per clock; starts and stops meanwhile are not counted
+        clear_ptr_next = clear_ptr_reg + 1;
+        if (clear_ptr_reg == BINS-1) begin
+            clear_next = 1'b0;
+        end
+    end else if (clear) begin
+        clear_next = 1'b1;
+        clear_ptr_next = 0;
+        wr_ptr_next = 0;
+        rd_ptr_next = 0;
+        count_next = 0;
+        min_next = {TIME_WIDTH{1'b1}};
+        max_next = 0;
+        missed_next = 0;
+    end else begin
+        if (start) begin
+            if (full) begin
+                missed_next = missed_next + 1;
+            end else begin
+                stamp_wr = 1'b1;
+                wr_ptr_next = wr_ptr_reg + 1;
+            end
+        end
+        if (flush) begin
+            // starts that will get no stop: forget them, keep the histogram
+            rd_ptr_next = wr_ptr_reg;
+        end else if (stop) begin
+            if (empty) begin
+                missed_next = missed_next + 1;
+            end else begin
+                rd_ptr_next = rd_ptr_reg + 1;
+                valid_1_next = 1'b1;
+                bin_1_next = latency >= BINS ? BINS-1 : latency;
+                count_next = count_reg + 1;
+                if (latency < min_reg) begin
+                    min_next = latency;
+                end
+                if (latency > max_reg) begin
+                    max_next = latency;
+                end
+            end
+        end
+    end
+end
+
+always @(posedge clk) begin
+    if (stamp_wr) begin
+        stamp_mem[wr_ptr_reg[STAMP_ADDR_WIDTH-1:0]] <= time_reg;
+    end
+end
+
+always @(posedge clk) begin
+    hist_old_reg <= hist_mem[bin_1_reg];
+    if (clear_reg) begin
+        hist_mem[clear_ptr_reg] <= 0;
+    end else if (valid_2_reg) begin
+        hist_mem[bin_2_reg] <= hist_old_reg + 1;
+    end
+end
+
+always @(posedge clk) begin
+    rd_data_reg <= hist_mem[rd_addr];
+end
+
+always @(posedge clk) begin
+    time_reg <= time_reg + 1;
+    wr_ptr_reg <= wr_ptr_next;
+    rd_ptr_reg <= rd_ptr_next;
+    clear_reg <= clear_next;
+    clear_ptr_reg <= clear_ptr_next;
+    valid_1_reg <= valid_1_next;
+    bin_1_reg <= bin_1_next;
+    valid_2_reg <= valid_1_reg;
+    bin_2_reg <= bin_1_reg;
+    count_reg <= count_next;
+    min_reg <= min_next;
+    max_reg <= max_next;
+    missed_reg <= missed_next;
+
+    if (rst) begin
+        wr_ptr_reg <= 0;
+        rd_ptr_reg <= 0;
+        clear_reg <= 1'b1;
+        clear_ptr_reg <= 0;
+        valid_1_reg <= 1'b0;
+        valid_2_reg <= 1'b0;
+        count_reg <= 0;
+        min_reg <= {TIME_WIDTH{1'b1}};
+        max_reg <= 0;
+        missed_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant A bin is written with 1 instead of its count plus one
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// Latency meter: time from each start pulse to its stop pulse, in clocks, kept as a histogram
+// of one bin per clock, with the count, the minimum and the maximum. Starts wait in a small
+// memory of time stamps, so several requests may be on their way before the first reply; each
+// stop belongs to the oldest start still waiting. flush forgets the waiting starts.
+module latency_meter #(
+    parameter TIME_WIDTH = 16,
+    parameter BIN_ADDR_WIDTH = 13,
+    parameter BIN_WIDTH = 32,
+    parameter STAMP_ADDR_WIDTH = 4,
+    parameter OFFSET = 0
+) (
+    input  wire                      clk,
+    input  wire                      rst,
+
+    input  wire                      start,
+    input  wire                      stop,
+    input  wire                      flush,
+
+    input  wire                      clear,
+    output wire                      busy,
+
+    input  wire [BIN_ADDR_WIDTH-1:0] rd_addr,
+    output wire [BIN_WIDTH-1:0]      rd_data,
+
+    output wire [31:0]               count,
+    output wire [TIME_WIDTH-1:0]     min,
+    output wire [TIME_WIDTH-1:0]     max,
+    output wire [31:0]               missed
+);
+
+localparam BINS = 2**BIN_ADDR_WIDTH;
+
+reg [TIME_WIDTH-1:0] time_reg = 0;
+
+// time stamps of the starts still waiting for their stops
+reg [TIME_WIDTH-1:0] stamp_mem [(2**STAMP_ADDR_WIDTH)-1:0];
+reg [STAMP_ADDR_WIDTH:0] wr_ptr_reg = 0, wr_ptr_next;
+reg [STAMP_ADDR_WIDTH:0] rd_ptr_reg = 0, rd_ptr_next;
+reg stamp_wr;
+
+wire empty = wr_ptr_reg == rd_ptr_reg;
+wire full = wr_ptr_reg == (rd_ptr_reg ^ {1'b1, {STAMP_ADDR_WIDTH{1'b0}}});
+
+// the histogram: one bin per clock, the last bin for everything longer
+reg [BIN_WIDTH-1:0] hist_mem [BINS-1:0];
+reg [BIN_WIDTH-1:0] hist_old_reg = 0;
+reg [BIN_WIDTH-1:0] rd_data_reg = 0;
+
+reg clear_reg = 1'b1, clear_next;
+reg [BIN_ADDR_WIDTH-1:0] clear_ptr_reg = 0, clear_ptr_next;
+
+// read, add one, write back: three clocks per measurement
+reg valid_1_reg = 1'b0, valid_1_next;
+reg [BIN_ADDR_WIDTH-1:0] bin_1_reg = 0, bin_1_next;
+reg valid_2_reg = 1'b0;
+reg [BIN_ADDR_WIDTH-1:0] bin_2_reg = 0;
+
+reg [31:0] count_reg = 0, count_next;
+reg [TIME_WIDTH-1:0] min_reg = {TIME_WIDTH{1'b1}}, min_next;
+reg [TIME_WIDTH-1:0] max_reg = 0, max_next;
+reg [31:0] missed_reg = 0, missed_next;
+
+wire [TIME_WIDTH-1:0] latency = time_reg - stamp_mem[rd_ptr_reg[STAMP_ADDR_WIDTH-1:0]] + OFFSET;
+
+assign busy = clear_reg;
+assign rd_data = rd_data_reg;
+assign count = count_reg;
+assign min = min_reg;
+assign max = max_reg;
+assign missed = missed_reg;
+
+always @* begin
+    wr_ptr_next = wr_ptr_reg;
+    rd_ptr_next = rd_ptr_reg;
+    stamp_wr = 1'b0;
+    clear_next = clear_reg;
+    clear_ptr_next = clear_ptr_reg;
+    valid_1_next = 1'b0;
+    bin_1_next = bin_1_reg;
+    count_next = count_reg;
+    min_next = min_reg;
+    max_next = max_reg;
+    missed_next = missed_reg;
+
+    if (clear_reg) begin
+        // one bin per clock; starts and stops meanwhile are not counted
+        clear_ptr_next = clear_ptr_reg + 1;
+        if (clear_ptr_reg == BINS-1) begin
+            clear_next = 1'b0;
+        end
+    end else if (clear) begin
+        clear_next = 1'b1;
+        clear_ptr_next = 0;
+        wr_ptr_next = 0;
+        rd_ptr_next = 0;
+        count_next = 0;
+        min_next = {TIME_WIDTH{1'b1}};
+        max_next = 0;
+        missed_next = 0;
+    end else begin
+        if (start) begin
+            if (full) begin
+                missed_next = missed_next + 1;
+            end else begin
+                stamp_wr = 1'b1;
+                wr_ptr_next = wr_ptr_reg + 1;
+            end
+        end
+        if (flush) begin
+            // starts that will get no stop: forget them, keep the histogram
+            rd_ptr_next = wr_ptr_reg;
+        end else if (stop) begin
+            if (empty) begin
+                missed_next = missed_next + 1;
+            end else begin
+                rd_ptr_next = rd_ptr_reg + 1;
+                valid_1_next = 1'b1;
+                bin_1_next = latency >= BINS ? BINS-1 : latency;
+                count_next = count_reg + 1;
+                if (latency < min_reg) begin
+                    min_next = latency;
+                end
+                if (latency > max_reg) begin
+                    max_next = latency;
+                end
+            end
+        end
+    end
+end
+
+always @(posedge clk) begin
+    if (stamp_wr) begin
+        stamp_mem[wr_ptr_reg[STAMP_ADDR_WIDTH-1:0]] <= time_reg;
+    end
+end
+
+always @(posedge clk) begin
+    hist_old_reg <= hist_mem[bin_1_reg];
+    if (clear_reg) begin
+        hist_mem[clear_ptr_reg] <= 0;
+    end else if (valid_2_reg) begin
+        hist_mem[bin_2_reg] <= 1;
+    end
+end
+
+always @(posedge clk) begin
+    rd_data_reg <= hist_mem[rd_addr];
+end
+
+always @(posedge clk) begin
+    time_reg <= time_reg + 1;
+    wr_ptr_reg <= wr_ptr_next;
+    rd_ptr_reg <= rd_ptr_next;
+    clear_reg <= clear_next;
+    clear_ptr_reg <= clear_ptr_next;
+    valid_1_reg <= valid_1_next;
+    bin_1_reg <= bin_1_next;
+    valid_2_reg <= valid_1_reg;
+    bin_2_reg <= bin_1_reg;
+    count_reg <= count_next;
+    min_reg <= min_next;
+    max_reg <= max_next;
+    missed_reg <= missed_next;
+
+    if (rst) begin
+        wr_ptr_reg <= 0;
+        rd_ptr_reg <= 0;
+        clear_reg <= 1'b1;
+        clear_ptr_reg <= 0;
+        valid_1_reg <= 1'b0;
+        valid_2_reg <= 1'b0;
+        count_reg <= 0;
+        min_reg <= {TIME_WIDTH{1'b1}};
+        max_reg <= 0;
+        missed_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant A latency past the last bin wraps around into the low bins
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// Latency meter: time from each start pulse to its stop pulse, in clocks, kept as a histogram
+// of one bin per clock, with the count, the minimum and the maximum. Starts wait in a small
+// memory of time stamps, so several requests may be on their way before the first reply; each
+// stop belongs to the oldest start still waiting. flush forgets the waiting starts.
+module latency_meter #(
+    parameter TIME_WIDTH = 16,
+    parameter BIN_ADDR_WIDTH = 13,
+    parameter BIN_WIDTH = 32,
+    parameter STAMP_ADDR_WIDTH = 4,
+    parameter OFFSET = 0
+) (
+    input  wire                      clk,
+    input  wire                      rst,
+
+    input  wire                      start,
+    input  wire                      stop,
+    input  wire                      flush,
+
+    input  wire                      clear,
+    output wire                      busy,
+
+    input  wire [BIN_ADDR_WIDTH-1:0] rd_addr,
+    output wire [BIN_WIDTH-1:0]      rd_data,
+
+    output wire [31:0]               count,
+    output wire [TIME_WIDTH-1:0]     min,
+    output wire [TIME_WIDTH-1:0]     max,
+    output wire [31:0]               missed
+);
+
+localparam BINS = 2**BIN_ADDR_WIDTH;
+
+reg [TIME_WIDTH-1:0] time_reg = 0;
+
+// time stamps of the starts still waiting for their stops
+reg [TIME_WIDTH-1:0] stamp_mem [(2**STAMP_ADDR_WIDTH)-1:0];
+reg [STAMP_ADDR_WIDTH:0] wr_ptr_reg = 0, wr_ptr_next;
+reg [STAMP_ADDR_WIDTH:0] rd_ptr_reg = 0, rd_ptr_next;
+reg stamp_wr;
+
+wire empty = wr_ptr_reg == rd_ptr_reg;
+wire full = wr_ptr_reg == (rd_ptr_reg ^ {1'b1, {STAMP_ADDR_WIDTH{1'b0}}});
+
+// the histogram: one bin per clock, the last bin for everything longer
+reg [BIN_WIDTH-1:0] hist_mem [BINS-1:0];
+reg [BIN_WIDTH-1:0] hist_old_reg = 0;
+reg [BIN_WIDTH-1:0] rd_data_reg = 0;
+
+reg clear_reg = 1'b1, clear_next;
+reg [BIN_ADDR_WIDTH-1:0] clear_ptr_reg = 0, clear_ptr_next;
+
+// read, add one, write back: three clocks per measurement
+reg valid_1_reg = 1'b0, valid_1_next;
+reg [BIN_ADDR_WIDTH-1:0] bin_1_reg = 0, bin_1_next;
+reg valid_2_reg = 1'b0;
+reg [BIN_ADDR_WIDTH-1:0] bin_2_reg = 0;
+
+reg [31:0] count_reg = 0, count_next;
+reg [TIME_WIDTH-1:0] min_reg = {TIME_WIDTH{1'b1}}, min_next;
+reg [TIME_WIDTH-1:0] max_reg = 0, max_next;
+reg [31:0] missed_reg = 0, missed_next;
+
+wire [TIME_WIDTH-1:0] latency = time_reg - stamp_mem[rd_ptr_reg[STAMP_ADDR_WIDTH-1:0]] + OFFSET;
+
+assign busy = clear_reg;
+assign rd_data = rd_data_reg;
+assign count = count_reg;
+assign min = min_reg;
+assign max = max_reg;
+assign missed = missed_reg;
+
+always @* begin
+    wr_ptr_next = wr_ptr_reg;
+    rd_ptr_next = rd_ptr_reg;
+    stamp_wr = 1'b0;
+    clear_next = clear_reg;
+    clear_ptr_next = clear_ptr_reg;
+    valid_1_next = 1'b0;
+    bin_1_next = bin_1_reg;
+    count_next = count_reg;
+    min_next = min_reg;
+    max_next = max_reg;
+    missed_next = missed_reg;
+
+    if (clear_reg) begin
+        // one bin per clock; starts and stops meanwhile are not counted
+        clear_ptr_next = clear_ptr_reg + 1;
+        if (clear_ptr_reg == BINS-1) begin
+            clear_next = 1'b0;
+        end
+    end else if (clear) begin
+        clear_next = 1'b1;
+        clear_ptr_next = 0;
+        wr_ptr_next = 0;
+        rd_ptr_next = 0;
+        count_next = 0;
+        min_next = {TIME_WIDTH{1'b1}};
+        max_next = 0;
+        missed_next = 0;
+    end else begin
+        if (start) begin
+            if (full) begin
+                missed_next = missed_next + 1;
+            end else begin
+                stamp_wr = 1'b1;
+                wr_ptr_next = wr_ptr_reg + 1;
+            end
+        end
+        if (flush) begin
+            // starts that will get no stop: forget them, keep the histogram
+            rd_ptr_next = wr_ptr_reg;
+        end else if (stop) begin
+            if (empty) begin
+                missed_next = missed_next + 1;
+            end else begin
+                rd_ptr_next = rd_ptr_reg + 1;
+                valid_1_next = 1'b1;
+                bin_1_next = latency;
+                count_next = count_reg + 1;
+                if (latency < min_reg) begin
+                    min_next = latency;
+                end
+                if (latency > max_reg) begin
+                    max_next = latency;
+                end
+            end
+        end
+    end
+end
+
+always @(posedge clk) begin
+    if (stamp_wr) begin
+        stamp_mem[wr_ptr_reg[STAMP_ADDR_WIDTH-1:0]] <= time_reg;
+    end
+end
+
+always @(posedge clk) begin
+    hist_old_reg <= hist_mem[bin_1_reg];
+    if (clear_reg) begin
+        hist_mem[clear_ptr_reg] <= 0;
+    end else if (valid_2_reg) begin
+        hist_mem[bin_2_reg] <= hist_old_reg + 1;
+    end
+end
+
+always @(posedge clk) begin
+    rd_data_reg <= hist_mem[rd_addr];
+end
+
+always @(posedge clk) begin
+    time_reg <= time_reg + 1;
+    wr_ptr_reg <= wr_ptr_next;
+    rd_ptr_reg <= rd_ptr_next;
+    clear_reg <= clear_next;
+    clear_ptr_reg <= clear_ptr_next;
+    valid_1_reg <= valid_1_next;
+    bin_1_reg <= bin_1_next;
+    valid_2_reg <= valid_1_reg;
+    bin_2_reg <= bin_1_reg;
+    count_reg <= count_next;
+    min_reg <= min_next;
+    max_reg <= max_next;
+    missed_reg <= missed_next;
+
+    if (rst) begin
+        wr_ptr_reg <= 0;
+        rd_ptr_reg <= 0;
+        clear_reg <= 1'b1;
+        clear_ptr_reg <= 0;
+        valid_1_reg <= 1'b0;
+        valid_2_reg <= 1'b0;
+        count_reg <= 0;
+        min_reg <= {TIME_WIDTH{1'b1}};
+        max_reg <= 0;
+        missed_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant A stop with no start waiting is paired with whatever the memory holds
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+// Latency meter: time from each start pulse to its stop pulse, in clocks, kept as a histogram
+// of one bin per clock, with the count, the minimum and the maximum. Starts wait in a small
+// memory of time stamps, so several requests may be on their way before the first reply; each
+// stop belongs to the oldest start still waiting. flush forgets the waiting starts.
+module latency_meter #(
+    parameter TIME_WIDTH = 16,
+    parameter BIN_ADDR_WIDTH = 13,
+    parameter BIN_WIDTH = 32,
+    parameter STAMP_ADDR_WIDTH = 4,
+    parameter OFFSET = 0
+) (
+    input  wire                      clk,
+    input  wire                      rst,
+
+    input  wire                      start,
+    input  wire                      stop,
+    input  wire                      flush,
+
+    input  wire                      clear,
+    output wire                      busy,
+
+    input  wire [BIN_ADDR_WIDTH-1:0] rd_addr,
+    output wire [BIN_WIDTH-1:0]      rd_data,
+
+    output wire [31:0]               count,
+    output wire [TIME_WIDTH-1:0]     min,
+    output wire [TIME_WIDTH-1:0]     max,
+    output wire [31:0]               missed
+);
+
+localparam BINS = 2**BIN_ADDR_WIDTH;
+
+reg [TIME_WIDTH-1:0] time_reg = 0;
+
+// time stamps of the starts still waiting for their stops
+reg [TIME_WIDTH-1:0] stamp_mem [(2**STAMP_ADDR_WIDTH)-1:0];
+reg [STAMP_ADDR_WIDTH:0] wr_ptr_reg = 0, wr_ptr_next;
+reg [STAMP_ADDR_WIDTH:0] rd_ptr_reg = 0, rd_ptr_next;
+reg stamp_wr;
+
+wire empty = wr_ptr_reg == rd_ptr_reg;
+wire full = wr_ptr_reg == (rd_ptr_reg ^ {1'b1, {STAMP_ADDR_WIDTH{1'b0}}});
+
+// the histogram: one bin per clock, the last bin for everything longer
+reg [BIN_WIDTH-1:0] hist_mem [BINS-1:0];
+reg [BIN_WIDTH-1:0] hist_old_reg = 0;
+reg [BIN_WIDTH-1:0] rd_data_reg = 0;
+
+reg clear_reg = 1'b1, clear_next;
+reg [BIN_ADDR_WIDTH-1:0] clear_ptr_reg = 0, clear_ptr_next;
+
+// read, add one, write back: three clocks per measurement
+reg valid_1_reg = 1'b0, valid_1_next;
+reg [BIN_ADDR_WIDTH-1:0] bin_1_reg = 0, bin_1_next;
+reg valid_2_reg = 1'b0;
+reg [BIN_ADDR_WIDTH-1:0] bin_2_reg = 0;
+
+reg [31:0] count_reg = 0, count_next;
+reg [TIME_WIDTH-1:0] min_reg = {TIME_WIDTH{1'b1}}, min_next;
+reg [TIME_WIDTH-1:0] max_reg = 0, max_next;
+reg [31:0] missed_reg = 0, missed_next;
+
+wire [TIME_WIDTH-1:0] latency = time_reg - stamp_mem[rd_ptr_reg[STAMP_ADDR_WIDTH-1:0]] + OFFSET;
+
+assign busy = clear_reg;
+assign rd_data = rd_data_reg;
+assign count = count_reg;
+assign min = min_reg;
+assign max = max_reg;
+assign missed = missed_reg;
+
+always @* begin
+    wr_ptr_next = wr_ptr_reg;
+    rd_ptr_next = rd_ptr_reg;
+    stamp_wr = 1'b0;
+    clear_next = clear_reg;
+    clear_ptr_next = clear_ptr_reg;
+    valid_1_next = 1'b0;
+    bin_1_next = bin_1_reg;
+    count_next = count_reg;
+    min_next = min_reg;
+    max_next = max_reg;
+    missed_next = missed_reg;
+
+    if (clear_reg) begin
+        // one bin per clock; starts and stops meanwhile are not counted
+        clear_ptr_next = clear_ptr_reg + 1;
+        if (clear_ptr_reg == BINS-1) begin
+            clear_next = 1'b0;
+        end
+    end else if (clear) begin
+        clear_next = 1'b1;
+        clear_ptr_next = 0;
+        wr_ptr_next = 0;
+        rd_ptr_next = 0;
+        count_next = 0;
+        min_next = {TIME_WIDTH{1'b1}};
+        max_next = 0;
+        missed_next = 0;
+    end else begin
+        if (start) begin
+            if (full) begin
+                missed_next = missed_next + 1;
+            end else begin
+                stamp_wr = 1'b1;
+                wr_ptr_next = wr_ptr_reg + 1;
+            end
+        end
+        if (flush) begin
+            // starts that will get no stop: forget them, keep the histogram
+            rd_ptr_next = wr_ptr_reg;
+        end else if (stop) begin
+            if (1'b0) begin
+                missed_next = missed_next + 1;
+            end else begin
+                rd_ptr_next = rd_ptr_reg + 1;
+                valid_1_next = 1'b1;
+                bin_1_next = latency >= BINS ? BINS-1 : latency;
+                count_next = count_reg + 1;
+                if (latency < min_reg) begin
+                    min_next = latency;
+                end
+                if (latency > max_reg) begin
+                    max_next = latency;
+                end
+            end
+        end
+    end
+end
+
+always @(posedge clk) begin
+    if (stamp_wr) begin
+        stamp_mem[wr_ptr_reg[STAMP_ADDR_WIDTH-1:0]] <= time_reg;
+    end
+end
+
+always @(posedge clk) begin
+    hist_old_reg <= hist_mem[bin_1_reg];
+    if (clear_reg) begin
+        hist_mem[clear_ptr_reg] <= 0;
+    end else if (valid_2_reg) begin
+        hist_mem[bin_2_reg] <= hist_old_reg + 1;
+    end
+end
+
+always @(posedge clk) begin
+    rd_data_reg <= hist_mem[rd_addr];
+end
+
+always @(posedge clk) begin
+    time_reg <= time_reg + 1;
+    wr_ptr_reg <= wr_ptr_next;
+    rd_ptr_reg <= rd_ptr_next;
+    clear_reg <= clear_next;
+    clear_ptr_reg <= clear_ptr_next;
+    valid_1_reg <= valid_1_next;
+    bin_1_reg <= bin_1_next;
+    valid_2_reg <= valid_1_reg;
+    bin_2_reg <= bin_1_reg;
+    count_reg <= count_next;
+    min_reg <= min_next;
+    max_reg <= max_next;
+    missed_reg <= missed_next;
+
+    if (rst) begin
+        wr_ptr_reg <= 0;
+        rd_ptr_reg <= 0;
+        clear_reg <= 1'b1;
+        clear_ptr_reg <= 0;
+        valid_1_reg <= 1'b0;
+        valid_2_reg <= 1'b0;
+        count_reg <= 0;
+        min_reg <= {TIME_WIDTH{1'b1}};
+        max_reg <= 0;
+        missed_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+`full` and `empty` are already there. A start writes through `stamp_wr`; nothing else touches the memory.
+
+@@ hint
+Check the order of your `if`s: the flush first, then the stop. For the testbench: a bin is read one clock after its address, and after reset or clear wait for `busy` to fall.
+
+@@ hint
+```verilog
+if (start) begin
+    if (full) missed_next = missed_next + 1;
+    else begin stamp_wr = 1'b1; wr_ptr_next = wr_ptr_reg + 1; end
+end
+if (flush) rd_ptr_next = wr_ptr_reg;
+else if (stop) begin
+    if (empty) missed_next = missed_next + 1;
+    else begin
+        rd_ptr_next = rd_ptr_reg + 1;
+        valid_1_next = 1'b1;
+        bin_1_next = latency >= BINS ? BINS-1 : latency;
+        count_next = count_reg + 1;
+        // and the minimum and the maximum
+    end
+end
+```

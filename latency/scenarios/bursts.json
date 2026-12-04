@@ -1,0 +1,32 @@
+{
+ "name": "bursts",
+ "order": 5,
+ "title": "Bursts",
+ "about": "Runs of 2 to 32 datagrams of 64 bytes with the shortest gap between them, and 1000 to 5000 idle byte times between runs.",
+ "pattern": "bursts",
+ "sizes": [
+  [
+   64,
+   1
+  ]
+ ],
+ "burst": [
+  2,
+  32
+ ],
+ "idle_bytes": [
+  1000,
+  5000
+ ],
+ "clock": {
+  "rx_ppm": -5,
+  "rx_phase_ns": 1.37
+ },
+ "seed": 1,
+ "quick": 3000,
+ "full": 10000,
+ "why": {
+  "baseline": "Runs of up to 32 datagrams at the shortest gap are Steady at 100 percent for a while, which the core keeps up with at 64 bytes: 1850.0 to 1858.0 ns, no tail.",
+  "fast": "506.0 ns for every packet."
+ }
+}

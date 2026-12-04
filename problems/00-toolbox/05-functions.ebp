@@ -1,0 +1,574 @@
+@@ meta
+title: Functions: logic you can call
+top: gray_conv
+clock: none
+source: rtl/lfsr.v has a function, lfsr_mask, that the tools run while building the circuit. Gray code pointers appear in the asynchronous FIFO that sits between the MAC and your logic.
+
+@@ lesson
+## A code where only one bit changes
+
+Count in binary from 3 to 4 and three bits change at once: `011` becomes `100`. Later in this course two parts of your design will run on different clocks, and a counter value will have to cross from one to the other. If three bits change together and the other side looks at the wrong instant, it can see any mixture of old and new bits, such as `111`. That is a value the counter never held.
+
+The cure is **Gray code**, a way of counting in which each step changes exactly one bit:
+
+| Number | Binary | Gray |
+|---|---|---|
+| 0 | 000 | 000 |
+| 1 | 001 | 001 |
+| 2 | 010 | 011 |
+| 3 | 011 | 010 |
+| 4 | 100 | 110 |
+| 5 | 101 | 111 |
+| 6 | 110 | 101 |
+| 7 | 111 | 100 |
+
+You will need to convert in both directions. Binary to Gray is one line: XOR the number with itself shifted right by one.
+
+```verilog
+assign gray = bin ^ (bin >> 1);
+```
+
+Check it on 4: `100 ^ 010` is `110`, which matches the table.
+
+Gray to binary takes a chain. The top bit is the same in both codes. Each bit below it is the binary bit above, XORed with the Gray bit at that position:
+
+```verilog
+bin[3] = gray[3];
+bin[2] = bin[3] ^ gray[2];
+bin[1] = bin[2] ^ gray[1];
+bin[0] = bin[1] ^ gray[0];
+```
+
+Try it on Gray `0110`: the bits come out as 0, then 0 ^ 1 = 1, then 1 ^ 1 = 0, then 0 ^ 0 = 0. That is binary `0100`, which is 4, and 4 in Gray is indeed `0110`.
+
+## Two uses, one formula
+
+Now suppose a module has to convert two Gray values, a read pointer and a write pointer. You could write the chain twice and hope you never have to fix it twice. You could wrap it in a small module and instantiate that twice, with ports, instance names and wires for six lines of logic. Verilog has something lighter.
+
+## A function
+
+```verilog
+function [3:0] gray2bin;
+    input [3:0] g;
+    reg   [3:0] b;
+    integer     i;
+    begin
+        b[3] = g[3];
+        for (i = 2; i >= 0; i = i - 1)
+            b[i] = b[i+1] ^ g[i];
+        gray2bin = b;
+    end
+endfunction
+```
+
+Read it from the top. It is declared inside a module. The `[3:0]` before the name is the width of the result. Then come the inputs, then any variables the function needs for itself. The last line is how a Verilog function returns a value: it assigns to its own name.
+
+Using it looks like any other language:
+
+```verilog
+assign rd_bin = gray2bin(rd_gray);
+assign wr_bin = gray2bin(wr_gray);
+```
+
+> **Key insight:** hardware cannot "call" anything. Each place you use a function gets its own copy of the logic. Two calls here mean two XOR chains, exactly as if you had written the chain out twice.
+
+## What a function cannot do
+
+A function is pure combinational logic: values go in, one value comes out, and no time passes. So inside a function there is no `@`, no `#` delay, no `<=`, and no module instance.
+
+That gives you three tools for packaging code, and each has its job:
+
+- A **function** returns a value in zero time and can be used inside any expression.
+- A **task** returns nothing and is allowed to wait. That is why your `check` task could contain `#1`. Tasks belong mostly in testbenches.
+- A **module** is real hierarchy. Anything with its own registers has to be one.
+
+## Functions follow parameters
+
+A function can use its module's parameters, so one definition serves every width:
+
+```verilog
+function [WIDTH-1:0] gray2bin;
+    input [WIDTH-1:0] g;
+    reg   [WIDTH-1:0] b;
+    integer           i;
+    begin
+        b[WIDTH-1] = g[WIDTH-1];
+        for (i = WIDTH-2; i >= 0; i = i - 1)
+            b[i] = b[i+1] ^ g[i];
+        gray2bin = b;
+    end
+endfunction
+```
+
+The loop inside is the kind from the last lesson: it is unrolled into a chain of XOR gates.
+
+> **For advanced readers:** if every argument of a function call is a constant, the tools run the function themselves while building the circuit and keep only the answer. Forencich's `lfsr.v` relies on this. A function there works out which input bits feed each XOR gate of the CRC, and no hardware is spent on the working-out.
+
+## Testing by property, not by table
+
+You could type the table above into your testbench and compare. For 4 bits that is 16 lines, and for 7 bits it is 128. Two smarter checks need no table at all.
+
+The first is the **round trip**. Convert to Gray and straight back, and you must get the number you started with:
+
+```verilog
+gray_conv dut (
+    .bin_in(bin), .gray_out(gray), .gray_in(gray), .bin_out(back)
+);
+
+// for every value of bin:
+if (back !== bin) ...
+```
+
+The second is the property that defines Gray code in the first place. Take the codes of two neighbouring numbers, XOR them, and count the ones. The answer must be exactly 1.
+
+You need both, and here is why. Imagine a broken converter in which both directions are plain wires, so that `gray_out` equals `bin_in` and `bin_out` equals `gray_in`. The round trip passes perfectly, because doing nothing twice still gives you your number back.
+
+> **Warning:** a check that only compares two outputs of the same design with each other cannot tell you that either one is right. Anchor it with a property, or with a few values worked out by hand.
+
+**The plan for your testbench.** From the shell: two converters, 4 and 7 bits wide, each wired as above so that its Gray output feeds its own Gray input. There is no clock. Loop over every value of each width: check the round trip, and check that the code of each value and the code of the next differ in exactly one bit. Then check two codes worked out by hand, such as 6 giving `0101`. The property and the hand-worked codes are what catch the converter made of plain wires, which sails through the round trip.
+
+## Summary
+
+- A function is combinational logic with a name, declared inside a module.
+- It returns its result by assigning to its own name.
+- Every call is a separate copy of the logic.
+- No timing inside functions. If it has to wait, it is a task or a module.
+- Round trips are cheap and strong, but back them with a property or known values.
+
+:::quiz
+In a broken `gray_conv`, `gray_out` is just `bin_in` and `bin_out` is just `gray_in`. Which of the two checks passes, and which one fails first?
+:::answer
+The round trip passes for every value. The one-bit check fails at the step from 1 to 2: in plain binary `01` and `10` differ in two bits.
+:::
+
+@@ task
+Build a Gray code converter that works in both directions, and a testbench that cannot be fooled by a converter that does nothing.
+
+## The design
+
+Module `gray_conv`:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `WIDTH` | 4 | number of bits, 1 or more |
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `bin_in` | input | `WIDTH` | a binary number |
+| `gray_out` | output | `WIDTH` | `bin_in` in Gray code |
+| `gray_in` | input | `WIDTH` | a Gray code |
+| `bin_out` | output | `WIDTH` | `gray_in` as a binary number |
+
+The two directions are independent. There is no clock. Write two functions, `bin2gray` and `gray2bin`, and use each one in an `assign`.
+
+## The testbench
+
+Module `tb`. The planted bugs are:
+
+- a `gray2bin` that copies its input
+- a `bin2gray` that shifts the wrong way
+- a `gray2bin` that only looks at two neighbouring Gray bits
+- a converter where both directions are plain wires
+
+The last one passes a round-trip check. Your testbench has to catch it another way.
+
+@@ starter design
+`timescale 1ns / 1ps
+
+module gray_conv #(
+    parameter WIDTH = 4
+) (
+    input  wire [WIDTH-1:0] bin_in,
+    output wire [WIDTH-1:0] gray_out,
+    input  wire [WIDTH-1:0] gray_in,
+    output wire [WIDTH-1:0] bin_out
+);
+
+// Your code here: two functions, then two assigns that use them.
+
+endmodule
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`timescale 1ns / 1ps
+
+module gray_conv #(
+    parameter WIDTH = 4
+) (
+    input  wire [WIDTH-1:0] bin_in,
+    output wire [WIDTH-1:0] gray_out,
+    input  wire [WIDTH-1:0] gray_in,
+    output wire [WIDTH-1:0] bin_out
+);
+
+function [WIDTH-1:0] bin2gray;
+    input [WIDTH-1:0] b;
+    begin
+        bin2gray = b ^ (b >> 1);
+    end
+endfunction
+
+function [WIDTH-1:0] gray2bin;
+    input [WIDTH-1:0] g;
+    reg   [WIDTH-1:0] b;
+    integer           i;
+    begin
+        b[WIDTH-1] = g[WIDTH-1];
+        for (i = WIDTH-2; i >= 0; i = i - 1)
+            b[i] = b[i+1] ^ g[i];
+        gray2bin = b;
+    end
+endfunction
+
+assign gray_out = bin2gray(bin_in);
+assign bin_out  = gray2bin(gray_in);
+
+endmodule
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg  [3:0] bin4;
+wire [3:0] gray4;
+wire [3:0] back4;
+reg  [6:0] bin7;
+wire [6:0] gray7;
+wire [6:0] back7;
+
+reg  [6:0] prev;
+reg  [6:0] diff;
+integer errors = 0;
+integer i;
+integer k;
+integer flips;
+
+// each converter's Gray output is wired straight back into its Gray input
+gray_conv #(.WIDTH(4)) dut4 (
+    .bin_in(bin4), .gray_out(gray4), .gray_in(gray4), .bin_out(back4)
+);
+
+gray_conv #(.WIDTH(7)) dut7 (
+    .bin_in(bin7), .gray_out(gray7), .gray_in(gray7), .bin_out(back7)
+);
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    for (i = 0; i < 128; i = i + 1) begin
+        bin7 = i;
+        bin4 = i;
+        #1;
+
+        // round trip at both widths
+        if (back7 !== bin7) begin
+            $display("WIDTH=7 round trip: %b became %b and came back as %b", bin7, gray7, back7);
+            errors = errors + 1;
+        end
+        if (back4 !== bin4) begin
+            $display("WIDTH=4 round trip: %b became %b and came back as %b", bin4, gray4, back4);
+            errors = errors + 1;
+        end
+
+        // neighbouring codes differ in exactly one bit
+        if (i > 0) begin
+            diff  = gray7 ^ prev;
+            flips = 0;
+            for (k = 0; k < 7; k = k + 1)
+                flips = flips + diff[k];
+            if (flips !== 1) begin
+                $display("step %0d to %0d: Gray %b to %b changes %0d bits", i - 1, i, prev, gray7, flips);
+                errors = errors + 1;
+            end
+        end
+        prev = gray7;
+    end
+
+    // two values worked out by hand
+    bin4 = 4'd2;
+    #1;
+    if (gray4 !== 4'b0011) begin
+        $display("2 should be 0011 in Gray, got %b", gray4);
+        errors = errors + 1;
+    end
+    bin4 = 4'd8;
+    #1;
+    if (gray4 !== 4'b1100) begin
+        $display("8 should be 1100 in Gray, got %b", gray4);
+        errors = errors + 1;
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+`bin2gray` is the one-line XOR. `gray2bin` copies the top bit and then walks downward, each bit using the binary bit just above it. The local `b` holds the result while it is being built, and the last line hands it back by assigning to the function's name.
+
+When `WIDTH` is 1 the loop starts at -1, the test `i >= 0` fails at once, and the function reduces to a wire. Nothing special is needed for that case.
+
+The model testbench stacks three kinds of evidence:
+
+- **Round trip at two widths.** This catches any mistake in one direction only, because the other direction then fails to undo it.
+- **One bit per step.** This is what catches the converter that does nothing, and any `bin2gray` that produces a consistent but wrong code.
+- **Two hand-worked values.** 2 is `0011` and 8 is `1100`. They pin the code to the real Gray code rather than to some other one-bit-per-step sequence.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg  [6:0] bin7;
+reg  [6:0] gin7;
+wire [6:0] gray7;
+wire [6:0] back7;
+reg  [3:0] bin4;
+reg  [3:0] gin4;
+wire [3:0] gray4;
+wire [3:0] back4;
+reg  [0:0] bin1;
+reg  [0:0] gin1;
+wire [0:0] gray1;
+wire [0:0] back1;
+
+integer errors = 0;
+integer i;
+
+gray_conv #(.WIDTH(7)) dut7 (
+    .bin_in(bin7), .gray_out(gray7), .gray_in(gin7), .bin_out(back7)
+);
+
+gray_conv #(.WIDTH(4)) dut4 (
+    .bin_in(bin4), .gray_out(gray4), .gray_in(gin4), .bin_out(back4)
+);
+
+gray_conv #(.WIDTH(1)) dut1 (
+    .bin_in(bin1), .gray_out(gray1), .gray_in(gin1), .bin_out(back1)
+);
+
+// reference conversions, written a different way from the usual solution
+function [6:0] ref_b2g;
+    input [6:0] b;
+    begin
+        ref_b2g = b ^ {1'b0, b[6:1]};
+    end
+endfunction
+
+function [6:0] ref_g2b;
+    input [6:0] g;
+    reg   [6:0] r;
+    integer     k;
+    begin
+        for (k = 0; k < 7; k = k + 1)
+            r[k] = ^(g >> k);
+        ref_g2b = r;
+    end
+endfunction
+
+task wrong;
+    input integer w;
+    input integer dir;      // 0: binary to Gray, 1: Gray to binary
+    input [6:0]   from;
+    input [6:0]   got;
+    input [6:0]   want;
+    begin
+        if (errors < 6) begin
+            if (dir == 0)
+                $display("WIDTH=%0d: binary %b gave Gray %b, expected %b", w, from, got, want);
+            else
+                $display("WIDTH=%0d: Gray %b gave binary %b, expected %b", w, from, got, want);
+        end
+        errors = errors + 1;
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    for (i = 0; i < 128; i = i + 1) begin
+        bin7 = i;
+        gin7 = i;
+        bin4 = i;
+        gin4 = i;
+        bin1 = i;
+        gin1 = i;
+        #1;
+        if (gray7 !== ref_b2g(bin7))
+            wrong(7, 0, bin7, gray7, ref_b2g(bin7));
+        if (back7 !== ref_g2b(gin7))
+            wrong(7, 1, gin7, back7, ref_g2b(gin7));
+        if ({3'd0, gray4} !== ref_b2g({3'd0, bin4}))
+            wrong(4, 0, {3'd0, bin4}, {3'd0, gray4}, ref_b2g({3'd0, bin4}));
+        if ({3'd0, back4} !== ref_g2b({3'd0, gin4}))
+            wrong(4, 1, {3'd0, gin4}, {3'd0, back4}, ref_g2b({3'd0, gin4}));
+        if ({6'd0, gray1} !== ref_b2g({6'd0, bin1}))
+            wrong(1, 0, {6'd0, bin1}, {6'd0, gray1}, ref_b2g({6'd0, bin1}));
+        if ({6'd0, back1} !== ref_g2b({6'd0, gin1}))
+            wrong(1, 1, {6'd0, gin1}, {6'd0, back1}, ref_g2b({6'd0, gin1}));
+    end
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches", errors);
+    $finish;
+end
+
+endmodule
+
+@@ mutant gray2bin copies its input instead of running the XOR chain
+`timescale 1ns / 1ps
+
+module gray_conv #(
+    parameter WIDTH = 4
+) (
+    input  wire [WIDTH-1:0] bin_in,
+    output wire [WIDTH-1:0] gray_out,
+    input  wire [WIDTH-1:0] gray_in,
+    output wire [WIDTH-1:0] bin_out
+);
+
+function [WIDTH-1:0] bin2gray;
+    input [WIDTH-1:0] b;
+    begin
+        bin2gray = b ^ (b >> 1);
+    end
+endfunction
+
+function [WIDTH-1:0] gray2bin;
+    input [WIDTH-1:0] g;
+    begin
+        gray2bin = g;
+    end
+endfunction
+
+assign gray_out = bin2gray(bin_in);
+assign bin_out  = gray2bin(gray_in);
+
+endmodule
+
+@@ mutant bin2gray shifts the wrong way: b ^ (b << 1)
+`timescale 1ns / 1ps
+
+module gray_conv #(
+    parameter WIDTH = 4
+) (
+    input  wire [WIDTH-1:0] bin_in,
+    output wire [WIDTH-1:0] gray_out,
+    input  wire [WIDTH-1:0] gray_in,
+    output wire [WIDTH-1:0] bin_out
+);
+
+function [WIDTH-1:0] bin2gray;
+    input [WIDTH-1:0] b;
+    begin
+        bin2gray = b ^ (b << 1);
+    end
+endfunction
+
+function [WIDTH-1:0] gray2bin;
+    input [WIDTH-1:0] g;
+    reg   [WIDTH-1:0] b;
+    integer           i;
+    begin
+        b[WIDTH-1] = g[WIDTH-1];
+        for (i = WIDTH-2; i >= 0; i = i - 1)
+            b[i] = b[i+1] ^ g[i];
+        gray2bin = b;
+    end
+endfunction
+
+assign gray_out = bin2gray(bin_in);
+assign bin_out  = gray2bin(gray_in);
+
+endmodule
+
+@@ mutant gray2bin only XORs two neighbouring Gray bits instead of carrying the chain down
+`timescale 1ns / 1ps
+
+module gray_conv #(
+    parameter WIDTH = 4
+) (
+    input  wire [WIDTH-1:0] bin_in,
+    output wire [WIDTH-1:0] gray_out,
+    input  wire [WIDTH-1:0] gray_in,
+    output wire [WIDTH-1:0] bin_out
+);
+
+function [WIDTH-1:0] bin2gray;
+    input [WIDTH-1:0] b;
+    begin
+        bin2gray = b ^ (b >> 1);
+    end
+endfunction
+
+function [WIDTH-1:0] gray2bin;
+    input [WIDTH-1:0] g;
+    reg   [WIDTH-1:0] b;
+    integer           i;
+    begin
+        b[WIDTH-1] = g[WIDTH-1];
+        for (i = WIDTH-2; i >= 0; i = i - 1)
+            b[i] = g[i+1] ^ g[i];
+        gray2bin = b;
+    end
+endfunction
+
+assign gray_out = bin2gray(bin_in);
+assign bin_out  = gray2bin(gray_in);
+
+endmodule
+
+@@ mutant Both directions are plain wires, so a round trip still gives the number back
+`timescale 1ns / 1ps
+
+module gray_conv #(
+    parameter WIDTH = 4
+) (
+    input  wire [WIDTH-1:0] bin_in,
+    output wire [WIDTH-1:0] gray_out,
+    input  wire [WIDTH-1:0] gray_in,
+    output wire [WIDTH-1:0] bin_out
+);
+
+assign gray_out = bin_in;
+assign bin_out  = gray_in;
+
+endmodule
+
+@@ hint
+`bin2gray` is one line: the input XORed with itself shifted right by one. Write it as a function whose result is assigned to the function's name, then use it in `assign gray_out = bin2gray(bin_in);`.
+
+@@ hint
+For `gray2bin`, declare a local `reg [WIDTH-1:0] b;` and an `integer i;` inside the function. Set the top bit of `b` from the top bit of the input, then loop downward from `WIDTH-2` to 0. Each step needs the binary bit you just produced, `b[i+1]`, not a Gray bit.
+
+For the testbench: the round trip cannot see a converter that does nothing. Compare each Gray code with the one before it and count how many bits changed.
+
+@@ hint
+The loop inside `gray2bin`:
+
+```verilog
+b[WIDTH-1] = g[WIDTH-1];
+for (i = WIDTH-2; i >= 0; i = i - 1)
+    b[i] = b[i+1] ^ g[i];
+gray2bin = b;
+```
+
+One-bit check in the testbench, inside the loop over `i`:
+
+```verilog
+diff  = gray ^ prev;
+flips = 0;
+for (k = 0; k < WIDTH; k = k + 1)
+    flips = flips + diff[k];
+if (i > 0 && flips !== 1) ...
+prev = gray;
+```

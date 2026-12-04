@@ -1,0 +1,661 @@
+@@ meta
+title: AXI-Stream: valid, ready and the handshake
+top: axis_counter
+clock: clk
+source: lib/axis/rtl/axis_stat_counter.v watches a stream through its monitor_axis_tvalid, monitor_axis_tready and monitor_axis_tlast inputs and counts bytes and frames the same way.
+
+@@ lesson
+## Bytes that cannot always move
+
+Every block of the Ethernet core passes bytes to the next one: the MAC to the frame parser, the parser to IP, IP to UDP. Sometimes the receiver cannot take a byte, because it is busy or its buffer is full, and sometimes the sender has nothing to give. Both sides need a way to say so, every cycle, without losing or doubling a byte.
+
+verilog-ethernet uses **AXI-Stream** for every one of these links, and so will you. It is a handful of wires and one rule.
+
+## Two wires and one rule
+
+The sender drives the data on `tdata` and raises `tvalid` when that data is real. The receiver raises `tready` when it can take a byte. A byte moves from one to the other on a rising edge where **both** are high. That edge is a **handshake** or **transfer**:
+
+```verilog
+wire transfer = s_axis_tvalid && s_axis_tready;   // a byte moves on this edge
+```
+
+Neither side can force the other. If `tvalid` is high and `tready` is low, nothing moves: the sender must keep the same byte on `tdata`, and keep `tvalid` high, until a handshake happens. If `tready` is high and `tvalid` is low, nothing moves either; the receiver is simply waiting.
+
+Here a sender offers `A`, `B` and `C`. The receiver is not ready for `B` at first, so `B` waits two cycles:
+
+```wave
+clk     ppppppp
+tvalid  0111110
+tready  1101111
+tdata   x====.x A B B C
+moved   0101010
+```
+
+Bytes move in cycles 1, 3 and 5. In cycle 2 the receiver says no, so `B` stays put and moves on the next edge.
+
+## Who may wait for whom
+
+There is one more rule, and breaking it is how designs lock up: **valid never waits for ready**. A sender must raise `tvalid` when it has data, whether or not `tready` is high. A receiver *may* look at `tvalid` before deciding to raise `tready`, but a sender must not look at `tready` before raising `tvalid`. If both waited for the other, neither would ever move.
+
+> **Rule:** a sender raises `tvalid` as soon as it has data, and holds `tdata` and `tvalid` steady until the handshake. It never waits for `tready` first.
+
+## Frames: tlast
+
+Bytes on their own are not enough; an Ethernet frame is a group of them. A third wire, `tlast`, is high with the last byte of each frame. The frame ends on the handshake that carries `tlast`, not on the first cycle `tlast` appears: like `tdata`, it may sit on the wires for several cycles while the receiver is busy.
+
+## Counting what moved
+
+The first module of this stage watches a stream without touching it, the way a logic analyser would, and counts bytes and frames. Every input is the stream's own wires. The counting is the handshake, nothing more:
+
+```verilog
+always @* begin
+    byte_count_next  = byte_count_reg;
+    frame_count_next = frame_count_reg;
+    if (monitor_axis_tvalid && monitor_axis_tready) begin
+        byte_count_next = byte_count_reg + 1;
+        if (monitor_axis_tlast)
+            frame_count_next = frame_count_reg + 1;
+    end
+end
+```
+
+## Where it stops working
+
+Count on `tvalid` alone and the counter looks right in every test where the receiver is always ready:
+
+```verilog
+if (monitor_axis_tvalid) byte_count_next = byte_count_reg + 1;   // counts waiting cycles too
+```
+
+In the trace above it counts `B` twice, because `tvalid` was high for two cycles while `B` waited. Count on `tready` alone and it counts the cycles in which the receiver waited for nothing. Only the handshake says that a byte moved.
+
+## Why not a simpler protocol?
+
+A design could use a single "strobe" for each byte and promise that the receiver is always ready. Then a receiver that is briefly busy has to drop bytes, or every block needs a buffer big enough for the worst case. Two wires and one rule let any block pause any other, cycle by cycle, at the cost of two signals. Every FIFO and every module in the rest of the course relies on that.
+
+## Testing with a stream
+
+A stream testbench needs two habits. First, a **driver** that offers bytes the way a real sender does, holding each one until it moves, with random gaps on `tvalid`:
+
+```verilog
+// offer one byte on a falling edge, and keep offering it until an edge has taken it
+s_data = value;
+s_valid = 1'b1;
+@(negedge clk);
+while (!s_ready_at_last_edge) @(negedge clk);
+s_valid = 1'b0;
+```
+
+Second, a receiver that applies **backpressure**: random cycles with `tready` low. Bugs in handshakes only show up when the two disagree:
+
+```verilog
+// on each falling edge: sometimes ready, sometimes not
+s_ready = ($random(seed) % 4) != 0;
+```
+
+Then ask what the right answer is from the driver's side: it knows how many bytes and frames it sent. After the last byte of each frame has moved, the counts must match.
+
+**The plan for your testbench.** From the shell: the clock, `rst`, the three stream inputs, the instance, and a task that sets `tvalid`, `tready` and `tlast` for one cycle, waits for the falling edge and checks both counts against your own. Then drive the wires by hand, one story at a time: a three-byte frame whose second byte has to wait, a last byte that waits two cycles, a cycle where the receiver is ready and nothing is offered, a one-byte frame, and a two-byte frame. Each planted bug counts something in one of those cycles that it should not. Random gaps and backpressure, as above, can follow.
+
+## Summary
+
+- A byte moves on a rising edge where `tvalid` and `tready` are both high.
+- The sender holds `tdata`, `tlast` and `tvalid` steady until that handshake.
+- Valid never waits for ready.
+- `tlast` marks the last byte of a frame; it counts on its handshake.
+- Test with random gaps on `tvalid` and random backpressure on `tready`.
+
+:::quiz
+`tvalid`, `tlast` and the last byte of a frame sit on the wires for three cycles while `tready` is low, then `tready` rises. How many frames end?
+:::answer
+One, on the edge where `tready` is finally high. The three waiting cycles move nothing.
+:::
+
+@@ task
+Build `axis_counter`, which watches a stream and counts the bytes and frames that pass.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `COUNT_WIDTH` | 16 | width of both counters, 1 or more |
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `clk`, `rst` | input | 1 | clock, synchronous reset |
+| `monitor_axis_tvalid` | input | 1 | the stream's `tvalid` |
+| `monitor_axis_tready` | input | 1 | the stream's `tready` |
+| `monitor_axis_tlast` | input | 1 | the stream's `tlast` |
+| `byte_count` | output | `COUNT_WIDTH` | bytes moved since reset |
+| `frame_count` | output | `COUNT_WIDTH` | frames ended since reset |
+
+1. On a rising edge where `monitor_axis_tvalid` and `monitor_axis_tready` are both high, `byte_count` goes up by one.
+2. If `monitor_axis_tlast` is also high on that edge, `frame_count` goes up by one.
+3. On every other edge both counts stay as they are.
+4. Both counters wrap around to 0 when they pass their largest value.
+5. `rst` clears both counters. The counts are registers: they change just after the edge.
+
+Why this module: every stream in the core can be watched with it while you debug, and the latency lab counts with it.
+
+## The testbench
+
+Module `tb`. Use random gaps on `tvalid` and random backpressure on `tready`, including a last byte that has to wait. The planted bugs are:
+
+- a counter that counts a frame on every byte
+- a counter that counts bytes whenever `tvalid` is high, ready or not
+- a counter that counts bytes whenever `tready` is high, valid or not
+- a counter that counts a frame whenever `tvalid` and `tlast` are high, ready or not
+
+@@ starter design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_counter #(
+    parameter COUNT_WIDTH = 16
+) (
+    input  wire                   clk,
+    input  wire                   rst,
+    input  wire                   monitor_axis_tvalid,
+    input  wire                   monitor_axis_tready,
+    input  wire                   monitor_axis_tlast,
+    output wire [COUNT_WIDTH-1:0] byte_count,
+    output wire [COUNT_WIDTH-1:0] frame_count
+);
+
+// Your code here: byte_count_reg and frame_count_reg with their _next values,
+// an always @* block that counts handshakes, and a clocked block with the reset at the end.
+
+endmodule
+
+`resetall
+
+@@ starter tb
+module tb;
+// Write your testbench here. The lesson's testing section has the plan.
+endmodule
+
+@@ solution design
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_counter #(
+    parameter COUNT_WIDTH = 16
+) (
+    input  wire                   clk,
+    input  wire                   rst,
+    input  wire                   monitor_axis_tvalid,
+    input  wire                   monitor_axis_tready,
+    input  wire                   monitor_axis_tlast,
+    output wire [COUNT_WIDTH-1:0] byte_count,
+    output wire [COUNT_WIDTH-1:0] frame_count
+);
+
+reg [COUNT_WIDTH-1:0] byte_count_reg = 0,  byte_count_next;
+reg [COUNT_WIDTH-1:0] frame_count_reg = 0, frame_count_next;
+
+assign byte_count = byte_count_reg;
+assign frame_count = frame_count_reg;
+
+always @* begin
+    byte_count_next = byte_count_reg;
+    frame_count_next = frame_count_reg;
+
+    // a byte moves only on a handshake
+    if (monitor_axis_tvalid && monitor_axis_tready) begin
+        byte_count_next = byte_count_reg + 1;
+        if (monitor_axis_tlast) begin
+            frame_count_next = frame_count_reg + 1;
+        end
+    end
+end
+
+always @(posedge clk) begin
+    byte_count_reg <= byte_count_next;
+    frame_count_reg <= frame_count_next;
+
+    if (rst) begin
+        byte_count_reg <= 0;
+        frame_count_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ solution tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk   = 1'b0;
+reg         rst   = 1'b0;
+reg         valid = 1'b0;
+reg         ready = 1'b0;
+reg         last  = 1'b0;
+wire [15:0] byte_count;
+wire [15:0] frame_count;
+
+integer errors = 0;
+
+axis_counter #(.COUNT_WIDTH(16)) dut (
+    .clk(clk), .rst(rst),
+    .monitor_axis_tvalid(valid), .monitor_axis_tready(ready), .monitor_axis_tlast(last),
+    .byte_count(byte_count), .frame_count(frame_count)
+);
+
+always #4 clk = ~clk;
+
+// one cycle with the given wires, then a check of both counts
+task cycle;
+    input v;
+    input r;
+    input l;
+    input [15:0] bytes;
+    input [15:0] frames;
+    begin
+        valid = v; ready = r; last = l;
+        @(negedge clk);
+        if (byte_count !== bytes || frame_count !== frames) begin
+            $display("t=%0d ns: valid=%b ready=%b last=%b: counts %0d / %0d, expected %0d / %0d",
+                     $time, v, r, l, byte_count, frame_count, bytes, frames);
+            errors = errors + 1;
+        end
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+    @(negedge clk);
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+
+    // a three-byte frame: the second byte waits a cycle (valid without ready must not count)
+    cycle(1, 1, 0, 1, 0);
+    cycle(1, 0, 0, 1, 0);
+    cycle(1, 1, 0, 2, 0);
+    // the last byte waits two cycles: no frame until its handshake
+    cycle(1, 0, 1, 2, 0);
+    cycle(1, 0, 1, 2, 0);
+    cycle(1, 1, 1, 3, 1);
+    // the receiver is ready but nothing is offered: nothing counts
+    cycle(0, 1, 0, 3, 1);
+    cycle(0, 1, 0, 3, 1);
+    // a one-byte frame: one byte and one frame, not one frame per byte of the last one
+    cycle(1, 1, 1, 4, 2);
+    // a two-byte frame: a frame is counted only with its last byte
+    cycle(1, 1, 0, 5, 2);
+    cycle(1, 1, 1, 6, 3);
+    cycle(0, 0, 0, 6, 3);
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d errors", errors);
+    $finish;
+end
+
+endmodule
+
+@@ solution notes
+The counting is the handshake: `tvalid && tready` adds a byte, and `tlast` on that same edge adds a frame. Everything else leaves the counts alone, which the defaults at the top of the `always @*` block take care of. The counters wrap on their own, because adding 1 to the largest value of a `COUNT_WIDTH`-bit register gives 0.
+
+The model testbench drives the wires cycle by cycle and checks both counts after every edge:
+
+- **The second byte waiting a cycle** catches the counter that counts `tvalid` alone.
+- **The last byte waiting two cycles** catches the counter that counts a frame on `tvalid && tlast`.
+- **Two idle cycles with `tready` high** catch the counter that counts `tready` alone.
+- **A two-byte frame** catches the counter that counts a frame on every byte: after its first byte the frame count must not move.
+
+@@ ref tb
+`timescale 1ns / 1ps
+
+module tb;
+
+reg         clk   = 1'b0;
+reg         rst   = 1'b0;
+reg         valid = 1'b0;
+reg         ready = 1'b0;
+reg         last  = 1'b0;
+wire [15:0] bytes16, frames16;
+wire [2:0]  bytes3,  frames3;
+
+integer errors = 0;
+integer checks = 0;
+integer i, n, len;
+integer seed = 101;
+
+// a wide counter and a 3-bit one that wraps often
+axis_counter #(.COUNT_WIDTH(16)) dut16 (
+    .clk(clk), .rst(rst),
+    .monitor_axis_tvalid(valid), .monitor_axis_tready(ready), .monitor_axis_tlast(last),
+    .byte_count(bytes16), .frame_count(frames16));
+axis_counter #(.COUNT_WIDTH(3)) dut3 (
+    .clk(clk), .rst(rst),
+    .monitor_axis_tvalid(valid), .monitor_axis_tready(ready), .monitor_axis_tlast(last),
+    .byte_count(bytes3), .frame_count(frames3));
+
+always #4 clk = ~clk;
+
+// model: the driver's own tally. A byte is sent when the driver sees it accepted
+// (ready high on the edge while it was offered); a frame is sent with its last byte.
+integer sent_bytes  = 0;
+integer sent_frames = 0;
+
+always @(posedge clk) begin
+    if (rst) begin
+        sent_bytes = 0;
+        sent_frames = 0;
+    end else if (valid && ready) begin
+        sent_bytes = sent_bytes + 1;
+        if (last) sent_frames = sent_frames + 1;
+    end
+end
+
+always @(negedge clk) begin
+    checks = checks + 1;
+    if (bytes16 !== sent_bytes[15:0] || frames16 !== sent_frames[15:0] ||
+        bytes3 !== sent_bytes[2:0] || frames3 !== sent_frames[2:0]) begin
+        if (errors < 6)
+            $display("t=%0d ns: valid=%b ready=%b last=%b: counts %0d/%0d and %0d/%0d, expected %0d/%0d",
+                     $time, valid, ready, last, bytes16, frames16, bytes3, frames3, sent_bytes, sent_frames);
+        errors = errors + 1;
+    end
+end
+
+// the driver: offer one frame of len bytes, holding each byte until it is taken;
+// ready is chosen on every falling edge: always with bp = 0, otherwise low one time in bp + 1
+task send_frame;
+    input integer length;
+    input integer gap;
+    input integer bp;
+    integer k;
+    begin
+        for (k = 0; k < length; k = k + 1) begin
+            // a gap before the byte: tvalid low for a while
+            while (gap > 0 && ($unsigned($random(seed)) % (gap + 1)) == 0) begin
+                valid = 1'b0; last = 1'b0;
+                ready = (bp == 0) ? 1'b1 : (($unsigned($random(seed)) % (bp + 1)) != 0);
+                @(negedge clk);
+            end
+            valid = 1'b1;
+            last = (k == length - 1);
+            ready = (bp == 0) ? 1'b1 : (($unsigned($random(seed)) % (bp + 1)) != 0);
+            @(negedge clk);
+            // hold the byte until the edge that took it
+            while (!ready) begin
+                ready = (bp == 0) ? 1'b1 : (($unsigned($random(seed)) % (bp + 1)) != 0);
+                @(negedge clk);
+            end
+        end
+        valid = 1'b0;
+        last = 1'b0;
+    end
+endtask
+
+initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb);
+
+    @(negedge clk);
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+
+    // directed: a last byte held for three cycles, then accepted
+    valid = 1'b1; last = 1'b1; ready = 1'b0;
+    repeat (3) @(negedge clk);
+    ready = 1'b1;
+    @(negedge clk);
+    valid = 1'b0; last = 1'b0;
+
+    // directed: a receiver that is ready while nothing is offered
+    ready = 1'b1;
+    repeat (4) @(negedge clk);
+    ready = 1'b0;
+
+    // directed: a middle byte held while valid stays high
+    valid = 1'b1; last = 1'b0; ready = 1'b1;
+    @(negedge clk);
+    ready = 1'b0;
+    repeat (2) @(negedge clk);
+    ready = 1'b1;
+    last = 1'b1;
+    @(negedge clk);
+    valid = 1'b0; last = 1'b0;
+    @(negedge clk);
+
+    // directed: one-byte frames back to back, enough to wrap the 3-bit counters twice
+    ready = 1'b1;
+    valid = 1'b1; last = 1'b1;
+    repeat (17) @(negedge clk);
+    valid = 1'b0; last = 1'b0;
+    @(negedge clk);
+
+    // random: frames of 1 to 24 bytes with gaps and backpressure of every strength
+    for (n = 0; n < 150; n = n + 1) begin
+        len = $unsigned($random(seed)) % 24 + 1;
+        send_frame(len, n % 4, (n / 4) % 5);
+    end
+
+    // a reset in the middle of the run clears both counts
+    rst = 1'b1;
+    @(negedge clk);
+    rst = 1'b0;
+    send_frame(5, 2, 3);
+    repeat (2) @(negedge clk);
+
+    if (errors == 0) $display("TEST PASSED");
+    else             $display("TEST FAILED: %0d mismatches in %0d checks", errors, checks);
+    $finish;
+end
+
+endmodule
+
+@@ mutant Counts a frame on every byte: tlast is ignored
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_counter #(
+    parameter COUNT_WIDTH = 16
+) (
+    input  wire                   clk,
+    input  wire                   rst,
+    input  wire                   monitor_axis_tvalid,
+    input  wire                   monitor_axis_tready,
+    input  wire                   monitor_axis_tlast,
+    output wire [COUNT_WIDTH-1:0] byte_count,
+    output wire [COUNT_WIDTH-1:0] frame_count
+);
+
+reg [COUNT_WIDTH-1:0] byte_count_reg = 0,  byte_count_next;
+reg [COUNT_WIDTH-1:0] frame_count_reg = 0, frame_count_next;
+
+assign byte_count = byte_count_reg;
+assign frame_count = frame_count_reg;
+
+always @* begin
+    byte_count_next = byte_count_reg;
+    frame_count_next = frame_count_reg;
+
+    if (monitor_axis_tvalid && monitor_axis_tready) begin
+        byte_count_next = byte_count_reg + 1;
+        frame_count_next = frame_count_reg + 1;
+    end
+end
+
+always @(posedge clk) begin
+    byte_count_reg <= byte_count_next;
+    frame_count_reg <= frame_count_next;
+
+    if (rst) begin
+        byte_count_reg <= 0;
+        frame_count_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Counts bytes whenever tvalid is high, whether or not tready is
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_counter #(
+    parameter COUNT_WIDTH = 16
+) (
+    input  wire                   clk,
+    input  wire                   rst,
+    input  wire                   monitor_axis_tvalid,
+    input  wire                   monitor_axis_tready,
+    input  wire                   monitor_axis_tlast,
+    output wire [COUNT_WIDTH-1:0] byte_count,
+    output wire [COUNT_WIDTH-1:0] frame_count
+);
+
+reg [COUNT_WIDTH-1:0] byte_count_reg = 0,  byte_count_next;
+reg [COUNT_WIDTH-1:0] frame_count_reg = 0, frame_count_next;
+
+assign byte_count = byte_count_reg;
+assign frame_count = frame_count_reg;
+
+always @* begin
+    byte_count_next = byte_count_reg;
+    frame_count_next = frame_count_reg;
+
+    if (monitor_axis_tvalid) begin
+        byte_count_next = byte_count_reg + 1;
+    end
+    if (monitor_axis_tvalid && monitor_axis_tready && monitor_axis_tlast) begin
+        frame_count_next = frame_count_reg + 1;
+    end
+end
+
+always @(posedge clk) begin
+    byte_count_reg <= byte_count_next;
+    frame_count_reg <= frame_count_next;
+
+    if (rst) begin
+        byte_count_reg <= 0;
+        frame_count_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Counts bytes whenever tready is high, whether or not tvalid is
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_counter #(
+    parameter COUNT_WIDTH = 16
+) (
+    input  wire                   clk,
+    input  wire                   rst,
+    input  wire                   monitor_axis_tvalid,
+    input  wire                   monitor_axis_tready,
+    input  wire                   monitor_axis_tlast,
+    output wire [COUNT_WIDTH-1:0] byte_count,
+    output wire [COUNT_WIDTH-1:0] frame_count
+);
+
+reg [COUNT_WIDTH-1:0] byte_count_reg = 0,  byte_count_next;
+reg [COUNT_WIDTH-1:0] frame_count_reg = 0, frame_count_next;
+
+assign byte_count = byte_count_reg;
+assign frame_count = frame_count_reg;
+
+always @* begin
+    byte_count_next = byte_count_reg;
+    frame_count_next = frame_count_reg;
+
+    if (monitor_axis_tready) begin
+        byte_count_next = byte_count_reg + 1;
+    end
+    if (monitor_axis_tvalid && monitor_axis_tready && monitor_axis_tlast) begin
+        frame_count_next = frame_count_reg + 1;
+    end
+end
+
+always @(posedge clk) begin
+    byte_count_reg <= byte_count_next;
+    frame_count_reg <= frame_count_next;
+
+    if (rst) begin
+        byte_count_reg <= 0;
+        frame_count_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ mutant Counts a frame whenever tvalid and tlast are high, whether or not tready is
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module axis_counter #(
+    parameter COUNT_WIDTH = 16
+) (
+    input  wire                   clk,
+    input  wire                   rst,
+    input  wire                   monitor_axis_tvalid,
+    input  wire                   monitor_axis_tready,
+    input  wire                   monitor_axis_tlast,
+    output wire [COUNT_WIDTH-1:0] byte_count,
+    output wire [COUNT_WIDTH-1:0] frame_count
+);
+
+reg [COUNT_WIDTH-1:0] byte_count_reg = 0,  byte_count_next;
+reg [COUNT_WIDTH-1:0] frame_count_reg = 0, frame_count_next;
+
+assign byte_count = byte_count_reg;
+assign frame_count = frame_count_reg;
+
+always @* begin
+    byte_count_next = byte_count_reg;
+    frame_count_next = frame_count_reg;
+
+    if (monitor_axis_tvalid && monitor_axis_tready) begin
+        byte_count_next = byte_count_reg + 1;
+    end
+    if (monitor_axis_tvalid && monitor_axis_tlast) begin
+        frame_count_next = frame_count_reg + 1;
+    end
+end
+
+always @(posedge clk) begin
+    byte_count_reg <= byte_count_next;
+    frame_count_reg <= frame_count_next;
+
+    if (rst) begin
+        byte_count_reg <= 0;
+        frame_count_reg <= 0;
+    end
+end
+
+endmodule
+
+`resetall
+
+@@ hint
+Two counters as `_reg`/`_next` pairs. Everything hangs on one condition: `monitor_axis_tvalid && monitor_axis_tready`.
+
+@@ hint
+Default both `_next` values to their `_reg`. Inside `if (monitor_axis_tvalid && monitor_axis_tready)`, add one to the byte count, and if `monitor_axis_tlast` is high too, one to the frame count. For the testbench: make a byte wait with `tready` low (it must count once), make the last byte wait too, leave `tready` high while nothing is offered, and send a frame of two bytes.
+
+@@ hint
+```verilog
+if (monitor_axis_tvalid && monitor_axis_tready) begin
+    byte_count_next = byte_count_reg + 1;
+    if (monitor_axis_tlast) frame_count_next = frame_count_reg + 1;
+end
+```
